@@ -1,6 +1,6 @@
 # Q&A
 
-适用于 svnui 0.8.0；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
+适用于 svnui 0.8.1；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
 本文集中记录实际遇到的问题；发布与源码步骤另见 [PUBLISH.md](../PUBLISH.md)，配色选项见 [主题配置](theme.md)。
 
 [下载与安装](#manual-install) · [认证与证书](#authentication) · [AI 提交信息](#ai-commit) · [外观与输入](#appearance) ·
@@ -21,32 +21,32 @@
 
 ### Q：不用在线安装脚本，怎样手动安装？
 
-以 Apple Silicon 的 0.8.0 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.8.0/svnui-0.8.0-aarch64-apple-darwin.tar.gz)
-和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.8.0/SHA256SUMS) 下载到 `~/Downloads`。
+以 Apple Silicon 的 0.8.1 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.8.1/svnui-0.8.1-aarch64-apple-darwin.tar.gz)
+和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.8.1/SHA256SUMS) 下载到 `~/Downloads`。
 
 先校验实际下载的那一个包，预期显示文件名与 `OK`：
 
 ```bash
 cd "$HOME/Downloads"
-awk '$2 == "svnui-0.8.0-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
+awk '$2 == "svnui-0.8.1-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
 ```
 
 只在校验通过后安装；Intel 用户将文件名中的 `aarch64` 换成 `x86_64`：
 
 ```bash
 mkdir -p "$HOME/.local/bin"
-tar -xzf svnui-0.8.0-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
+tar -xzf svnui-0.8.1-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
 chmod 755 "$HOME/.local/bin/svnui"
 "$HOME/.local/bin/svnui" --version
 ```
 
-预期版本为 `svnui 0.8.0`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
+预期版本为 `svnui 0.8.1`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
 不要把 `shasum -c SHA256SUMS` 对“未下载的另一架构包”的缺失提示误认为当前包损坏。
 
 ### Q：GitHub 下载失败，或者下载回来的是 HTML？
 
 优先使用 [README 的 GitCode 国内安装入口](../README.md#下载与安装)，脚本、校验清单和安装包均从国内地址取得，
-不要求下载者登录或提供 Token。`--source gitcode` 必须搭配 `--version 0.8.0` 等已同步版本；
+不要求下载者登录或提供 Token。`--source gitcode` 必须搭配 `--version 0.8.1` 等已同步版本；
 GitCode 的 `releases/latest` 不提供安装脚本所需的版本跳转。
 
 也可使用 GitHub 原始 Release 附件。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
@@ -55,7 +55,7 @@ GitCode 的 `releases/latest` 不提供安装脚本所需的版本跳转。
 这不是“Release 不存在”；源码脚本域名和 Release 附件域名也可能分别被网络策略阻断。
 
 如果已安装且能够使用 GitHub CLI，可通过它下载官方附件，再按上面的手动步骤校验安装。
-以下 Apple Silicon 命令已验证；Intel 用户将 `aarch64` 替换为 `x86_64`：
+以下命令用于 GitHub 保留的 0.8.0 历史版本；新版本使用 GitCode。Intel 用户将 `aarch64` 替换为 `x86_64`：
 
 ```bash
 mkdir -p "$HOME/Downloads/svnui-0.8.0"
@@ -63,9 +63,10 @@ gh release download 0.8.0 --repo jc-p/svnui \
   --pattern 'svnui-0.8.0-aarch64-apple-darwin.tar.gz' \
   --pattern SHA256SUMS --dir "$HOME/Downloads/svnui-0.8.0"
 cd "$HOME/Downloads/svnui-0.8.0"
+awk '$2 == "svnui-0.8.0-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
 ```
 
-此时手动校验命令从当前目录执行，无需再切回 `~/Downloads`。
+此时手动安装使用 0.8.0 文件名，并从当前目录执行，无需再切回 `~/Downloads`。
 GitHub CLI 也无法访问时，先处理本机网络；不会自动改走未知镜像，也不能跳过校验安装。
 
 <a id="domestic-tap"></a>
@@ -81,7 +82,7 @@ brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
 brew info jc-p/svnui/svnui
 ```
 
-预期 `brew info` 显示 0.8.0，并使用 GitCode 下载地址。然后升级：
+预期 `brew info` 显示 0.8.1，并使用 GitCode 下载地址。然后升级：
 
 ```bash
 HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade jc-p/svnui/svnui

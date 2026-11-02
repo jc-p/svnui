@@ -91,10 +91,10 @@ GitHub Actions 配置只在 GitHub 生效，不会随源码迁移自动成为 Gi
 
 此节仅适用于 origin 仍指向 GitHub 的旧 checkout，需要 GitHub CLI 和原 tap 写权限。
 当前 GitCode 工作区会在旧自动入口修改版本或推送前停止，不按本节发布。
-以下以新版本 `0.8.1` 为例；已发布版本（例如 `0.8.0`）不要重复发布：
+以下以新版本 `0.8.2` 为例；已发布版本（例如 `0.8.0`）不要重复发布：
 
 ```bash
-./scripts/release.sh 0.8.1 --offline --tap-dir /绝对路径/homebrew-svnui
+./scripts/release.sh 0.8.2 --offline --tap-dir /绝对路径/homebrew-svnui
 ```
 
 流程依次为：本地版本提交与 tag → 推源码提交 → 双架构构建和二进制版本检查 → 提升 staging 为版本目录 → 指定准确源码提交创建 Release → 回下载并校验所有附件 → 更新显式 tap 的 formula、提交和推送。
@@ -102,7 +102,7 @@ GitHub Actions 配置只在 GitHub 生效，不会随源码迁移自动成为 Gi
 也可以分步执行：
 
 ```bash
-./scripts/bump.sh 0.8.1
+./scripts/bump.sh 0.8.2
 # bump 仅修改 package/lock 的 svnui 版本，提交并创建本地 tag；不构建、不联网。
 git push origin HEAD
 ./scripts/dist.sh --offline --tap-dir /绝对路径/homebrew-svnui
@@ -169,17 +169,17 @@ GitCode 项目为 `https://gitcode.com/pjc/svnui`。同一仓库提供源码、�
 GitHub 仓库与旧 tap 保留现状，不是主发布的前置步骤。`dist.sh` 不会自动上传 GitCode。
 
 1. 在干净工作区提交需求、更新日志等改动，再创建新版本提交与本地 tag，离线打包。
-   以下以尚未发布的 `0.8.1` 为例；已有版本目录或 tag 不覆盖。
+   以下以尚未发布的 `0.8.2` 为例；已有版本目录或 tag 不覆盖。
 
 ```bash
-./scripts/bump.sh 0.8.1
+./scripts/bump.sh 0.8.2
 ./scripts/dist.sh --no-publish --offline
 ```
 
 2. 确认 `dist/releases/<版本>` 的 manifest 源码提交、版本及双架构 SHA256，再推送源码和 tag 到 GitCode：
 
 ```bash
-git push origin main refs/tags/0.8.1
+git push origin main refs/tags/0.8.2
 ```
 
 3. 在 GitCode 项目「发行版」中选择已有 tag，上传该目录的两份 `.tar.gz`、`SHA256SUMS`、`manifest.json`，再发布。
@@ -201,3 +201,7 @@ bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目�
 安装脚本使用 `https://raw.gitcode.com/pjc/svnui/raw/<源码提交>/install.sh` 的固定提交地址；
 本次实测 `raw/main` 在推送后返回 403，而固定提交可正常下载。后续更新 README 时先验证固定提交的脚本内容。
 上传、匿名下载或校验失败时，保留已有版本和现有 formula，不切换到未验证的附件。
+
+新版本源码提交的固定原文地址也可能返回 403；更新 README 前必须实际下载校验。若新地址不可用，
+可保留已验证且支持 `--source gitcode --version <版本>` 的旧固定脚本地址，核对内容与该提交中的 Git blob 一致。
+0.8.1 发布时沿用 `5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh`，通过显式参数下载新版本。
