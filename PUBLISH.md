@@ -1,6 +1,11 @@
 # svnui 打包与发布
 
+**GitCode 为主仓库和正式发布入口，GitHub 保留历史副本。** 当前本地 `origin` 指向
+`https://gitcode.com/pjc/svnui.git`，`main` 跟踪 `origin/main`；GitHub 远端名为 `github`，不自动推送。
+日常 `git pull --ff-only` / `git push` 使用 GitCode。首次克隆也使用 GitCode 地址，GitHub 备份按需手动维护。
+
 发布产物按版本保存在 `dist/releases/<版本>/`，包括两个 macOS 架构的 tar 包、`SHA256SUMS` 和记录源码提交的 `manifest.json`。既有版本不会被清空，已发布 Release 和附件不会被覆盖。
+新版本按本文的 [GitCode 主发布流程](#gitcode-主发布流程) 操作；下文 GitHub 自动发布部分仅保留旧流程说明。
 
 ## 准备
 
@@ -11,7 +16,8 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo fetch --locked
 ```
 
-打包前提交当前改动，确保 `Cargo.toml` 与 `Cargo.lock` 的 svnui 版本一致。发布需要已登录的 GitHub CLI，以及仓库 push / Release 写权限。更新 Homebrew 还需要显式指定 `jc-p/homebrew-svnui` 的干净本地 checkout，并具有该仓库的推送权限。
+打包前提交当前改动，确保 `Cargo.toml` 与 `Cargo.lock` 的 svnui 版本一致。GitCode 发布需要仓库 push 权限和网页创建发行版、上传附件的权限。
+离线打包不依赖 GitHub、`gh` 或 origin 的托管平台；GitCode 附件目前通过网页发布。
 
 ## 先验证本地包
 
@@ -44,9 +50,11 @@ python3 -B -m unittest discover -s tests -p release_scripts.py
 
 等价的 Cargo 命令为 `cargo test --offline --locked` 和 `cargo test --offline --locked -- --ignored`。日常 CI 另外检查无默认功能、仅 TUI 两种 feature 边界。没有顺带开启全仓严格 fmt/clippy，避免把历史问题混进发布加固。
 
-## 本地发布
+## 旧 GitHub 自动发布（归档说明）
 
-先更新并提交更新日志等源码改动，再执行。以下以新版本 `0.8.1` 为例，替换成实际待发布版本；已发布版本（例如 `0.8.0`）不要重复发布：
+此节仅适用于 origin 仍指向 GitHub 的旧 checkout，需要 GitHub CLI 和原 tap 写权限。
+当前 GitCode 工作区会在旧自动入口修改版本或推送前停止，不按本节发布。
+以下以新版本 `0.8.1` 为例；已发布版本（例如 `0.8.0`）不要重复发布：
 
 ```bash
 ./scripts/release.sh 0.8.1 --offline --tap-dir /绝对路径/homebrew-svnui
@@ -67,7 +75,7 @@ git push origin HEAD
 
 省略 `--tap-dir` 时仅发布并验证 Release；不自动查找或同步其他本机 tap。`--no-push` 让 tap 只提交不推送；`--brew-update` 只有成功推送 tap 后才调用 brew。用户安装版本不会由脚本自动升级。
 
-## 失败恢复
+## 旧 GitHub 自动发布的失败恢复
 
 - 构建或版本检查失败：既有版本目录不变，本次 staging 清理；版本提交及 tag 保留。按错误信息修复后重跑，不自动 reset。
 - 同版本产物存在：先核对 manifest 及 SHA256SUMS，再复用；不一致则停止，不覆盖。
@@ -85,9 +93,10 @@ git push origin HEAD
 
 同版本任务使用 `dist/.release-<版本>.lock` 互斥；普通退出会清理。若进程被强制终止，先确认没有运行中的任务，再手动移除遗留锁与 `.stage-*` 目录。
 
-## GitHub Actions 发布
+## GitHub Actions 旧流程
 
-另一条独立路径是推送新 tag，或手动输入已存在的未发布 tag。所有源码和 formula 模板 checkout 绑定该 tag，并核对 Cargo/lock 版本及源码提交。两个 macOS runner 原生构建、运行普通和 ignored 回归；发布使用与本地相同的 `dist.sh` 验证流程。
+此流程保留在 GitHub 副本中，不是 GitCode 的发布入口。不要为日常 GitCode 更新向 GitHub 推送 tag。
+旧流程通过推送新 tag，或手动输入已存在的未发布 tag 触发。所有源码和 formula 模板 checkout 绑定该 tag，并核对 Cargo/lock 版本及源码提交。两个 macOS runner 原生构建、运行普通和 ignored 回归；发布使用与本地相同的 `dist.sh` 验证流程。
 
 不要与本地发布同时运行。每 tag 的 Actions 通过 concurrency 互斥，脚本拒绝覆盖已有版本。跨本地与 Actions 的同时竞态仍可能有一方报错停止，不能依赖它实现跨机器互斥。
 
@@ -98,7 +107,7 @@ git push origin HEAD
 安装或升级由用户单独执行：
 
 ```bash
-brew tap jc-p/svnui
+brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
 brew upgrade jc-p/svnui/svnui
 svnui --version
 ```
@@ -107,8 +116,8 @@ svnui --version
 
 - 确认 Release 的双架构附件、`SHA256SUMS`、`manifest.json` 都可下载，且版本与 tag 对应。
 - 更新 [README](README.md) 的当前正式版、双架构直链和指定版本示例，以及 [Q&A](docs/qa.md) 中的手动安装示例和适用版本。
-- 下载脚本 `install.sh` 默认跟随最新正式 Release，无需随版本修改默认值。先跑安装脚本回归，再安装到临时目录验证；不要覆盖现有用户程序作为测试。
-- README 的在线安装命令依赖 `main/install.sh`，推送文档后核对公开脚本可访问。Release 说明应链接 README 下载区及 Q&A。
+- 下载脚本 `install.sh` 默认使用 GitCode，必须指定已发布版本；GitHub 下载需显式选择。先跑安装脚本回归，再安装到临时目录验证；不要覆盖现有用户程序作为测试。
+- README 的国内安装命令使用固定提交的 `install.sh`，推送文档后核对公开脚本可访问。Release 说明应链接 README 下载区及 Q&A。
 - 验证 Homebrew formula 是否同步；未同步时明确告知使用 Release 或下载脚本，不能把 Release 成功当成 tap 成功。
 - 将本次实际遇到的问题、原因、恢复步骤与适用版本补入 Q&A；不覆盖旧版本二进制来修正文档。
 
@@ -117,20 +126,27 @@ bash -n install.sh
 python3 -B -m unittest discover -s tests -p install_script.py
 ```
 
-## 同步 GitCode 国内分发
+## GitCode 主发布流程
 
 GitCode 项目为 `https://gitcode.com/pjc/svnui`。同一仓库提供源码、安装脚本和 `Formula/svnui.rb`；
-GitHub 的 `jc-p/homebrew-svnui` 仍由原有发布流程维护。`dist.sh` 不会自动上传 GitCode。
+GitHub 仓库与旧 tap 保留现状，不是主发布的前置步骤。`dist.sh` 不会自动上传 GitCode。
 
-1. 完成 GitHub 正式发布并保留 `dist/releases/<版本>`；确认 manifest 的源码提交、版本及双架构 SHA256。
-2. 将源码 `main` 和该版本 tag 推送到 GitCode，保留原 GitHub origin，不使用 `--mirror` 或强推。
+1. 在干净工作区提交需求、更新日志等改动，再创建新版本提交与本地 tag，离线打包。
+   以下以尚未发布的 `0.8.1` 为例；已有版本目录或 tag 不覆盖。
 
 ```bash
-git push https://gitcode.com/pjc/svnui.git main refs/tags/<版本>
+./scripts/bump.sh 0.8.1
+./scripts/dist.sh --no-publish --offline
+```
+
+2. 确认 `dist/releases/<版本>` 的 manifest 源码提交、版本及双架构 SHA256，再推送源码和 tag 到 GitCode：
+
+```bash
+git push origin main refs/tags/0.8.1
 ```
 
 3. 在 GitCode 项目「发行版」中选择已有 tag，上传该目录的两份 `.tar.gz`、`SHA256SUMS`、`manifest.json`，再发布。
-   复用原附件，不重打包、不覆盖原版本；说明中记录原源码提交与 GitHub Release 链接。
+   使用刚验证的原附件，不重打包、不覆盖原版本；说明中记录 manifest 对应的源码提交。
 4. 用不带 Cookie、Token 的请求下载全部四份附件，逐一比对本地校验和。公开下载地址为：
 
 ```text
@@ -147,4 +163,4 @@ bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目�
 国内入口明确指定版本；GitCode `releases/latest` 不提供 GitHub 式版本跳转。
 安装脚本使用 `https://raw.gitcode.com/pjc/svnui/raw/<源码提交>/install.sh` 的固定提交地址；
 本次实测 `raw/main` 在推送后返回 403，而固定提交可正常下载。后续更新 README 时先验证固定提交的脚本内容。
-上传、匿名下载或校验失败时，保留 GitHub 发布和现有 formula，不切换到未验证的附件。
+上传、匿名下载或校验失败时，保留已有版本和现有 formula，不切换到未验证的附件。

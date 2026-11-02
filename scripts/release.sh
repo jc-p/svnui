@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ./scripts/release.sh <版本> [dist.sh 参数]
+# 旧 GitHub 自动发布入口；GitCode 主发布按 PUBLISH.md 分步进行。
 # --no-publish 只打包当前版本，必须在任何版本/Git 写操作前分流。
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,6 +30,12 @@ while [ "$#" -gt 0 ]; do
     *) echo "完整发布不支持参数: $1" >&2; exit 1 ;;
   esac
 done
+# 在 bump 或 push 前阻断不支持的平台，不能改完版本才发现仍在调用 GitHub CLI。
+ORIGIN="$(git remote get-url origin)"
+case "${ORIGIN}" in
+  git@github.com:*|https://github.com/*) ;;
+  *) echo '当前主仓库使用 GitCode，请按 PUBLISH.md 执行版本、离线打包和发布；未修改版本或推送' >&2; exit 1 ;;
+esac
 if [ "${NEW}" != "${CURRENT}" ]; then
   ./scripts/bump.sh "${NEW}"
 fi

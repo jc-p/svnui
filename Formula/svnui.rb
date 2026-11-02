@@ -1,6 +1,6 @@
 class Svnui < Formula
   desc "Subversion with a real TUI: status, diff, commit, conflicts"
-  homepage "https://github.com/jc-p/svnui"
+  homepage "https://gitcode.com/pjc/svnui"
 
   url "https://gitcode.com/pjc/svnui/releases/download/0.8.0/svnui-0.8.0-x86_64-apple-darwin.tar.gz"
   sha256 "9e177cd4e1a1b63e39c44f5bd156cb77d937566942ca5b6bacfd459bfb4358bd"

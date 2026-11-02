@@ -5,6 +5,9 @@
 svnui 是独立的 Subversion TUI 客户端，基于 Rust 和 [ratatui](https://github.com/ratatui/ratatui)。
 用文件树选择范围，在右侧阅读 diff，再进入提交框完成提交；日常操作可以全程使用键盘。
 
+主仓库与后续更新以 [GitCode：pjc/svnui](https://gitcode.com/pjc/svnui) 为准；
+[GitHub](https://github.com/jc-p/svnui) 保留历史副本，不保证同步后续版本。
+
 [下载安装](#下载与安装) · [快速上手](#快速上手) · [快捷键](#tui-键位) · [Codex 快速接入](#ai-生成提交信息) · [Q&A](docs/qa.md) · [更新日志](CHANGELOG.md)
 
 ![svnui 主界面：左侧勾选改动，右侧阅读差异](docs/images/overview.png)
@@ -56,10 +59,10 @@ svnui --version
 curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh | bash -s -- --source gitcode --version 0.8.0 --bin-dir "$HOME/.local/bin"
 ```
 
-GitHub 网络可用时，也可沿用默认的最新正式版入口：
+GitHub 保留 0.8.0 的历史安装入口，后续新版本请使用 GitCode：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jc-p/svnui/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jc-p/svnui/0.8.0/install.sh | bash -s -- --version 0.8.0
 ```
 
 不想执行在线脚本，可以使用下面的官方安装包，按 [Q&A 的手动安装步骤](docs/qa.md#manual-install) 校验并安装。
@@ -99,7 +102,8 @@ brew info jc-p/svnui/svnui
 brew upgrade jc-p/svnui/svnui
 ```
 
-GitCode Release、仓库内 formula 与 GitHub tap 分别更新；如果 formula 尚未提供需要的版本，使用上面的安装脚本或直接下载。
+GitCode Release 与仓库内 formula 分别更新；如果 formula 尚未提供需要的版本，使用上面的安装脚本或直接下载。
+GitHub 的旧 tap 保留历史版本，后续升级请先切换到 GitCode。
 不混用安装来源时更容易升级；已有多个 `svnui` 时见 [Q&A：升级后仍运行旧版](docs/qa.md#old-version)。
 
 ### 从源码构建
@@ -107,7 +111,7 @@ GitCode Release、仓库内 formula 与 GitHub tap 分别更新；如果 formula
 需要 Rust 1.88+、Git，以及使用 SVN 功能时所需的 `svn`。
 
 ```bash
-git clone https://github.com/jc-p/svnui.git
+git clone https://gitcode.com/pjc/svnui.git
 cd svnui
 cargo build --release --locked
 mkdir -p "$HOME/.local/bin"

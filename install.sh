@@ -3,7 +3,7 @@
 set -euo pipefail
 
 VERSION="latest"
-SOURCE="github"
+SOURCE="gitcode"
 BIN_DIR="${HOME}/.local/bin"
 STAGE=""
 PENDING=""
@@ -11,8 +11,8 @@ RELEASES="https://github.com/jc-p/svnui/releases"
 
 usage() {
   echo '用法: bash install.sh [--source github|gitcode] [--version 0.8.0] [--bin-dir DIR]'
-  echo '默认安装最新正式 Release 到 ~/.local/bin，不安装 SVN、不修改 PATH 配置。'
-  echo 'GitCode 国内下载需同时指定 --source gitcode --version <版本>。'
+  echo '默认从 GitCode 下载到 ~/.local/bin，必须用 --version 指定版本。'
+  echo '不安装 SVN、不修改 PATH；历史 GitHub 下载可显式指定 --source github。'
 }
 fail() { echo "错误: $*" >&2; exit 1; }
 cleanup() {

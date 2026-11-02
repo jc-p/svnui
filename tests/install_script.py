@@ -22,7 +22,7 @@ if name == 'uname':
 url = args[-1]
 with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write(json.dumps(args) + '\n')
-base = os.environ.get('TEST_BASE', 'https://github.com/jc-p/svnui/releases')
+base = os.environ.get('TEST_BASE', 'https://gitcode.com/pjc/svnui/releases')
 assert url.startswith(base + '/')
 assert args[args.index('--proto') + 1] == '=https'
 assert args[args.index('--proto-redir') + 1] == '=https'
@@ -86,8 +86,9 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.destination.read_bytes(), b'OLD_BINARY')
         self.assertFalse(list(self.bin.glob('.svnui-install.*')))
 
-    def test_latest_release_installs_and_reports_path_without_editing_shell(self) -> None:
-        result = self.run_installer()
+    def test_explicit_github_latest_installs_and_reports_path_without_editing_shell(self) -> None:
+        self.env['TEST_BASE'] = 'https://github.com/jc-p/svnui/releases'
+        result = self.run_installer('--source', 'github')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(subprocess.check_output([self.destination, '--version'], text=True).strip(), 'svnui 0.7.1')
         calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
@@ -103,6 +104,8 @@ class Installer(unittest.TestCase):
         calls = (self.root / 'calls').read_text()
         self.assertNotIn('/latest', calls)
         self.assertIn('x86_64-apple-darwin', calls)
+        self.assertIn('https://gitcode.com/pjc/svnui/releases/', calls)
+        self.assertNotIn('github.com', calls)
 
     def test_gitcode_downloads_only_from_domestic_release(self) -> None:
         for architecture in ['aarch64', 'x86_64']:
@@ -120,7 +123,7 @@ class Installer(unittest.TestCase):
                             for call in calls))
 
     def test_gitcode_requires_version_and_rejects_unknown_source_before_download(self) -> None:
-        for args in [('--source', 'gitcode'), ('--source', 'unknown'), ('--source',)]:
+        for args in [(), ('--source', 'gitcode'), ('--source', 'unknown'), ('--source',)]:
             with self.subTest(args=args):
                 self.assert_preserved(self.run_installer(*args))
         self.assertFalse((self.root / 'calls').exists())
@@ -146,7 +149,8 @@ class Installer(unittest.TestCase):
         self.assert_preserved(self.run_installer('--version', '0.7.1'))
         self.env.pop('TEST_DOWNLOAD_FAIL')
         self.env['TEST_LATEST'] = 'https://example.com/tag/0.7.1'
-        self.assert_preserved(self.run_installer())
+        self.env['TEST_BASE'] = 'https://github.com/jc-p/svnui/releases'
+        self.assert_preserved(self.run_installer('--source', 'github'))
 
     def test_wrong_missing_and_duplicate_checksums_preserve_old_binary(self) -> None:
         sums = self.release / 'SHA256SUMS'
