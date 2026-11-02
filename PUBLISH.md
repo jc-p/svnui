@@ -37,18 +37,55 @@ cargo fetch --locked
 
 ## 测试入口
 
+本地、GitCode 执行环境和 GitHub CI 共用 `scripts/verify.sh`。准备 Bash、Python 3.10+、Git；
+Rust 检查另外需要项目要求的 Rust 工具链和已缓存的锁定依赖，真实 SVN 回归需要 `svn`、`svnadmin`。
+可先用 `command -v python3 git cargo svn svnadmin` 核对命令，依赖不全时停在环境准备阶段。
+脚本不会安装工具或下载依赖；缺少锁定依赖时，需另行联网运行 `cargo fetch --locked` 后再重试。
+
 ```bash
-# 常规测试（ignored 测试默认不执行）
-just test
-# 显式执行真实 SVN 回归；需要 svn 与 svnadmin，准备失败必须报错
-just test-svn
-# 两者都运行
-just test-all
-# 临时仓库与命令替身，不构建或发布真实安装包
-python3 -B -m unittest discover -s tests -p release_scripts.py
+# 默认只检查安装与发布脚本，不构建或发布真实安装包
+bash scripts/verify.sh scripts
+# 按范围执行；任一步失败返回非零，不继续后面的检查
+bash scripts/verify.sh unit
+bash scripts/verify.sh svn
+bash scripts/verify.sh features
+# 完整验证（脚本 → 普通测试 → 真实 SVN → 功能边界）
+bash scripts/verify.sh all
 ```
 
-等价的 Cargo 命令为 `cargo test --offline --locked` 和 `cargo test --offline --locked -- --ignored`。日常 CI 另外检查无默认功能、仅 TUI 两种 feature 边界。没有顺带开启全仓严格 fmt/clippy，避免把历史问题混进发布加固。
+所有 Cargo 命令均为 `--offline --locked`，功能边界覆盖无默认功能、仅 TUI 两种组合。
+配置与缓存指向每次新建的临时目录，退出自动清理，不读取维护者的 svnui 配置与缓存。
+预期各组测试显示 `OK` / `test result: ok`，功能检查成功退出；非零退出即验证失败，不能据此发布。
+原有 `just test`、`just test-svn` 保留；也可用 `just verify-scripts`、`just verify` 调用共用入口。
+没有顺带开启全仓严格 fmt/clippy，避免把历史问题混进发布加固。
+
+### macOS 安装与升级验证
+
+`.github/workflows/ci.yml` 的日常检查覆盖 Linux、macOS ARM64 和 Intel。
+两个 macOS job 构建当前源码的二进制，执行真实归档、SHA256 校验、首次安装及覆盖旧版本的回归，
+并检查仓库内 Homebrew formula 的 Ruby 语法。安装目标均为临时目录，不替换维护者的安装。
+
+在 macOS 本地复现原生安装回归：
+
+```bash
+cargo build --offline --locked --bin svnui
+SVNUI_TEST_BINARY="$PWD/target/debug/svnui" bash scripts/verify.sh scripts
+```
+
+预期 `test_native_binary_fresh_install_and_upgrade` 执行成功；未设置 `SVNUI_TEST_BINARY` 时，
+此项会明确跳过，其他安装测试仍使用命令替身运行。下载请求由临时替身提供本地附件，
+因此这些测试证明本机安装流程，公开 GitCode 下载、Homebrew 实际安装和跨平台运行结果仍需分别验收。
+
+### 在 GitCode 执行环境中调用
+
+GitHub Actions 配置只在 GitHub 生效，不会随源码迁移自动成为 GitCode 流水线。
+为 GitCode 项目准备可检出待测提交、安装好上述工具和锁定依赖的执行环境后，
+将工作目录设为仓库根目录，执行 `bash scripts/verify.sh all`，并以退出码作为流水线结果。
+已有依赖缓存时不需要发布 Token；日志应保留被测提交 `git rev-parse HEAD` 和各组测试结果。
+
+需要原生安装验收时，另在 ARM64 / Intel macOS 执行环境运行上面的原生安装命令。
+若当前 GitCode 项目尚未配置执行器，先在本地跑同一入口并记录结果；这只表示本地验证完成，
+不能标记为“GitCode CI 已运行通过”。实际远端流水线需配置执行器并推送这些文件后验证。
 
 ## 旧 GitHub 自动发布（归档说明）
 

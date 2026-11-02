@@ -120,7 +120,7 @@ pub fn page_with(content: &str, preferred: Option<&str>) -> std::io::Result<()> 
                 let mut it = raw.split_whitespace();
                 let prog = it.next().unwrap_or("less").to_string();
                 let args: Vec<String> = it.map(|s| s.to_string()).collect();
-                return spawn_with(&prog, &args, content);
+                return page_or_print(&prog, &args, content);
             }
             None => Some(("less", vec!["-R".to_string()])),
         },
@@ -131,7 +131,11 @@ pub fn page_with(content: &str, preferred: Option<&str>) -> std::io::Result<()> 
         None => return print_plain(content),
     };
 
-    match spawn_with(prog, &args, content) {
+    page_or_print(prog, &args, content)
+}
+
+fn page_or_print(prog: &str, args: &[String], content: &str) -> std::io::Result<()> {
+    match spawn_with(prog, args, content) {
         Ok(()) => Ok(()),
         Err(_) => print_plain(content),
     }
@@ -174,6 +178,25 @@ fn print_plain(content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_custom_pager_falls_back_to_plain_output() {
+        const CHILD: &str = "SVNUI_PAGER_FALLBACK_CHILD";
+        const CONTENT: &str = "PAGER_FALLBACK_CONTENT";
+        if std::env::var_os(CHILD).is_some() {
+            page_with(CONTENT, None).unwrap();
+            return;
+        }
+        // 只在子进程设置环境变量，避免污染同时执行的分页器探测测试。
+        let missing = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "output::pager::tests::missing_custom_pager_falls_back_to_plain_output", "--nocapture"])
+            .env(CHILD, "1")
+            .env("SVNR_PAGER", missing.path().join("missing-pager"))
+            .output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CONTENT));
+    }
 
     #[test]
     fn detect_never_panics() {

@@ -31,7 +31,7 @@ impl App {
                 let tx = self.tx.clone();
                 self.busy = Some("准备分支操作（只读）".into());
                 self.workflow_preparing = true;
-                std::thread::spawn(move || {
+                spawn_background(tx.clone(), BgDone::WorkflowPrepared(Err(background_error())), move || {
                     let _ = tx.send(BgDone::WorkflowPrepared(svn.prepare_workflow(&request)));
                 });
             }
@@ -83,7 +83,7 @@ impl App {
         let tx = self.tx.clone();
         self.busy = Some(operation.title().into());
         self.mode = Mode::Workflow;
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::WorkflowFinished(operation, Err(background_error())), move || {
             let result = plan.execute(&svn).map(|output| {
                 format!(
                     "{}\n{}\n{}",

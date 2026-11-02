@@ -31,7 +31,7 @@ use crate::domain::{Error, Result, Snapshot, StatusEntry};
 
 /// 缓存格式版本。结构变更时 +1 —— 旧缓存会因版本不符自动作废，
 /// 而不是被解析成结构不同的数据。
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 
 /// 默认 TTL（秒）。注意：严格校验已经保证了正确性，TTL 只是安全阀。
 pub const DEFAULT_TTL_SECS: u64 = 300;
@@ -145,16 +145,35 @@ impl Cache {
         let _ = std::fs::remove_file(&self.file);
     }
 
-    /// 保存。树太大时静默跳过（不缓存比缓存了拖慢启动要好）。
-    pub fn save(&self, snap: &Snapshot) -> Result<()> {
-        let tree = match walk_tree(&self.root) {
-            Some(t) => t,
-            None => return Ok(()),
-        };
-        let wc_db = match Fingerprint::of(&self.wc_db) {
-            Some(f) => f,
-            None => return Ok(()),
-        };
+    /// 实时扫描并尽力缓存。前后指纹必须一致，避免给旧状态配上编辑后的新指纹。
+    /// 缓存失败不影响实时结果；超限、读盘失败或扫描期间发生变化时作废旧缓存。
+    pub fn refresh(&self, scan: impl FnOnce() -> Result<Snapshot>) -> Result<Snapshot> {
+        let before = self.scan_stamp();
+        let snap = scan()?;
+        let after = self.scan_stamp();
+        if let (Some(before), Some(after)) = (before, after) {
+            if before == after && snap.root.as_std_path() == self.root {
+                if self.save_validated(&snap, after).is_ok() {
+                    return Ok(snap);
+                }
+            }
+        }
+        self.invalidate();
+        Ok(snap)
+    }
+
+    fn scan_stamp(&self) -> Option<(Fingerprint, HashMap<String, Fingerprint>)> {
+        let wc_db = Fingerprint::of(&self.wc_db)?;
+        let tree = walk_tree(&self.root)?;
+        // 目录遍历期间 SVN 也可能正在修改元数据，不接受跨版本的指纹集合。
+        (Fingerprint::of(&self.wc_db)? == wc_db).then_some((wc_db, tree))
+    }
+
+    fn save_validated(
+        &self,
+        snap: &Snapshot,
+        (wc_db, tree): (Fingerprint, HashMap<String, Fingerprint>),
+    ) -> Result<()> {
 
         let doc = CachedDoc {
             version: CACHE_VERSION,
@@ -272,12 +291,10 @@ fn walk_tree(root: &Path) -> Option<HashMap<String, Fingerprint>> {
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        let rd = std::fs::read_dir(&dir).ok()?;
 
-        for ent in rd.flatten() {
+        for ent in rd {
+            let ent = ent.ok()?;
             let name = ent.file_name();
             if name == ".svn" {
                 continue;
@@ -287,16 +304,13 @@ fn walk_tree(root: &Path) -> Option<HashMap<String, Fingerprint>> {
             let rel = p.strip_prefix(root).unwrap_or(&p);
             let rel_s = rel.to_string_lossy().to_string();
 
-            if let Some(fp) = Fingerprint::of(&p) {
-                if out.insert(rel_s, fp).is_none() && out.len() > MAX_TRACKED {
-                    return None;
-                }
+            let fp = Fingerprint::of(&p)?;
+            if out.insert(rel_s, fp).is_none() && out.len() > MAX_TRACKED {
+                return None;
             }
 
-            if let Ok(ft) = ent.file_type() {
-                if ft.is_dir() {
-                    stack.push(p);
-                }
+            if ent.file_type().ok()?.is_dir() {
+                stack.push(p);
             }
         }
     }
@@ -495,7 +509,7 @@ mod tests {
         });
         snap.build_bubbles();
 
-        c.save(&snap).unwrap();
+        c.refresh(|| Ok((snap).clone())).unwrap();
         assert!(c.path().is_file(), "缓存文件应已写出");
 
         let loaded = c.load(Duration::from_secs(300)).expect("指纹未变，应命中");
@@ -516,7 +530,7 @@ mod tests {
         let c = Cache::open_in(&root, &dir);
 
         let snap = Snapshot::new(root.to_string_lossy().to_string());
-        c.save(&snap).unwrap();
+        c.refresh(|| Ok((snap).clone())).unwrap();
         assert!(c.load(Duration::from_secs(300)).is_some(), "刚写完应命中");
 
         // 改一个源文件 —— wc.db 没动，但文件内容变了
@@ -538,7 +552,7 @@ mod tests {
         let dir = tmp("newfile-cache");
         let c = Cache::open_in(&root, &dir);
 
-        c.save(&Snapshot::new(root.to_string_lossy().to_string())).unwrap();
+        c.refresh(|| Ok((Snapshot::new(root.to_string_lossy().to_string())).clone())).unwrap();
         assert!(c.load(Duration::from_secs(300)).is_some());
 
         // 新建文件：wc.db 不会变（这正是当初设计时的陷阱）
@@ -556,7 +570,7 @@ mod tests {
         let dir = tmp("wcdb-cache");
         let c = Cache::open_in(&root, &dir);
 
-        c.save(&Snapshot::new(root.to_string_lossy().to_string())).unwrap();
+        c.refresh(|| Ok((Snapshot::new(root.to_string_lossy().to_string())).clone())).unwrap();
         assert!(c.load(Duration::from_secs(300)).is_some());
 
         // 模拟 svn 写操作：改 wc.db 而不动源码
@@ -575,7 +589,7 @@ mod tests {
         let dir = tmp("ttl-cache");
         let c = Cache::open_in(&root, &dir);
 
-        c.save(&Snapshot::new(root.to_string_lossy().to_string())).unwrap();
+        c.refresh(|| Ok((Snapshot::new(root.to_string_lossy().to_string())).clone())).unwrap();
         assert!(c.load(Duration::from_secs(300)).is_some());
         assert!(c.load(Duration::from_secs(0)).is_none(), "ttl=0 应总是失效");
 
@@ -589,7 +603,7 @@ mod tests {
         let dir = tmp("inv-cache");
         let c = Cache::open_in(&root, &dir);
 
-        c.save(&Snapshot::new(root.to_string_lossy().to_string())).unwrap();
+        c.refresh(|| Ok((Snapshot::new(root.to_string_lossy().to_string())).clone())).unwrap();
         assert!(c.path().is_file());
         c.invalidate();
         assert!(!c.path().is_file());
@@ -635,7 +649,7 @@ mod tests {
         let st = c.stats();
         assert!(!st.exists);
 
-        c.save(&Snapshot::new(root.to_string_lossy().to_string())).unwrap();
+        c.refresh(|| Ok((Snapshot::new(root.to_string_lossy().to_string())).clone())).unwrap();
         let st = c.stats();
         assert!(st.exists);
         assert!(st.bytes > 0);

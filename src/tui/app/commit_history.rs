@@ -2,7 +2,7 @@
 
 use crossterm::event::KeyEvent;
 
-use super::{App, BgDone, Mode};
+use super::{background_error, spawn_background, App, BgDone, Mode};
 use crate::tui::panels::commit_history::{Action, CommitHistoryPanel};
 
 impl App {
@@ -71,7 +71,7 @@ impl App {
                 let svn = self.svn.clone();
                 let tx = self.tx.clone();
                 // 按修订号分批读取；本批没有本人记录时仍保留继续向前查找的游标。
-                std::thread::spawn(move || {
+                spawn_background(tx.clone(), BgDone::CommitHistory(generation, before.is_some(), Err(background_error())), move || {
                     let result = svn.log_by_author(&author, before, 100);
                     let _ = tx.send(BgDone::CommitHistory(generation, before.is_some(), result));
                 });

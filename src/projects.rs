@@ -92,6 +92,11 @@ pub fn ensure_current(all: &mut Vec<Project>, root: &Path) {
 /// **不跑任何 svn 命令**：信息全部来自配置和缓存文件（纯读盘），
 /// 所以打开列表是瞬时的 —— 面板一旦要联网或跑 svn，切换项目就变慢了。
 pub fn list(cfg: &Config) -> Vec<Project> {
+    list_with_history(cfg, crate::cache::known_roots())
+}
+
+/// 历史来源显式传入，清单测试不读取这台机器用过的工作副本。
+fn list_with_history(cfg: &Config, roots: Vec<PathBuf>) -> Vec<Project> {
     let mut out: Vec<Project> = Vec::new();
 
     for e in &cfg.projects {
@@ -107,7 +112,7 @@ pub fn list(cfg: &Config) -> Vec<Project> {
         push(&mut out, path, name, Source::Registered);
     }
 
-    for root in crate::cache::known_roots() {
+    for root in roots {
         // 只收现在还能打开的：缓存里残留的是"以前打开过"，
         // 不是"现在还在用" —— 把已经删掉的仓库列出来只是噪音。
         if state_of(&root) != State::Ready {
@@ -335,7 +340,7 @@ mod tests {
     #[test]
     fn same_path_appears_once() {
         let cfg = Config { projects: vec![entry("/a/x", "别名"), entry("/a/x", "")], ..Default::default() };
-        let out = list(&cfg);
+        let out = list_with_history(&cfg, vec![]);
         assert_eq!(out.len(), 1, "同一路径不能列两遍");
         assert_eq!(out[0].name, "别名", "登记的名字要保住");
     }
@@ -344,8 +349,31 @@ mod tests {
     #[test]
     fn missing_name_falls_back_to_dir_name() {
         let cfg = Config { projects: vec![entry("/tmp/proj-demo", "")], ..Default::default() };
-        let out = list(&cfg);
+        let out = list_with_history(&cfg, vec![]);
         assert_eq!(out[0].name, "proj-demo");
+    }
+
+    #[test]
+    fn injected_history_is_deduplicated_and_registration_keeps_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registered = tmp.path().join("registered");
+        let history = tmp.path().join("history");
+        for root in [&registered, &history] {
+            std::fs::create_dir_all(root.join(".svn")).unwrap();
+        }
+        let cfg = Config {
+            projects: vec![entry(registered.to_str().unwrap(), "登记别名")],
+            ..Default::default()
+        };
+        let roots = vec![registered.clone(), registered.clone(), history.clone(), tmp.path().join("missing")];
+        let projects = list_with_history(&cfg, roots);
+        assert_eq!(projects.len(), 2);
+        let known = projects.iter().find(|p| p.path == registered).unwrap();
+        assert_eq!(known.name, "登记别名");
+        assert_eq!(known.source, Source::Registered);
+        let known = projects.iter().find(|p| p.path == history).unwrap();
+        assert_eq!(known.source, Source::History);
+        assert_eq!(known.state, State::Ready);
     }
 
     /// `~` 要展开，否则配置里的路径永远是错的。

@@ -11,29 +11,41 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - name: Prepare Rust and SVN
         run: |
           rustup toolchain install stable --profile minimal
-          sudo apt-get update -qq
-          sudo apt-get install -y subversion
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y subversion
+          else
+            if ! command -v svn >/dev/null || ! command -v svnadmin >/dev/null; then
+              brew install subversion
+            fi
+          fi
           command -v svn
           command -v svnadmin
       - uses: Swatinem/rust-cache@v2
       - name: Fetch locked dependencies
         run: cargo fetch --locked
       - name: Unit and fixture tests
-        run: cargo test --offline --locked
+        run: bash scripts/verify.sh unit
       - name: Real SVN regressions (ignored tests are intentional)
-        run: cargo test --offline --locked -- --ignored
+        run: bash scripts/verify.sh svn
       - name: Feature boundaries
-        run: |
-          cargo check --offline --locked --no-default-features --all-targets
-          cargo check --offline --locked --no-default-features --features tui --all-targets
+        run: bash scripts/verify.sh features
+      - name: Build native macOS installer smoke binary
+        if: runner.os == 'macOS'
+        run: cargo build --offline --locked --bin svnui
       - name: Install and release script regressions
         run: |
-          bash -n install.sh scripts/dist.sh scripts/release.sh scripts/bump.sh
-          python3 -B -m unittest discover -s tests -p release_scripts.py
-          python3 -B -m unittest discover -s tests -p install_script.py
+          if [ "$RUNNER_OS" = macOS ]; then
+            export SVNUI_TEST_BINARY="$PWD/target/debug/svnui"
+          fi
+          bash scripts/verify.sh scripts

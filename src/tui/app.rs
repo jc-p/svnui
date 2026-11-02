@@ -27,6 +27,9 @@
 mod history;
 mod commit_history;
 mod workflow;
+mod background;
+
+use background::{background_error, spawn_background};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -698,7 +701,10 @@ impl App {
     }
 
     fn fetch(svn: &Svn, sort: SortMode) -> crate::domain::Result<(Vec<crate::tui::panels::Item>, PathBuf)> {
-        let snap = svn.snapshot(&StatusOpts::default())?;
+        let snap = match crate::cache::Cache::open(svn.root.as_path()) {
+            Some(cache) => cache.refresh(|| svn.snapshot(&StatusOpts::default()))?,
+            None => svn.snapshot(&StatusOpts::default())?,
+        };
 
         // 顺手写一份状态缓存。两个用处：
         // 1. 下次 `svnui status` 能命中，省一次联网级的 svn status
@@ -710,10 +716,6 @@ impl App {
         // 写失败无所谓（缓存只是优化），所以吞掉错误。
         // `Cache::open` 在 SVN 1.6（没有 wc.db）下返回 None，那种仓库
         // 记不住 —— 可接受，1.6 的校验模型本来就不成立。
-        if let Some(c) = crate::cache::Cache::open(svn.root.as_path()) {
-            let _ = c.save(&snap);
-        }
-
         let root = PathBuf::from(snap.root.as_str());
         // 浏览列表也要展示未版本化文件，用户才能按 A 加入 SVN；
         // 能否勾选提交仍由 Item / TreePanel 的提交资格规则控制。
@@ -757,7 +759,7 @@ impl App {
         let tx = self.tx.clone();
         let sort = self.sort;
         self.busy = Some(if automatic { "自动扫描" } else { "扫描" }.into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Status(automatic, Err(background_error())), move || {
             let result = Self::fetch(&svn, sort).map(|(items, root)| {
                 // info 同样可能超时；不能在 UI 线程更新标题时阻塞按键。
                 (items, root, Self::fetch_title(&svn))
@@ -1523,7 +1525,10 @@ impl App {
                 }
                 BgDone::ConflictContent(res) => {
                     if let Some(p) = self.conflict.as_mut() {
-                        p.set_content(res.unwrap_or_default());
+                        p.set_content(match res {
+                            Ok(content) => content,
+                            Err(error) => format!("读取冲突内容失败：{error}"),
+                        });
                     }
                 }
 
@@ -2163,7 +2168,8 @@ impl App {
                 let svn = self.svn.clone();
                 let paths = self.commit_paths.clone();
                 self.busy = Some("生成提交信息".to_string());
-                std::thread::spawn(move || {
+                panel.set_notice("正在生成提交说明；完成后可提交，Esc 返回不会取消生成");
+                spawn_background(tx.clone(), BgDone::Msg(Err(background_error())), move || {
                     let items: Vec<(String, char)> = changes
                         .iter()
                         .map(|c| (c.rel.clone(), c.sign))
@@ -2689,7 +2695,7 @@ impl App {
         let url = url.to_string();
         // 远端 list 是联网操作，别用默认的 30s —— 大目录 + 慢服务器很容易超。
         self.busy = Some("读取仓库目录".to_string());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::RepoList(url.clone(), Err(background_error())), move || {
             let _ = tx.send(BgDone::RepoList(url.clone(), svn.list(&url)));
         });
     }
@@ -2766,7 +2772,7 @@ impl App {
 
         let svn = self.svn.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Checkout(Err(background_error())), move || {
             let auth = crate::svn::client::AuthOpts {
                 username,
                 password,
@@ -2853,7 +2859,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some(label.to_string());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Msg(Err(background_error())), move || {
             let _ = tx.send(BgDone::Msg(f(svn)));
         });
     }
@@ -2925,7 +2931,13 @@ impl App {
         self.mode = Mode::Browse;
         // 没写东西就别提"已保留" —— 会让人以为有什么东西在等他
         self.notice = Some(Notice::new(
-            if saved {
+            if self.busy.as_deref() == Some("生成提交信息") {
+                if saved {
+                    "已退出提交，草稿已保留；生成仍在后台进行，结束后按 C 继续"
+                } else {
+                    "已退出提交；生成仍在后台进行，结束后按 C 继续"
+                }
+            } else if saved {
                 "已退出提交（内容已保留，按 C 可继续）"
             } else {
                 "已取消提交"
@@ -3087,7 +3099,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some("检查本地改动".into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::RevertCheck(scope.clone(), paths.clone(), Err(background_error())), move || {
             let result = svn.status_paths(&paths);
             let _ = tx.send(BgDone::RevertCheck(scope, paths, result));
         });
@@ -3110,7 +3122,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some(format!("检查回到 r{} 的影响", rev));
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Msg(Err(background_error())), move || {
             let head = match svn.info() {
                 Ok(i) => i.revision,
                 Err(e) => {
@@ -3184,7 +3196,7 @@ impl App {
         let tx = self.tx.clone();
         self.busy = Some(format!("对比 r{from} → r{to}"));
         self.busy_start = Some(Instant::now());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::RangeDiff(from, to, Err(background_error())), move || {
             let res = svn.rev_range_diff(from, to).map(|o| o.stdout);
             let _ = tx.send(BgDone::RangeDiff(from, to, res));
         });
@@ -3215,7 +3227,7 @@ impl App {
         let abs = node.abs.clone();
         self.busy = Some(format!("追溯 {name}"));
         self.busy_start = Some(Instant::now());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Blame(name.clone(), Err(background_error())), move || {
             let res = svn.blame(&abs);
             let _ = tx.send(BgDone::Blame(name, res));
         });
@@ -3227,7 +3239,7 @@ impl App {
         let tx = self.tx.clone();
         self.busy = Some("读取仓库信息".to_string());
         self.busy_start = Some(Instant::now());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Info(Err(background_error())), move || {
             let res = svn.info();
             let _ = tx.send(BgDone::Info(res));
         });
@@ -3372,7 +3384,7 @@ impl App {
             .map(|i| i.rel.clone())
             .collect();
         self.busy = Some("检查远端更新".into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::OutdatedCheck(Err(background_error())), move || {
             let res = svn.outdated().map(|v| (v, local));
             let _ = tx.send(BgDone::OutdatedCheck(res));
         });
@@ -3397,7 +3409,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some("扫描冲突".into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Conflicts(Err(background_error())), move || {
             let res = svn.conflicts().map(|v| {
                 v.into_iter()
                     .map(|e| ConflictItem {
@@ -3424,7 +3436,7 @@ impl App {
 
         let svn = self.svn.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::ConflictContent(Err(background_error())), move || {
             let res = svn.conflict_versions(&path).map(|v| match side {
                 Side::Mine => v.mine,
                 Side::Theirs => v.theirs,
@@ -3644,6 +3656,9 @@ impl App {
         // 连按两下 Ctrl+S 会起两个 svn commit，第二次必然失败
         // （文件已提交），报错还会吓一跳。busy 就是天然的互斥锁。
         if self.busy.is_some() {
+            if let Some(panel) = self.commit.as_mut() {
+                panel.set_hint("后台任务进行中，尚未提交；请等待任务结束后再次提交");
+            }
             return Ok(());
         }
 
@@ -3730,10 +3745,11 @@ impl App {
             }
 
             let out = svn.commit(&msg, &paths)?;
-            let tail = out
+            let committed = out
                 .stdout
                 .lines()
-                .find(|l| l.contains("Committed"))
+                .find(|l| l.trim_start().starts_with("Committed revision "));
+            let tail = committed
                 .unwrap_or("完成")
                 .trim()
                 .to_string();
@@ -3752,10 +3768,17 @@ impl App {
                 .count();
 
             if actual == 0 {
-                return Ok(format!(
-                    "⚠️ 勾选 {n} 项，但 svn 实际提交了 0 项（{tail}）。\n\
-                     缺失文件（!）需先 svn rm；未版本化的新文件需先 svn add。"
-                ));
+                // 有新版本回执时不能提示重试，避免把已完成的提交当成未提交。
+                if committed.is_some() {
+                    return Ok(format!("提交完成 — {tail}"));
+                }
+                return Err(crate::domain::Error::Explained {
+                    summary: "没有提交任何改动（草稿已保留）".into(),
+                    detail: format!(
+                        "勾选 {n} 项，但 svn 实际提交了 0 项。请刷新状态，核对改动是否已被外部恢复；\n\
+                         未版本化的新文件需先 svn add，再重新选择改动提交。"
+                    ),
+                });
             }
             Ok(format!("已提交 {actual} 项 — {tail}"))
         });
@@ -4815,6 +4838,128 @@ mod refresh_tests {
     use ratatui::style::Color;
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；后台 panic 保留草稿并允许再次扫描"]
+    fn panicked_commit_worker_releases_busy_without_losing_draft() {
+        let (_tmp, mut app) = temporary_app();
+        std::fs::write(app.root.join("a.txt"), "changed\n").unwrap();
+        app.reload_sync().unwrap();
+        app.tree.set_checked("a.txt", true);
+        app.commit_drafts.insert(app.svn.root.clone(), "待重试草稿".into());
+        app.commit_paths = vec![app.root.join("a.txt")];
+        app.commit_inflight = true;
+        app.spawn_busy("测试提交", |_| panic!("injected worker panic"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy(), "后台 panic 不能让 busy 永久保留");
+        assert!(!app.commit_inflight);
+        assert_eq!(app.commit_drafts.get(&app.svn.root).map(String::as_str), Some("待重试草稿"));
+        assert!(app.tree.is_checked("a.txt"));
+        assert_eq!(app.notice.as_ref().unwrap().level, NoticeLevel::Error);
+        app.spawn_status(false);
+        assert!(app.is_busy(), "异常后仍能发起下一次扫描");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        assert!(!app.scan_failed);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；独立详情失败与检出进度不能释放检出 busy"]
+    fn readonly_worker_panic_and_checkout_progress_do_not_release_busy() {
+        let (_tmp, mut app) = temporary_app();
+        app.busy = Some("检出".into());
+        spawn_background(
+            app.tx.clone(),
+            BgDone::LogDetail(7, vec!["后台任务异常退出".into()]),
+            || panic!("injected readonly panic"),
+        );
+        let failure = app.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        app.tx.send(BgDone::CheckoutProgress(3, "a.txt".into())).unwrap();
+        app.tx.send(failure).unwrap();
+        app.tick();
+        assert_eq!(app.busy.as_deref(), Some("检出"));
+        assert_eq!(app.busy_prog.as_ref().map(|p| p.0), Some(3));
+        app.tx.send(BgDone::Checkout(Err(background_error()))).unwrap();
+        app.tick();
+        assert!(!app.is_busy());
+        assert_eq!(app.mode, Mode::Checkout);
+        assert!(app.checkout.is_some(), "检出异常后应恢复输入面板");
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；零项提交不能清除待用草稿"]
+    fn zero_item_commit_preserves_draft_for_retry() {
+        let (_tmp, mut app) = temporary_app();
+        // 模拟打开提交面板后，选中改动已被外部恢复：提交目标仍在，但没有新版本。
+        let target = app.root.join("a.txt");
+        app.do_commit_confirmed("零项提交草稿".into(), vec![target]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        assert_eq!(app.svn.log_rev("HEAD", false).unwrap()[0].revision, 1, "零项提交不能产生新版本");
+        assert_eq!(app.commit_drafts.get(&app.svn.root).map(String::as_str), Some("零项提交草稿"));
+        assert!(!app.commit_inflight);
+        assert_eq!(app.commit_paths, vec![app.root.join("a.txt")]);
+        assert_eq!(app.notice.as_ref().unwrap().level, NoticeLevel::Error);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；真正提交后清除草稿与勾选"]
+    fn successful_commit_clears_draft_and_selection() {
+        let (_tmp, mut app) = temporary_app();
+        let target = app.root.join("a.txt");
+        std::fs::write(&target, "changed\n").unwrap();
+        app.reload_sync().unwrap();
+        app.tree.set_checked("a.txt", true);
+        app.do_commit_confirmed("正常提交草稿".into(), vec![target]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        assert_eq!(app.svn.log_rev("HEAD", false).unwrap()[0].revision, 2);
+        assert!(!app.commit_inflight);
+        assert!(!app.commit_drafts.contains_key(&app.svn.root));
+        assert!(app.commit_paths.is_empty());
+        assert!(!app.tree.is_checked("a.txt"));
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；验证生成中提交有反馈，退出保留草稿"]
+    fn commit_generation_busy_submit_explains_wait_and_preserves_draft() {
+        let (_tmp, mut app) = temporary_app();
+        app.commit = Some(CommitPanel::new(
+            vec!["a.txt".into()], Some("人工草稿".into()), vec![Change::new("a.txt", 'M')],
+        ));
+        app.commit_paths = vec![app.root.join("a.txt")];
+        app.mode = Mode::Commit;
+        app.busy = Some("生成提交信息".into());
+        app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)).unwrap();
+        assert!(!app.commit_inflight);
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(140, 40),
+        ).unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(text.contains("尚未提交"));
+        assert_eq!(app.commit.as_ref().unwrap().message(), "人工草稿");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.commit_drafts.get(&app.svn.root).map(String::as_str), Some("人工草稿"));
+        assert!(app.notice.as_ref().unwrap().text.contains("生成仍在后台进行"));
+    }
 
     #[test]
     #[ignore = "需要 svn + svnadmin；验证关闭重开、未填写作者时的迟到结果隔离"]

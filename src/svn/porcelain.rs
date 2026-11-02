@@ -42,20 +42,14 @@ pub fn parse_line(line: &str) -> Option<StatusEntry> {
         return None;
     }
 
-    // 快路径：ASCII 行按字节切，避免每行都做 char 分配（大仓库几十万行很敏感）。
-    // 慢路径兜底多字节内容，保证不 panic。
-    let (cols, rest) = if line.len() >= 8 && line.is_char_boundary(7) {
-        let (c, r) = line.split_at(7);
-        let cols: Vec<char> = c.chars().collect();
-        (cols, r)
-    } else {
-        let mut chars = line.chars();
-        let cols: Vec<char> = chars.by_ref().take(7).collect();
-        if cols.len() < 7 {
-            return None;
-        }
-        (cols, "")
-    };
+    // SVN 的 7 个状态位只能是 ASCII；非 ASCII 前缀不是合法状态行。
+    // 定长数组避免字节数与字符数混淆，也省去每行一次 Vec 分配。
+    let header: [u8; 7] = line.as_bytes().get(..7)?.try_into().ok()?;
+    if !header.is_ascii() {
+        return None;
+    }
+    let cols = header.map(char::from);
+    let rest = line.get(7..)?;
 
     let text = StatusKind::from_sign(cols[0])?;
     let props = StatusKind::from_prop_sign(cols[1])?;

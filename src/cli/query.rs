@@ -32,17 +32,6 @@ pub fn probe(cli: &Cli, svn: &Svn) -> Result<String, Error> {
     ))
 }
 
-/// 把一次实时扫描的结果写进缓存。
-fn save_cache(c: &crate::cache::Cache, svn: &Svn, entries: &[crate::domain::StatusEntry]) -> Result<(), Error> {
-    let mut snap = crate::domain::Snapshot::new(svn.root.to_string_lossy().to_string());
-    snap.ready = true;
-    for e in entries {
-        snap.insert(e.clone());
-    }
-    snap.build_bubbles();
-    c.save(&snap)
-}
-
 /// 缓存只对"默认查询"生效。
 ///
 /// 原因：缓存里存的是**完整**状态快照，而 `--ignored` / `-u` 会改变 `svn status` 的输出
@@ -81,14 +70,8 @@ pub fn status(
                     snap.entries.values().cloned().collect()
                 }
                 None => {
-                    let e = svn.status(&opts)?;
-                    if let Err(err) = save_cache(&c, svn, &e) {
-                        // 缓存写失败不该让命令失败 —— 它只是优化。
-                        if cli.verbose {
-                            eprintln!("[cache] 写入失败（忽略）：{err}");
-                        }
-                    }
-                    e
+                    let snap = c.refresh(|| svn.snapshot(&opts))?;
+                    snap.entries.into_values().collect()
                 }
             },
             None => svn.status(&opts)?,
@@ -206,7 +189,7 @@ pub fn diff(
     if force_page || out.stdout.lines().count() > 40 {
         // 分页器按配置选：`auto` 走探测，也可以钉死 delta / bat / less / none。
         let cfg = crate::config::Config::load();
-        let _ = crate::output::page_with(&out.stdout, Some(&cfg.preview.pager));
+        crate::output::page_with(&out.stdout, Some(&cfg.preview.pager))?;
         return Ok(String::new());
     }
 

@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -60,9 +62,11 @@ class Installer(unittest.TestCase):
         self.tmp.cleanup()
 
     def package(self, architecture: str = 'aarch64', *, version: str = '0.7.1',
-                member: str = 'svnui', link: bool = False) -> Path:
-        asset = self.release / f'svnui-0.7.1-{architecture}-apple-darwin.tar.gz'
-        payload = f'#!/bin/sh\necho "svnui {version}"\n'.encode()
+                member: str = 'svnui', link: bool = False,
+                release_version: str = '0.7.1', payload: bytes | None = None) -> Path:
+        asset = self.release / f'svnui-{release_version}-{architecture}-apple-darwin.tar.gz'
+        if payload is None:
+            payload = f'#!/bin/sh\necho "svnui {version}"\n'.encode()
         with tarfile.open(asset, 'w:gz') as archive:
             entry = tarfile.TarInfo(member)
             entry.mode = 0o755
@@ -169,6 +173,40 @@ class Installer(unittest.TestCase):
     def test_wrong_binary_version_preserves_old_binary(self) -> None:
         self.package(version='0.7.0')
         self.assert_preserved(self.run_installer('--version', '0.7.1'))
+
+    def test_binary_startup_failure_preserves_old_binary(self) -> None:
+        self.package(payload=b'#!/bin/sh\nexit 42\n')
+        result = self.run_installer('--version', '0.7.1')
+        self.assert_preserved(result)
+        self.assertIn('新程序无法运行', result.stderr)
+
+    @unittest.skipUnless(os.environ.get('SVNUI_TEST_BINARY'), '设置 SVNUI_TEST_BINARY 后验证真实 macOS 二进制')
+    def test_native_binary_fresh_install_and_upgrade(self) -> None:
+        self.assertEqual(sys.platform, 'darwin', '原生安装验证必须在 macOS 运行')
+        binary = Path(os.environ['SVNUI_TEST_BINARY']).resolve(strict=True)
+        reported = subprocess.check_output([binary, '--version'], text=True, timeout=10).strip()
+        match = re.fullmatch(r'svnui ([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?)', reported)
+        self.assertIsNotNone(match, reported)
+        assert match is not None
+        version = match[1]
+        # uname 的替身与真实二进制架构对齐，Rosetta 终端也沿用实际进程架构。
+        architecture = subprocess.check_output(['/usr/bin/uname', '-m'], text=True, timeout=10).strip()
+        self.env['TEST_ARCH'] = architecture
+        target = 'aarch64' if architecture == 'arm64' else architecture
+        payload = binary.read_bytes()
+        self.package(target, release_version=version, payload=payload)
+        for upgrade in [False, True]:
+            with self.subTest(upgrade=upgrade):
+                if upgrade:
+                    self.destination.write_bytes(b'OLD_BINARY')
+                else:
+                    self.destination.unlink()
+                result = self.run_installer('--source', 'gitcode', '--version', version)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.destination.read_bytes(), payload)
+                installed = subprocess.check_output([self.destination, '--version'], text=True, timeout=10).strip()
+                self.assertEqual(installed, reported)
+                self.assertFalse(list(self.bin.glob('.svnui-install.*')))
 
 
 if __name__ == '__main__':

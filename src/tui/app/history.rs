@@ -1,6 +1,6 @@
 //! 历史记录的后台加载；状态与结果路由仍由 App 持有。
 
-use super::{App, BgDone, Mode};
+use super::{background_error, spawn_background, App, BgDone, Mode};
 
 impl App {
     /// 首次打开历史时加载多少条。
@@ -34,7 +34,7 @@ impl App {
             (Some(_), false) => "搜索（本地）…".into(),
             (None, _) => "读取历史".into(),
         });
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::LogLoad(Err(background_error()), search.clone(), append), move || {
             let r = if use_search {
                 svn.log_search(limit, &[], search.as_deref())
             } else {
@@ -52,7 +52,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some(format!("读取 r{} 的改动", rev));
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::RevDiff(rev, Err(background_error())), move || {
             let r = svn.rev_diff(rev).map(|o| o.stdout);
             let _ = tx.send(BgDone::RevDiff(rev, r));
         });
@@ -64,7 +64,7 @@ impl App {
         };
         let svn = self.svn.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::LogDetail(rev, vec!["后台任务异常退出；可重新选择版本重试".into()]), move || {
             let lines = match svn.log_rev(&rev.to_string(), true) {
                 Ok(es) => es
                     .into_iter()

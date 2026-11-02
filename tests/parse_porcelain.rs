@@ -9,6 +9,16 @@ use svnui::domain::StatusKind;
 use svnui::svn::porcelain::parse_status;
 
 #[test]
+fn malformed_multibyte_status_prefix_is_rejected_without_panicking() {
+    for line in ["  文  x", "  文    file.txt", "文", "       ", "M      "] {
+        assert!(svnui::svn::porcelain::parse_line(line).is_none(), "{line:?}");
+    }
+    let entry = svnui::svn::porcelain::parse_line("M       目录/中文 文件.txt").unwrap();
+    assert_eq!(entry.path.as_str(), "目录/中文 文件.txt");
+    assert_eq!(entry.text, StatusKind::Modified);
+}
+
+#[test]
 fn parses_all_entries() {
     let v = parse_status(&common::fixture("status_plain.txt"));
     assert_eq!(v.len(), 14, "状态行数量应与样本一致");

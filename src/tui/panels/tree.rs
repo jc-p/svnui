@@ -48,6 +48,12 @@ pub enum TreeMode {
     All,
 }
 
+/// 结构、过滤和勾选未变时复用展示行；光标与视口仍逐帧更新。
+struct TreePresentation {
+    hidden_checked: usize,
+    rows: Vec<ListItem<'static>>,
+}
+
 pub struct TreePanel {
     /// key = 相对路径，根是 ""。
     nodes: HashMap<String, Node>,
@@ -63,6 +69,8 @@ pub struct TreePanel {
     filter: Option<String>,
     /// 是否已经为搜索铺开过目录（避免每敲一个字符都递归一遍）。
     search_loaded: bool,
+    search_incomplete: bool,
+    presentation: Option<TreePresentation>,
     /// 勾选集合（相对路径）。用于提交范围选择。
     ///
     /// 放在 TreePanel 而不是 CommitPanel：
@@ -92,6 +100,8 @@ impl TreePanel {
             filter: None,
             checked: std::collections::HashSet::new(),
             search_loaded: false,
+            search_incomplete: false,
+            presentation: None,
         }
     }
 
@@ -140,6 +150,7 @@ impl TreePanel {
 
     /// 切换当前项的勾选状态。返回切换后是否勾选。
     pub fn toggle_check(&mut self) -> Option<bool> {
+        self.presentation = None;
         if self.check_block_reason().is_some() {
             return None;
         }
@@ -194,6 +205,7 @@ impl TreePanel {
     }
 
     pub fn check_scope(&mut self) -> usize {
+        self.presentation = None;
         let before = self.checked.len();
         let targets = self.scope_committable();
         self.checked.extend(targets);
@@ -201,6 +213,7 @@ impl TreePanel {
     }
 
     pub fn invert_scope(&mut self) -> usize {
+        self.presentation = None;
         for path in self.scope_committable() {
             if !self.checked.remove(&path) {
                 self.checked.insert(path);
@@ -236,6 +249,7 @@ impl TreePanel {
     /// 和 `toggle_check`（走光标、受"能不能勾"限制）不同，
     /// 这是程序化写入：仍然校验可勾性，但不依赖当前光标位置。
     pub fn set_checked(&mut self, rel: &str, on: bool) {
+        self.presentation = None;
         if !self.is_checkable(rel) {
             return;
         }
@@ -247,6 +261,7 @@ impl TreePanel {
     }
 
     pub fn clear_check(&mut self) {
+        self.presentation = None;
         self.checked.clear();
     }
 
@@ -255,6 +270,7 @@ impl TreePanel {
     /// `?`（未版本化）永远不自动勾 —— 它还没纳入版本控制，
     /// 自动勾上会让用户误提交不该进库的东西。
     pub fn check_all_committable(&mut self) -> usize {
+        self.presentation = None;
         let mut added = 0;
         let targets: Vec<String> = self
             .nodes
@@ -303,6 +319,7 @@ impl TreePanel {
     /// 不清的话会留下"看不见但还在"的幽灵勾选：
     /// UI 上不画框了，集合里却还有，下次 Ctrl+A 又冒出来。
     pub fn prune_checked(&mut self) {
+        self.presentation = None;
         // 先收集再删，不能 retain：
         // `self.checked.retain(闭包里读 self.nodes)` 会同时可变借用
         // checked、不可变借用 nodes —— 同一个 self 上两笔借用，编译器不放行。
@@ -326,6 +343,7 @@ impl TreePanel {
     pub fn set_mode(&mut self, mode: TreeMode) {
         self.mode = mode;
         self.search_loaded = false;
+        self.search_incomplete = false;
         self.rebuild_visible();
     }
 
@@ -396,6 +414,7 @@ impl TreePanel {
     pub fn build_from_items(&mut self, items: &[Item], root: &std::path::Path) {
         self.nodes.clear();
         self.loaded_dirs.clear();
+        self.search_incomplete = false;
         self.nodes.insert(
             String::new(),
             Node {
@@ -442,12 +461,10 @@ impl TreePanel {
                         children: Vec::new(),
                     };
                     self.nodes.insert(child_rel.clone(), node);
-                }
-
-                // 挂到父节点（去重）
-                let parent = self.nodes.get_mut(&cur).unwrap();
-                if !parent.children.contains(&child_rel) {
-                    parent.children.push(child_rel.clone());
+                    // 新节点只挂一次；已有路径无需线性扫描所有兄弟节点去重。
+                    if let Some(parent) = self.nodes.get_mut(&cur) {
+                        parent.children.push(child_rel.clone());
+                    }
                 }
 
                 if !is_last {
@@ -509,6 +526,7 @@ impl TreePanel {
 
     /// 重新算可见节点列表（祖先都展开的）。
     fn rebuild_visible(&mut self) {
+        self.presentation = None;
         self.visible.clear();
         self.compact_rows.clear();
         // ⚠️ 先 clone 出来：直接 `match self.filter.as_deref()` 会让不可变借用
@@ -708,6 +726,7 @@ impl TreePanel {
 
     /// 同 `load_dir`，但不重算可见列表 —— 批量加载时用，省掉 N 次遍历。
     fn load_dir_raw(&mut self, rel: &str) -> std::io::Result<()> {
+        self.presentation = None;
         let abs = match self.nodes.get(rel) {
             Some(n) => n.abs.clone(),
             None => return Ok(()),
@@ -738,6 +757,7 @@ impl TreePanel {
             } else {
                 format!("{}/{}", rel, name)
             };
+            let is_new = !self.nodes.contains_key(&child_rel);
             self.nodes.entry(child_rel.clone()).or_insert(Node {
                 name,
                 rel: child_rel.clone(),
@@ -749,9 +769,9 @@ impl TreePanel {
                 expanded: false,
                 children: Vec::new(),
             });
-            if let Some(p) = self.nodes.get_mut(rel) {
-                if !p.children.contains(&child_rel) {
-                    p.children.push(child_rel);
+            if is_new {
+                if let Some(parent) = self.nodes.get_mut(rel) {
+                    parent.children.push(child_rel);
                 }
             }
         }
@@ -781,28 +801,31 @@ impl TreePanel {
         if self.mode != TreeMode::All {
             return;
         }
+        self.search_incomplete = false;
         let mut queue = vec![String::new()];
-
         while let Some(rel) = queue.pop() {
             if self.nodes.len() > max_nodes {
+                self.search_incomplete = true;
                 break;
             }
-            let (depth, loaded, children) = match self.nodes.get(&rel) {
-                Some(n) => (n.depth, self.loaded_dirs.contains(&rel), n.children.clone()),
+            let (depth, loaded, is_dir) = match self.nodes.get(&rel) {
+                Some(n) => (n.depth, self.loaded_dirs.contains(&rel), n.is_dir),
                 None => continue,
             };
-            if depth >= max_depth {
+            if !is_dir {
                 continue;
             }
-            if !loaded {
-                let _ = self.load_dir_raw(&rel);
+            if depth >= max_depth && !loaded {
+                self.search_incomplete = true;
+                continue;
             }
-            if let Some(n) = self.nodes.get(&rel) {
-                for c in &n.children {
-                    queue.push(c.clone());
-                }
+            if !loaded && self.load_dir_raw(&rel).is_err() {
+                self.search_incomplete = true;
+                continue;
             }
-            let _ = children;
+            if let Some(node) = self.nodes.get(&rel) {
+                queue.extend(node.children.iter().cloned());
+            }
         }
     }
 
@@ -838,40 +861,9 @@ impl TreePanel {
         }
     }
 
-    pub fn render(&mut self, f: &mut Frame, area: ratatui::layout::Rect, focused: bool) {
-        let hidden = self.hidden_checked_count();
-        let selection = if hidden > 0 {
-            format!(" 已选 {} · 隐藏 {} ", self.checked_count(), hidden)
-        } else {
-            format!(" 已选 {} ", self.checked_count())
-        };
-        if self.visible.is_empty() {
-            let message = if self.filter.is_some() {
-                "无匹配项，按 / 修改过滤词，Esc 清空过滤"
-            } else if self.mode == TreeMode::Changed {
-                "暂无变更，按 T 查看全部文件，R 重新扫描"
-            } else {
-                "目录为空，按 R 重新扫描"
-            };
-            let block = theme::block()
-                .borders(Borders::ALL)
-                .title(theme::focus_title(self.title(), focused))
-                .title_bottom(Line::from(selection))
-                .border_style(if focused {
-                    theme::Theme::border_active()
-                } else {
-                    theme::Theme::border()
-                });
-            f.render_widget(
-                Paragraph::new(message)
-                    .style(theme::Theme::dim())
-                    .block(block),
-                area,
-            );
-            return;
-        }
+    fn render_rows(&self) -> Vec<ListItem<'static>> {
         let counts = self.directory_counts();
-        let items: Vec<ListItem> = self
+        self
             .visible
             .iter()
             // 保留 (rel, node) 对而不是只留 node：
@@ -942,7 +934,69 @@ impl TreePanel {
 
                 ListItem::new(Line::from(spans))
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn render(&mut self, f: &mut Frame, area: ratatui::layout::Rect, focused: bool) {
+        if self.presentation.is_none() {
+            self.presentation = Some(TreePresentation {
+                hidden_checked: self.hidden_checked_count(),
+                rows: self.render_rows(),
+            });
+        }
+        let Some(presentation) = self.presentation.as_ref() else { return };
+        let hidden = presentation.hidden_checked;
+        let mut selection = if hidden > 0 {
+            format!(" 已选 {} · 隐藏 {} ", self.checked_count(), hidden)
+        } else {
+            format!(" 已选 {} ", self.checked_count())
+        };
+        if self.filter.is_some() && self.search_incomplete {
+            selection.push_str(" · 搜索范围受限 ");
+        }
+        if self.visible.is_empty() {
+            let message = if self.filter.is_some() && self.search_incomplete {
+                "已加载范围内无匹配项\n搜索范围受限，展开目标目录后重试"
+            } else if self.filter.is_some() {
+                "无匹配项，按 / 修改过滤词，Esc 清空过滤"
+            } else if self.mode == TreeMode::Changed {
+                "暂无变更，按 T 查看全部文件，R 重新扫描"
+            } else {
+                "目录为空，按 R 重新扫描"
+            };
+            let block = theme::block()
+                .borders(Borders::ALL)
+                .title(theme::focus_title(self.title(), focused))
+                .title_bottom(Line::from(selection))
+                .border_style(if focused {
+                    theme::Theme::border_active()
+                } else {
+                    theme::Theme::border()
+                });
+            f.render_widget(
+                Paragraph::new(message)
+                    .style(theme::Theme::dim())
+                    .block(block),
+                area,
+            );
+            return;
+        }
+        // 只克隆视口中的行，避免每帧把全部展开项重新交给 List 构造。
+        let height = area.height.saturating_sub(2) as usize;
+        let selected = self.state.selected();
+        let mut offset = self.state.offset().min(self.visible.len().saturating_sub(height));
+        if let Some(selected) = selected {
+            if selected < offset {
+                offset = selected;
+            } else if height > 0 && selected >= offset + height {
+                offset = selected + 1 - height;
+            }
+        }
+        *self.state.offset_mut() = offset;
+        let end = (offset + height).min(presentation.rows.len());
+        let items = presentation.rows[offset..end].iter().cloned();
+        let mut viewport = ListState::default();
+        viewport.select(selected.map(|i| i.saturating_sub(offset)));
 
         let list = List::new(items)
             .block(
@@ -958,7 +1012,7 @@ impl TreePanel {
             )
             .highlight_style(theme::Theme::selected());
 
-        f.render_stateful_widget(list, area, &mut self.state);
+        f.render_stateful_widget(list, area, &mut viewport);
 
         let visible_h = area.height.saturating_sub(2) as usize;
         if self.visible.len() > visible_h {
@@ -1004,6 +1058,58 @@ mod refresh_state_tests {
     fn select(tree: &mut TreePanel, rel: &str) {
         tree.state
             .select(Some(tree.visible.iter().position(|p| p == rel).unwrap()));
+    }
+
+    #[test]
+    fn limited_search_does_not_claim_the_file_is_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested = tmp.path().join("a/b/c/d/e");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("needle.txt"), "exists").unwrap();
+        let mut tree = TreePanel::new();
+        tree.build_from_items(&[], tmp.path());
+        tree.set_mode(TreeMode::All);
+        tree.set_filter(Some("needle".into()));
+        assert!(tree.selected().is_none());
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(90, 10),
+        ).unwrap();
+        let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(text.contains("已加载范围内无匹配项"));
+        assert!(text.contains("搜索范围受限"));
+
+        // 用户明确加载目标目录后，同一关键词可以找到深层文件。
+        tree.load_dir("a/b/c/d").unwrap();
+        tree.load_dir("a/b/c/d/e").unwrap();
+        tree.set_filter(Some("needle".into()));
+        assert!(tree.visible.iter().any(|path| path == "a/b/c/d/e/needle.txt"));
+    }
+
+    #[test]
+    fn viewport_scroll_and_cached_rows_keep_selection_and_checkmarks_current() {
+        let mut tree = TreePanel::new();
+        let items: Vec<_> = (0..200).map(|i| item(&format!("file_{i:03}.txt"), 'M')).collect();
+        tree.build_from_items(&items, Path::new("/wc"));
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(70, 10),
+        ).unwrap();
+        terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
+        select(&mut tree, "file_199.txt");
+        tree.set_checked("file_199.txt", true);
+        let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("[x] M file_199.txt"));
+        assert!(!text.contains("file_000.txt"));
+        assert!(tree.state.offset() > 0);
+
+        tree.clear_check();
+        select(&mut tree, "file_000.txt");
+        let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("[ ] M file_000.txt"));
+        assert_eq!(tree.state.offset(), 0);
     }
 
     #[test]
