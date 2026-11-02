@@ -5,7 +5,7 @@
 svnui 是独立的 Subversion TUI 客户端，基于 Rust 和 [ratatui](https://github.com/ratatui/ratatui)。
 用文件树选择范围，在右侧阅读 diff，再进入提交框完成提交；日常操作可以全程使用键盘。
 
-[下载安装](#下载与安装) · [快速上手](#快速上手) · [快捷键](#tui-键位) · [AI 提交说明](#ai-生成提交信息) · [Q&A](docs/qa.md) · [更新日志](CHANGELOG.md)
+[下载安装](#下载与安装) · [快速上手](#快速上手) · [快捷键](#tui-键位) · [Codex 快速接入](#ai-生成提交信息) · [Q&A](docs/qa.md) · [更新日志](CHANGELOG.md)
 
 ![svnui 主界面：左侧勾选改动，右侧阅读差异](docs/images/overview.png)
 
@@ -25,18 +25,20 @@ svnui 是独立的 Subversion TUI 客户端，基于 Rust 和 [ratatui](https://
 
 ## 下载与安装
 
-当前正式版 **[0.8.0](https://github.com/jc-p/svnui/releases/tag/0.8.0)**，提供 macOS 11+ 的双架构安装包。
+当前正式版 **[0.8.0（GitCode 国内下载）](https://gitcode.com/pjc/svnui/releases/0.8.0)**，提供 macOS 11+ 的双架构安装包。
+GitCode 附件与 [GitHub 原始 Release](https://github.com/jc-p/svnui/releases/tag/0.8.0) 使用相同校验和。
 下载二进制无需 Rust；使用 SVN 功能需要本机有 `svn`，可先运行 `svn --version --quiet` 检查。
 Linux 等其他系统请[从源码构建](#从源码构建)。
 
 ### 一条命令安装或升级（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jc-p/svnui/main/install.sh | bash
+curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/main/install.sh | bash -s -- --source gitcode --version 0.8.0
 ```
 
-脚本识别当前终端架构，下载官方最新正式 Release，校验 SHA256 和二进制版本，
+脚本识别当前终端架构，从 GitCode 下载指定版本，校验 SHA256 和二进制版本，
 再安装到 `~/.local/bin/svnui`。不需要 sudo，不修改 shell 配置；下载、校验或新程序启动失败时保留旧安装。
+GitCode 下载需明确指定已同步的版本；不使用 `latest`。
 
 首次安装后，将用户目录加入当前终端的 PATH 并核对版本：
 
@@ -50,33 +52,43 @@ svnui --version
 指定版本或安装目录：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jc-p/svnui/main/install.sh | bash -s -- --version 0.8.0 --bin-dir "$HOME/.local/bin"
+curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/main/install.sh | bash -s -- --source gitcode --version 0.8.0 --bin-dir "$HOME/.local/bin"
+```
+
+GitHub 网络可用时，也可沿用默认的最新正式版入口：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jc-p/svnui/main/install.sh | bash
 ```
 
 不想执行在线脚本，可以使用下面的官方安装包，按 [Q&A 的手动安装步骤](docs/qa.md#manual-install) 校验并安装。
-GitHub 网页或脚本域名连接失败时，Q&A 也提供已验证的 GitHub CLI 下载方式。
+GitHub 网页或脚本域名连接失败时，优先使用 GitCode 国内入口。
 
 ### 直接下载安装包
 
 | Mac 类型 | `uname -m` | 0.8.0 安装包 |
 |---|---|---|
-| Apple Silicon（M 系列） | `arm64` | [下载 ARM64](https://github.com/jc-p/svnui/releases/download/0.8.0/svnui-0.8.0-aarch64-apple-darwin.tar.gz) |
-| Intel，或运行在 Rosetta 下的终端 | `x86_64` | [下载 x86_64](https://github.com/jc-p/svnui/releases/download/0.8.0/svnui-0.8.0-x86_64-apple-darwin.tar.gz) |
+| Apple Silicon（M 系列） | `arm64` | [下载 ARM64](https://gitcode.com/pjc/svnui/releases/download/0.8.0/svnui-0.8.0-aarch64-apple-darwin.tar.gz) |
+| Intel，或运行在 Rosetta 下的终端 | `x86_64` | [下载 x86_64](https://gitcode.com/pjc/svnui/releases/download/0.8.0/svnui-0.8.0-x86_64-apple-darwin.tar.gz) |
 
-[SHA256SUMS](https://github.com/jc-p/svnui/releases/download/0.8.0/SHA256SUMS) ·
-[源码提交与产物清单](https://github.com/jc-p/svnui/releases/download/0.8.0/manifest.json) ·
-[查看最新 Release](https://github.com/jc-p/svnui/releases/latest)
+[SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.8.0/SHA256SUMS) ·
+[源码提交与产物清单](https://gitcode.com/pjc/svnui/releases/download/0.8.0/manifest.json) ·
+[国内发行版列表](https://gitcode.com/pjc/svnui/releases)
 
 选择 `svnui-版本-架构.tar.gz`，Release 页面里的 **Source code** 是源码，不是可直接运行的程序。
 不确定架构时先执行 `uname -m`，不要凭文件名猜。
 
 ### Homebrew
 
+首次安装使用 GitCode 仓库内的 formula，tap 名仍为 `jc-p/svnui`：
+
 ```bash
-brew tap jc-p/svnui
+brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
 brew install jc-p/svnui/svnui
 ```
 
+**已经添加过 GitHub tap 的用户，先按 [Q&A 换源](docs/qa.md#domestic-tap)**；
+只给 Homebrew 本体配置中科大等镜像，不会更换自定义 tap 和安装包的下载地址。
 若 Homebrew 提示第三方 tap 未受信任，再按提示执行 `brew trust --tap jc-p/svnui`。
 升级前先核对 formula 提供的版本：
 
@@ -86,7 +98,7 @@ brew info jc-p/svnui/svnui
 brew upgrade jc-p/svnui/svnui
 ```
 
-GitHub Release 与 Homebrew tap 分别发布；如果 formula 尚未提供需要的版本，使用上面的安装脚本或直接下载。
+GitCode Release、仓库内 formula 与 GitHub tap 分别更新；如果 formula 尚未提供需要的版本，使用上面的安装脚本或直接下载。
 不混用安装来源时更容易升级；已有多个 `svnui` 时见 [Q&A：升级后仍运行旧版](docs/qa.md#old-version)。
 
 ### 从源码构建
@@ -195,15 +207,23 @@ svnui preview ./report.xlsx
 ## AI 生成提交信息
 
 提交框按 `Ctrl+G` 生成可编辑候选，不自动提交。未启用 AI 或请求失败时使用本地规则，并显示来源或失败原因。
-推荐复用已经安装、登录的 Codex CLI：
+**升级 svnui 会保留原配置，不会自动启用或切换到 Codex。** 已有 Codex CLI 的用户按下面三步接入；
+尚未安装 CLI 或只有 Codex 桌面端的用户，先看[首次安装与登录](docs/ai-commit.md#准备-codex-cli)。
+
+**1. 检查本机 Codex，并定位 svnui 配置文件。** 在准备启动 svnui 的终端中，进入 SVN 工作副本后运行：
 
 ```bash
+cd /path/to/your/working-copy
 codex --version
 codex login status
-svnui llm --preset codex
+svnui config --init
+svnui config --path
 ```
 
-最后一条只打印示例，不写配置。将以下内容合并到配置文件的 `[llm]` 段：
+登录不可用时先运行 `codex login`，完成后重新检查。`--init` 只补缺失的配置，不覆盖已有文件；
+`--path` 打印实际路径，默认是 `~/.config/svnui/config.toml`，也支持 `SVNUI_CONFIG` / `XDG_CONFIG_HOME`。
+
+**2. 打开上一步打印的文件，修改已有 `[llm]` 段中的对应字段。** 没有该段时再添加：
 
 ```toml
 [llm]
@@ -214,10 +234,22 @@ timeout_secs = 90
 send_diff = false
 ```
 
-默认配置路径是 `~/.config/svnui/config.toml`，已有 `[llm]` 时修改该段，避免重复。
-无需另填模型地址和 Key，Codex CLI 读取自己的配置与登录。默认只发送勾选文件路径和状态；`send_diff = true` 才附带差异正文。
+保存时避免重复的 `[llm]` 或同名字段。`svnui llm --preset codex` 只打印上面的配置示例，不写配置；
+不要用 `>` 将示例覆盖到整个配置文件。无需另填模型地址和 Key，Codex CLI 读取自己的配置与登录。
 
-完整配置、数据范围、超时与其他模型通道见 [AI 提交说明指南](docs/ai-commit.md)。
+**3. 验证后重新打开界面。** 以下检查不需要进入 SVN 工作副本：
+
+```bash
+svnui llm
+svnui llm --test
+```
+
+第一条应显示 `预设: codex`、`启用: true`；第二条会发送最小请求，成功时显示 `连通正常` 和 `通道: Codex CLI`。
+自检不发送工作副本内容，会使用模型服务额度。保存配置后退出旧界面，在 SVN 工作副本中重新运行 `svnui tui`，
+勾选文件 → `C` → `Ctrl+G` 生成候选，再人工核对后提交。
+默认只发送勾选文件路径和状态；`send_diff = true` 才附带差异正文。
+
+接入失败、旧 HTTP 配置迁移、团队分发与数据范围见 [AI 提交说明指南](docs/ai-commit.md)。
 
 ## 文档与开发
 

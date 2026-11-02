@@ -116,3 +116,33 @@ svnui --version
 bash -n install.sh
 python3 -B -m unittest discover -s tests -p install_script.py
 ```
+
+## 同步 GitCode 国内分发
+
+GitCode 项目为 `https://gitcode.com/pjc/svnui`。同一仓库提供源码、安装脚本和 `Formula/svnui.rb`；
+GitHub 的 `jc-p/homebrew-svnui` 仍由原有发布流程维护。`dist.sh` 不会自动上传 GitCode。
+
+1. 完成 GitHub 正式发布并保留 `dist/releases/<版本>`；确认 manifest 的源码提交、版本及双架构 SHA256。
+2. 将源码 `main` 和该版本 tag 推送到 GitCode，保留原 GitHub origin，不使用 `--mirror` 或强推。
+
+```bash
+git push https://gitcode.com/pjc/svnui.git main refs/tags/<版本>
+```
+
+3. 在 GitCode 项目「发行版」中选择已有 tag，上传该目录的两份 `.tar.gz`、`SHA256SUMS`、`manifest.json`，再发布。
+   复用原附件，不重打包、不覆盖原版本；说明中记录原源码提交与 GitHub Release 链接。
+4. 用不带 Cookie、Token 的请求下载全部四份附件，逐一比对本地校验和。公开下载地址为：
+
+```text
+https://gitcode.com/pjc/svnui/releases/download/<版本>/<附件名>
+```
+
+5. 只有匿名下载及校验通过后，更新本仓库 `Formula/svnui.rb` 的双架构地址、SHA256 和版本测试，
+   并更新 README / Q&A 的国内版本入口。提交推送到 GitCode `main` 后，再从临时安装目录验证安装脚本。
+
+```bash
+bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目录/bin
+```
+
+国内入口明确指定版本；GitCode `releases/latest` 不提供 GitHub 式版本跳转。
+上传、匿名下载或校验失败时，保留 GitHub 发布和现有 formula，不切换到未验证的附件。

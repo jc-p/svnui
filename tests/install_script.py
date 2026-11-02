@@ -22,7 +22,8 @@ if name == 'uname':
 url = args[-1]
 with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write(json.dumps(args) + '\n')
-assert url.startswith('https://github.com/jc-p/svnui/releases/')
+base = os.environ.get('TEST_BASE', 'https://github.com/jc-p/svnui/releases')
+assert url.startswith(base + '/')
 assert args[args.index('--proto') + 1] == '=https'
 assert args[args.index('--proto-redir') + 1] == '=https'
 if url.endswith('/latest'):
@@ -102,6 +103,33 @@ class Installer(unittest.TestCase):
         calls = (self.root / 'calls').read_text()
         self.assertNotIn('/latest', calls)
         self.assertIn('x86_64-apple-darwin', calls)
+
+    def test_gitcode_downloads_only_from_domestic_release(self) -> None:
+        for architecture in ['aarch64', 'x86_64']:
+            with self.subTest(architecture=architecture):
+                self.package(architecture)
+                self.env['TEST_ARCH'] = 'arm64' if architecture == 'aarch64' else 'x86_64'
+                self.env['TEST_BASE'] = 'https://gitcode.com/pjc/svnui/releases'
+                result = self.run_installer('--source', 'gitcode', '--version', '0.7.1')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(subprocess.check_output([self.destination, '--version'], text=True).strip(),
+                                 'svnui 0.7.1')
+        calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(call[-1].startswith(self.env['TEST_BASE'] + '/download/0.7.1/')
+                            for call in calls))
+
+    def test_gitcode_requires_version_and_rejects_unknown_source_before_download(self) -> None:
+        for args in [('--source', 'gitcode'), ('--source', 'unknown'), ('--source',)]:
+            with self.subTest(args=args):
+                self.assert_preserved(self.run_installer(*args))
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_gitcode_checksum_failure_preserves_old_binary(self) -> None:
+        self.env['TEST_BASE'] = 'https://gitcode.com/pjc/svnui/releases'
+        sums = self.release / 'SHA256SUMS'
+        sums.write_text('0' * 64 + '  ' + sums.read_text().split()[1] + '\n')
+        self.assert_preserved(self.run_installer('--source', 'gitcode', '--version', '0.7.1'))
 
     def test_invalid_platform_architecture_and_version_do_not_write(self) -> None:
         for overrides, args in [({'TEST_OS': 'Linux'}, []), ({'TEST_ARCH': 'riscv64'}, []),

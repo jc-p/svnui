@@ -3,14 +3,16 @@
 set -euo pipefail
 
 VERSION="latest"
+SOURCE="github"
 BIN_DIR="${HOME}/.local/bin"
 STAGE=""
 PENDING=""
 RELEASES="https://github.com/jc-p/svnui/releases"
 
 usage() {
-  echo '用法: bash install.sh [--version 0.8.0] [--bin-dir DIR]'
+  echo '用法: bash install.sh [--source github|gitcode] [--version 0.8.0] [--bin-dir DIR]'
   echo '默认安装最新正式 Release 到 ~/.local/bin，不安装 SVN、不修改 PATH 配置。'
+  echo 'GitCode 国内下载需同时指定 --source gitcode --version <版本>。'
 }
 fail() { echo "错误: $*" >&2; exit 1; }
 cleanup() {
@@ -21,14 +23,28 @@ trap cleanup EXIT
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --version|--bin-dir)
+    --version|--bin-dir|--source)
       [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || fail "$1 缺少参数"
-      if [ "$1" = --version ]; then VERSION="$2"; else BIN_DIR="$2"; fi
+      case "$1" in
+        --version) VERSION="$2" ;;
+        --bin-dir) BIN_DIR="$2" ;;
+        --source) SOURCE="$2" ;;
+      esac
       shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "未知参数: $1" ;;
   esac
 done
+
+# 两个固定的项目发布源，不接受任意 URL；校验与安装流程保持相同。
+case "$SOURCE" in
+  github) ;;
+  gitcode)
+    RELEASES="https://gitcode.com/pjc/svnui/releases"
+    [ "$VERSION" != latest ] || fail 'GitCode 下载请用 --version 指定已同步的版本，例如 --version 0.8.0'
+    ;;
+  *) fail '下载源无效；可选 github、gitcode' ;;
+esac
 
 [ "$(uname -s)" = Darwin ] || fail '预编译安装包目前仅支持 macOS；其他系统请按 README 从源码构建'
 case "$(uname -m)" in
@@ -40,7 +56,7 @@ for cmd in curl tar shasum awk mktemp install; do
   command -v "$cmd" >/dev/null || fail "缺少命令: $cmd"
 done
 
-# 只使用 HTTPS 的官方 Release；跟随最新版本跳转，不依赖 gh、jq、Rust 或 API token。
+# 只使用 HTTPS 的项目 Release；GitHub 可跟随最新版本跳转，不依赖 gh、jq、Rust 或 API token。
 download() {
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --fail --silent --show-error --location --retry 2 \
@@ -56,7 +72,7 @@ fi
 
 ASSET="svnui-${VERSION}-${TARGET}.tar.gz"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/svnui-install.XXXXXX")"
-echo "下载 svnui ${VERSION} (${TARGET})"
+echo "下载 svnui ${VERSION} (${TARGET}，来源 ${SOURCE})"
 download --output "$STAGE/$ASSET" "$RELEASES/download/$VERSION/$ASSET" \
   || fail '安装包下载失败；已有安装未修改'
 download --output "$STAGE/SHA256SUMS" "$RELEASES/download/$VERSION/SHA256SUMS" \

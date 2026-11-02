@@ -15,14 +15,14 @@
 `aarch64-apple-darwin`，`x86_64` 选择 `x86_64-apple-darwin`。Rosetta 终端可能报告 `x86_64`，
 此时选择 Intel 包也可以在该运行环境中使用。
 
-下载 [最新 Release](https://github.com/jc-p/svnui/releases/latest) 中的 `svnui-版本-架构.tar.gz`。
+下载 [GitCode 国内发行版](https://gitcode.com/pjc/svnui/releases) 中的 `svnui-版本-架构.tar.gz`。
 **Source code** 是源码，需要 Rust 编译。其他系统没有对应预编译包时，从源码构建，不要尝试运行 macOS 包。
 无法判断架构时停在 `uname -m` 的检查结果，不要关闭系统保护来强行运行不匹配的程序。
 
 ### Q：不用在线安装脚本，怎样手动安装？
 
-以 Apple Silicon 的 0.8.0 为例：将 [安装包](https://github.com/jc-p/svnui/releases/download/0.8.0/svnui-0.8.0-aarch64-apple-darwin.tar.gz)
-和 [SHA256SUMS](https://github.com/jc-p/svnui/releases/download/0.8.0/SHA256SUMS) 下载到 `~/Downloads`。
+以 Apple Silicon 的 0.8.0 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.8.0/svnui-0.8.0-aarch64-apple-darwin.tar.gz)
+和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.8.0/SHA256SUMS) 下载到 `~/Downloads`。
 
 先校验实际下载的那一个包，预期显示文件名与 `OK`：
 
@@ -45,7 +45,11 @@ chmod 755 "$HOME/.local/bin/svnui"
 
 ### Q：GitHub 下载失败，或者下载回来的是 HTML？
 
-使用 README 中的官方 Release 附件直链。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
+优先使用 [README 的 GitCode 国内安装入口](../README.md#下载与安装)，脚本、校验清单和安装包均从国内地址取得，
+不要求下载者登录或提供 Token。`--source gitcode` 必须搭配 `--version 0.8.0` 等已同步版本；
+GitCode 的 `releases/latest` 不提供安装脚本所需的版本跳转。
+
+也可使用 GitHub 原始 Release 附件。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
 本项目安装脚本已包含这两项，并检查 SHA256、压缩包内容和二进制版本。
 本次实测遇到过 `github.com:443` 超时、`raw.githubusercontent.com` 连接重置，但 GitHub API 仍可用。
 这不是“Release 不存在”；源码脚本域名和 Release 附件域名也可能分别被网络策略阻断。
@@ -63,6 +67,29 @@ cd "$HOME/Downloads/svnui-0.8.0"
 
 此时手动校验命令从当前目录执行，无需再切回 `~/Downloads`。
 GitHub CLI 也无法访问时，先处理本机网络；不会自动改走未知镜像，也不能跳过校验安装。
+
+<a id="domestic-tap"></a>
+### Q：Homebrew 已配国内镜像，为什么 svnui 更新仍连接 GitHub？
+
+Homebrew 本体镜像不覆盖第三方 tap。旧的 `jc-p/svnui` 来自 GitHub，需重新注册到 GitCode。
+先确认旧 tap 内没有自己修改或新增的 formula；无法判断时先使用 README 的国内安装脚本，不移除旧 tap。
+以下操作仅重新注册 tap，不卸载已经安装的 svnui：
+
+```bash
+brew untap --force jc-p/svnui
+brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
+brew info jc-p/svnui/svnui
+```
+
+预期 `brew info` 显示 0.8.0，并使用 GitCode 下载地址。然后升级：
+
+```bash
+HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade jc-p/svnui/svnui
+svnui --version
+```
+
+这里只跳过本次其他 tap 的自动刷新；后续 `brew update` 会从 GitCode 更新此 tap。
+若升级后版本仍旧，见[程序路径检查](#old-version)。不需要改全局 Git URL 重写或关闭 TLS 校验。
 
 ### Q：macOS 提示“无法打开”或开发者无法验证？
 
@@ -235,6 +262,13 @@ SVN 将 `--limit` 应用在 `--search` 之前，最近一批没有本人记录�
 
 <a id="ai-commit"></a>
 ## Codex 生成提交信息
+
+### Q：升级后，如何快速接入 Codex？
+
+升级保留旧配置，不会自动切换模型通道。按 [README 的三步接入](../README.md#ai-生成提交信息)
+检查 CLI 与登录、用 `svnui config --path` 定位配置、修改已有 `[llm]` 段，再运行 `svnui llm --test`。
+`svnui llm --preset codex` 只打印示例，不会保存配置。
+首次安装 CLI、旧配置迁移和团队分发见 [完整接入步骤](ai-commit.md#复用本机-codex推荐)。
 
 ### Q：Codex 已登录，Ctrl+G 为什么还是本地规则？
 

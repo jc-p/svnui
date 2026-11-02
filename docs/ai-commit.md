@@ -7,16 +7,46 @@
 
 ## 复用本机 Codex（推荐）
 
-Codex 通道从 **0.7.2** 起提供，安装上面的正式版即可使用，无需从源码编译。
-需要安装 Codex CLI，并在启动 svnui 的同一终端中确认程序和登录可用：
+Codex 通道从 **0.7.2** 起提供，按 [README](../README.md#下载与安装) 安装或升级即可使用，无需从源码编译。
+升级保留已有配置，不会自动启用 AI，也不会把原有 HTTP 通道切换成 Codex。
+
+### 准备 Codex CLI
+
+已经能在终端使用 Codex 的用户直接检查下面两项。尚未安装 CLI 或只有桌面端的用户，
+先按 [Codex CLI 官方安装说明](https://developers.openai.com/codex/cli/) 安装命令行程序，
+再运行 `codex login` 完成自己的登录。在准备启动 svnui 的同一终端中检查：
 
 ```bash
+svnui --version
 codex --version
 codex login status
-svnui llm --preset codex
 ```
 
-最后一条只输出配置示例，不联网、不写配置。将示例合并到已有配置的 `[llm]` 段，避免重复段：
+预期：svnui 版本不低于 0.7.2，Codex 可执行且登录状态可用。当前项目已验证的 CLI 版本为 0.163.0；
+这不是最低版本承诺，旧 CLI 参数不兼容时见 [Q&A](qa.md#ai-commit)。
+已有公司网关或自定义模型的用户继续使用自己的 Codex CLI 配置，不需要再次登录或改服务商；
+`login status` 只检查认证状态，实际模型权限和连通性在后面的 `--test` 中确认。
+
+### 找到配置并启用 Codex
+
+在同一终端进入已有 SVN 工作副本，初始化缺失的配置，再取得实际路径。
+当前 `svnui config` 仍需工作副本环境：
+
+```bash
+cd /path/to/your/working-copy
+svnui config --init
+svnui config --path
+```
+
+`--init` 在文件已存在时保留原内容；不要加 `--force`。路径优先级是 `SVNUI_CONFIG` →
+`$XDG_CONFIG_HOME/svnui/config.toml` → `~/.config/svnui/config.toml`，以 `--path` 输出为准。
+用文本编辑器打开该文件，例如：
+
+```bash
+vi "$(svnui config --path)"
+```
+
+在已有 `[llm]` 段中逐项修改下面的字段，没有该段时再添加。保留其他配置段，同名字段不要重复：
 
 ```toml
 [llm]
@@ -27,14 +57,45 @@ timeout_secs = 90
 send_diff = false
 ```
 
+`svnui llm --preset codex` 只打印这类示例，不联网、不写配置；执行它不等于已经启用。
+不要运行 `svnui llm --preset codex > 配置文件`，这会覆盖主题、SVN 等其他设置。
+已有 DeepSeek / 智谱 / Ollama 配置时，只需修改上面这些字段，原有 HTTP 字段可以保留。
 无需再填写模型、服务商地址或 API Key：由 Codex CLI 自己读取本机配置与登录，尊重 `CODEX_HOME`。
 `codex_bin` 也可填可执行文件的绝对路径。切换为 Codex 后，原有 `base_url`、`model`、`api_key_env`
 不再参与请求；桌面端某次聊天临时选择的模型不保证等于 CLI 配置，需以 CLI 实际生效配置为准。
+
+### 自检后重新打开界面
+
+保存配置后运行：
 
 ```bash
 svnui llm        # 查看通道和生效策略，不联网
 svnui llm --test # 只发送最小 OK 请求，验证 Codex 实际连通性
 ```
+
+第一条应显示 `预设: codex`、`启用: true`、`发送 diff: false`；第二条成功时显示 `连通正常` 和
+`通道: Codex CLI`，失败返回非零退出码。`--test` 不发送工作副本内容，但会实际请求模型并使用服务额度。
+检查通过后退出已打开的旧界面，在 SVN 工作副本中重新运行 `svnui tui`，勾选文件，按 `C` → `Ctrl+G`。
+核对候选及来源，再按 `Ctrl+S` / `F2` 提交；生成不会自动提交。
+
+| 检查结果 | 下一步 |
+|---|---|
+| 找不到 `codex` | 先完成 CLI 安装；或用 `command -v codex` 找到路径，填入 `codex_bin` 的绝对路径 |
+| 登录不可用或自检提示认证失败 | 在同一终端检查 Codex 登录；使用标准登录时运行 `codex login`，使用公司配置时核对该配置及认证 |
+| 仍显示其他预设或 `启用: false` | 核对 `svnui config --path` 对应的文件，确认修改的是唯一的 `[llm]` 段并已保存 |
+| TOML 无法解析 | 修正重复段、重复字段或引号错误，再运行 `svnui llm`；不要把回退规则当成接通 |
+| CLI 参数不兼容、超时或执行失败 | 按 [Q&A](qa.md#ai-commit) 检查 CLI 版本、超时、网络、模型权限与额度 |
+
+无法判断时停在自检步骤，保留 `svnui --version`、`codex --version` 和脱敏后的失败提示供排查；
+不要分享 Key、认证文件或整份 Codex 私有配置。
+
+### 给其他人分发接入步骤
+
+给同事发送本指南和上面的 `[llm]` 片段即可。每个人在自己的机器上安装 CLI、完成认证并合并配置，
+再各自执行 `svnui llm --test`。无需复制你的 Codex 认证文件或整份 svnui 配置。
+若使用非默认 `CODEX_HOME`，应在启动 svnui 前设置为该用户机器上的绝对路径，不能照搬他人的路径。
+
+## 数据范围与运行边界
 
 生成在独立临时目录运行，只传入本次勾选的文件清单，启用 `send_diff` 后才附带差异正文。
 任务禁用工程说明、技能说明、MCP、插件、hooks 和内置工具，不执行自动提交；超时返回本地规则。
