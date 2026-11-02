@@ -145,4 +145,6 @@ bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目�
 ```
 
 国内入口明确指定版本；GitCode `releases/latest` 不提供 GitHub 式版本跳转。
+安装脚本使用 `https://raw.gitcode.com/pjc/svnui/raw/<源码提交>/install.sh` 的固定提交地址；
+本次实测 `raw/main` 在推送后返回 403，而固定提交可正常下载。后续更新 README 时先验证固定提交的脚本内容。
 上传、匿名下载或校验失败时，保留 GitHub 发布和现有 formula，不切换到未验证的附件。

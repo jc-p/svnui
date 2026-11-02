@@ -33,12 +33,13 @@ Linux 等其他系统请[从源码构建](#从源码构建)。
 ### 一条命令安装或升级（推荐）
 
 ```bash
-curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/main/install.sh | bash -s -- --source gitcode --version 0.8.0
+curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh | bash -s -- --source gitcode --version 0.8.0
 ```
 
 脚本识别当前终端架构，从 GitCode 下载指定版本，校验 SHA256 和二进制版本，
 再安装到 `~/.local/bin/svnui`。不需要 sudo，不修改 shell 配置；下载、校验或新程序启动失败时保留旧安装。
 GitCode 下载需明确指定已同步的版本；不使用 `latest`。
+脚本链接固定到已验证的源码提交，避免分支原文地址不可用或更新时内容漂移。
 
 首次安装后，将用户目录加入当前终端的 PATH 并核对版本：
 
@@ -52,7 +53,7 @@ svnui --version
 指定版本或安装目录：
 
 ```bash
-curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/main/install.sh | bash -s -- --source gitcode --version 0.8.0 --bin-dir "$HOME/.local/bin"
+curl -fsSL https://raw.gitcode.com/pjc/svnui/raw/5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh | bash -s -- --source gitcode --version 0.8.0 --bin-dir "$HOME/.local/bin"
 ```
 
 GitHub 网络可用时，也可沿用默认的最新正式版入口：
