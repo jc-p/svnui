@@ -160,17 +160,19 @@ enum BgDone {
     /// (变更条目, 工作副本根)
     Status(bool, crate::domain::Result<(Vec<crate::tui::panels::Item>, PathBuf, String)>),
     Msg(crate::domain::Result<String>),
-    /// 日志加载/搜索完成：(结果, 搜索词, 是否追加到现有列表)。
+    /// 日志加载/搜索完成：(查询代次, 结果, 搜索词, 是否追加到现有列表)。
     ///
     /// 带搜索词是因为：搜索结果回来时要把它设进面板的 filter，
     /// 让标题显示"搜索：xxx，N 条"。不记住的话无法区分
     /// "用户清空了搜索"还是"结果属于旧搜索"。
     LogLoad(
+        u64,
         crate::domain::Result<Vec<crate::domain::LogEntry>>,
         Option<String>,
         bool,
     ),
-    LogDetail(u64, Vec<String>),
+    /// (查询代次, 版本号, 该提交的全部改动路径)。
+    LogDetail(u64, u64, Vec<String>),
     /// 检出的**中间进度**：(已落盘条目数, 最后一项)。
     ///
     /// 只在检出过程中发，由调用方节流（约 10 次/秒）。
@@ -204,16 +206,16 @@ enum BgDone {
     RepoList(String, crate::domain::Result<Vec<crate::svn::parser::DirEntry>>),
     /// 冲突文件列表加载完成。
     Conflicts(crate::domain::Result<Vec<ConflictItem>>),
-    /// 某个历史版本的完整 diff。
-    RevDiff(u64, crate::domain::Result<String>),
+    /// 某个历史版本在当前查询范围内的 diff：(查询代次, 版本号, 结果)。
+    RevDiff(u64, u64, crate::domain::Result<String>),
     /// 冲突三路内容加载完成。
     ConflictContent(crate::domain::Result<String>),
     /// `svn blame` 结果（展示名, 输出）。
     Blame(String, crate::domain::Result<String>),
     /// `svn info` 结果（工作副本信息，只读展示）。
     Info(crate::domain::Result<crate::domain::RepoInfo>),
-    /// 两个版本之间的 diff（基准版本, 目标版本, 结果）。
-    RangeDiff(u64, u64, crate::domain::Result<String>),
+    /// 两个版本之间的 diff（查询代次, 基准版本, 目标版本, 结果）。
+    RangeDiff(u64, u64, u64, crate::domain::Result<String>),
 }
 
 pub struct App {
@@ -235,6 +237,12 @@ pub struct App {
     preview_focused: bool,
     image_picker: ImageSupport,
     logpanel: Option<LogPanel>,
+    /// 打开历史时锁定；None 表示整个工作副本，不受树上勾选影响。
+    log_path: Option<PathBuf>,
+    /// 丢弃退出、换范围或刷新之前发出的历史查询结果。
+    log_generation: u64,
+    /// 只在历史读取拥有 busy 时释放它，避免退出历史时解除其他任务的保护。
+    log_read_pending: bool,
     checkout: Option<CheckoutPanel>,
     workflow: Option<crate::tui::panels::workflow::WorkflowPanel>,
     workflow_preparing: bool,
@@ -367,6 +375,9 @@ impl App {
             preview_focused: false,
             image_picker,
             logpanel: None,
+            log_path: None,
+            log_generation: 0,
+            log_read_pending: false,
             checkout: None,
             workflow: None,
             workflow_preparing: false,
@@ -637,6 +648,9 @@ impl App {
         self.diff = None;
         self.preview = None;
         self.logpanel = None;
+        self.log_path = None;
+        self.log_generation = self.log_generation.wrapping_add(1);
+        self.log_read_pending = false;
         self.conflict = None;
         self.repo = None;
         self.workflow = None;
@@ -1204,7 +1218,9 @@ impl App {
                         self.notify_error("操作失败", &e);
                     }
                 }
-                BgDone::LogLoad(Ok(entries), search, append) => {
+                BgDone::LogLoad(generation, _, _, _) if generation != self.log_generation => {}
+                BgDone::LogLoad(_, Ok(entries), search, append) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     let n = entries.len();
                     match (&mut self.logpanel, append) {
@@ -1217,10 +1233,15 @@ impl App {
                         }
                     }
                     if let Some(p) = self.logpanel.as_mut() {
+                        p.set_path(self.log_path.as_ref().map(|path| short_rel(&path.to_string_lossy(), &self.root)));
                         // 服务端搜过的只设标题、不再本地过滤：
                         // 结果已经是筛过的，重复过滤可能因大小写误杀。
                         if search.is_some() {
-                            p.set_server_search(search.clone());
+                            if self.svn.supports_log_search() {
+                                p.set_server_search(search.clone());
+                            } else {
+                                p.set_filter(search.clone());
+                            }
                         }
                     }
                     if n == 0 {
@@ -1231,7 +1252,8 @@ impl App {
                     }
                     self.spawn_log_detail();
                 }
-                BgDone::LogLoad(Err(e), search, _) => {
+                BgDone::LogLoad(_, Err(e), search, _) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     // 搜索失败要特别处理：可能是旧 svn 不支持 --search。
                     // 明确告诉用户降级到"只搜已加载的"，而不是笼统说"失败"。
@@ -1413,7 +1435,9 @@ impl App {
                     }
                 }
 
-                BgDone::RevDiff(rev, res) => {
+                BgDone::RevDiff(generation, _, _) if generation != self.log_generation => {}
+                BgDone::RevDiff(_, rev, res) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     match res {
                         Ok(text) => {
@@ -1442,7 +1466,7 @@ impl App {
                                         Line::from(Span::styled(l.to_string(), st))
                                     })
                                     .collect();
-                                let title = format!("r{} 的改动", rev);
+                                let title = format!("{} · r{} 的改动", self.log_scope_label(), rev);
                                 self.diff = Some(PreviewPanel::with_lines(
                                     PreviewKind::Diff,
                                     title,
@@ -1500,12 +1524,14 @@ impl App {
                     ));
                     self.mode = Mode::Diff;
                 }
-                BgDone::RangeDiff(from, to, Ok(out)) => {
+                BgDone::RangeDiff(generation, _, _, _) if generation != self.log_generation => {}
+                BgDone::RangeDiff(_, from, to, Ok(out)) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     if out.trim().is_empty() {
                         self.notice = Some(Notice::new(format!("r{from} 到 r{to} 之间没有改动")));
                     } else {
-                        let name = format!("r{from} → r{to}");
+                        let name = format!("{} · r{from} → r{to}", self.log_scope_label());
                         self.diff = Some(PreviewPanel::diff_with_limits(
                             name,
                             &shorten_paths(&out, &self.root.to_string_lossy()),
@@ -1515,7 +1541,8 @@ impl App {
                         self.mode = Mode::Diff;
                     }
                 }
-                BgDone::RangeDiff(_, _, Err(e)) => {
+                BgDone::RangeDiff(_, _, _, Err(e)) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     self.notify_error("读取版本区间改动失败", &e);
                 }
@@ -1550,7 +1577,8 @@ impl App {
                         p.set_hint(format!("检出失败：{}", e));
                     }
                 }
-                BgDone::LogDetail(rev, lines) => {
+                BgDone::LogDetail(generation, rev, lines) => {
+                    if generation != self.log_generation { continue; }
                     if let Some(p) = self.logpanel.as_mut() {
                         p.set_detail(rev, lines);
                     }
@@ -2094,7 +2122,8 @@ impl App {
             KeyCode::Char('u') => self.do_update(),
             KeyCode::Char('U') => self.do_update_to_rev(),
             KeyCode::Char('h') | KeyCode::Char('H') => self.do_doctor(),
-            KeyCode::Char('l') | KeyCode::Char('L') => self.open_log(),
+            KeyCode::Char('l') => self.open_path_log(),
+            KeyCode::Char('L') => self.open_log(),
             _ => {}
         }
         Ok(())
@@ -2233,7 +2262,7 @@ impl App {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 self.diff = None;
-                self.mode = Mode::Browse;
+                self.mode = if self.logpanel.is_some() { Mode::Log } else { Mode::Browse };
                 self.preview_focused = false;
                 self.spawn_preview();
             }
@@ -2502,17 +2531,22 @@ impl App {
     }
 
     fn handle_log_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
+        if self.busy.is_some() && !matches!(key.code,
+            KeyCode::Esc | KeyCode::Char('q' | 'l' | 'L' | 'j' | 'k') | KeyCode::Up | KeyCode::Down) {
+            self.notice = Some(Notice::new("后台任务进行中，请稍候再操作"));
+            return Ok(());
+        }
         // 日志没读出来时（比如连不上服务器），也要能操作：
         // 否则面板上写着"按 R 重试"，按了却没反应。
         if self.logpanel.is_none() {
             match key.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.log_error = None;
-                    self.open_log();
+                    self.reload_log();
                 }
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('l') | KeyCode::Char('L') => {
                     self.log_error = None;
-                    self.mode = Mode::Browse;
+                    self.close_log();
                 }
                 _ => {}
             }
@@ -2532,8 +2566,7 @@ impl App {
                 return Ok(());
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('l') | KeyCode::Char('L') => {
-                self.logpanel = None;
-                self.mode = Mode::Browse;
+                self.close_log();
                 return Ok(());
             }
             // /：在历史里搜
@@ -2548,7 +2581,8 @@ impl App {
             // 更早/更精确的定位靠 / 搜索（走服务端 --search）。
             KeyCode::Char('n') | KeyCode::Char('N') => {
                 let have = panel.len();
-                self.spawn_log_load(None, have + self.log_page(), false);
+                let search = panel.server_search().or_else(|| panel.filter()).cloned();
+                self.spawn_log_load(search, have + self.log_page(), false);
                 return Ok(());
             }
             // R：反向合并回到选中版本。
@@ -2599,7 +2633,7 @@ impl App {
             KeyCode::Char('r') => return self.do_revert_to_rev(),
             // R 在任何界面都是刷新：历史面板里就是重拉一遍提交记录。
             KeyCode::Char('R') => {
-                self.open_log();
+                self.reload_log();
                 // 直接返回：重拉后没必要再取一次选中版本的 diff。
                 return Ok(());
             }
@@ -3111,6 +3145,11 @@ impl App {
     /// 这是刻意的：回退的风险不在"改了哪些文件"，而在"我到底退到了哪"，
     /// 后者只有看到被撤销的提交列表才能确认。
     fn do_revert_to_rev(&mut self) -> crate::domain::Result<()> {
+        // 原有反向合并作用于整个工作副本，路径历史仅提供只读查询。
+        if self.log_path.is_some() {
+            self.notice = Some(Notice::new("当前是文件或目录历史；如需回退整个工作副本，请返回后按 L"));
+            return Ok(());
+        }
         let rev = match self.logpanel.as_ref().and_then(|p| p.selected_rev()) {
             Some(r) => r,
             None => {
@@ -3194,11 +3233,14 @@ impl App {
     fn spawn_range_diff(&mut self, from: u64, to: u64) {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
+        let generation = self.log_generation;
+        let paths = self.log_paths();
+        self.log_read_pending = true;
         self.busy = Some(format!("对比 r{from} → r{to}"));
         self.busy_start = Some(Instant::now());
-        spawn_background(tx.clone(), BgDone::RangeDiff(from, to, Err(background_error())), move || {
-            let res = svn.rev_range_diff(from, to).map(|o| o.stdout);
-            let _ = tx.send(BgDone::RangeDiff(from, to, res));
+        spawn_background(tx.clone(), BgDone::RangeDiff(generation, from, to, Err(background_error())), move || {
+            let res = svn.rev_range_diff_paths(from, to, &paths).map(|o| o.stdout);
+            let _ = tx.send(BgDone::RangeDiff(generation, from, to, res));
         });
     }
 
@@ -3878,14 +3920,15 @@ impl App {
                     Paragraph::new(lines).block(
                         theme::block()
                             .borders(Borders::ALL)
-                            .title(" 读取提交历史失败 ")
+                            .title(format!(" {} · 读取提交历史失败 ", self.log_scope_label()))
                             .border_style(theme::Theme::danger()),
                     ),
                     rect,
                 );
             } else {
                 // 与顶栏共用同一份帧计算：别处转起来了，这里必然同步转。
-                loading::Loading::new("读取提交历史", self.busy_ms())
+                let title = format!("{} · 读取提交历史", self.log_scope_label());
+                loading::Loading::new(&title, self.busy_ms())
                     .detail(Some("正在向服务器取提交记录"))
                     .render(f, rect);
             }
@@ -4878,7 +4921,7 @@ mod refresh_tests {
         app.busy = Some("检出".into());
         spawn_background(
             app.tx.clone(),
-            BgDone::LogDetail(7, vec!["后台任务异常退出".into()]),
+            BgDone::LogDetail(app.log_generation, 7, vec!["后台任务异常退出".into()]),
             || panic!("injected readonly panic"),
         );
         let failure = app.rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -5460,6 +5503,120 @@ mod refresh_tests {
         let app = App::new(svn).unwrap();
         assert!(app.refresh_watch.is_some(), "临时工作副本必须成功启动监听");
         (tmp, app)
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；路径历史只读流程，仅操作临时本地仓库"]
+    fn path_history_keys_keep_scope_through_search_refresh_and_diff() {
+        let (_tmp, mut app) = temporary_app();
+        let root = app.root.clone();
+        std::fs::write(root.join("b.txt"), "unrelated\n").unwrap();
+        run("svn", &["add", "b.txt"], &root);
+        run("svn", &["commit", "-m", "unrelated"], &root);
+        std::fs::write(root.join("a.txt"), "shared change\n").unwrap();
+        std::fs::write(root.join("b.txt"), "shared outside\n").unwrap();
+        run("svn", &["commit", "-m", "shared"], &root);
+        std::fs::write(root.join("a.txt"), "local change\n").unwrap();
+        app.reload_sync().unwrap();
+        assert_eq!(app.tree.selected().unwrap().rel, "a.txt");
+        app.tree.set_checked("b.txt", true);
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.mode, Mode::Log);
+        assert_eq!(app.log_path, Some(root.join("a.txt")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)).unwrap();
+        for c in "shared".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("shared"));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.log_path, Some(root.join("a.txt")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.mode, Mode::Diff);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.mode, Mode::Log, "关闭 diff 应返回同一路径历史");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.mode, Mode::Diff);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.log_path, Some(root.join("a.txt")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)).unwrap();
+        assert!(!app.is_busy(), "路径历史不能启动整个工作副本回退");
+        assert!(app.confirm.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT)).unwrap();
+        wait_for_scan(&mut app);
+        assert!(app.log_path.is_none());
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；目录、空选择及未纳管文件入口，仅操作临时本地仓库"]
+    fn path_history_directory_and_unversioned_entries() {
+        let (_tmp, mut app) = temporary_app();
+        app.open_path_log();
+        assert_eq!(app.mode, Mode::Browse, "空选择应提示而不是打开整个工作副本历史");
+        std::fs::create_dir(app.root.join("tracked")).unwrap();
+        std::fs::write(app.root.join("tracked/child.txt"), "child\n").unwrap();
+        run("svn", &["add", "tracked"], &app.root);
+        run("svn", &["commit", "-m", "directory"], &app.root);
+        std::fs::write(app.root.join("tracked/new.txt"), "untracked\n").unwrap();
+        app.reload_sync().unwrap();
+        assert_eq!(app.tree.selected().unwrap().rel, "tracked");
+        assert_eq!(app.tree.selected().unwrap().sign, '?', "目录状态来自未纳管子项");
+        app.open_path_log();
+        wait_for_scan(&mut app);
+        assert_eq!(app.log_path, Some(app.root.join("tracked")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        app.close_log();
+        if !app.tree.selected().unwrap().expanded {
+            app.tree.toggle();
+        }
+        app.tree.move_down();
+        assert_eq!(app.tree.selected().unwrap().rel, "tracked/new.txt");
+        app.open_path_log();
+        assert_eq!(app.mode, Mode::Browse);
+        assert!(!app.is_busy());
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；迟到历史查询不能覆盖新的范围或清除新任务状态"]
+    fn path_history_discards_closed_requests_and_retries_same_path() {
+        let (_tmp, mut app) = temporary_app();
+        app.mode = Mode::Log;
+        app.log_path = Some(app.root.join("a.txt"));
+        app.log_error = Some(("失败".into(), "测试错误".into()));
+        app.handle_log_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
+        let old_generation = app.log_generation;
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        app.close_log();
+        app.open_log();
+        wait_for_scan(&mut app);
+        app.busy = Some("新的后台任务".into());
+        app.tx.send(BgDone::LogLoad(old_generation, Ok(Vec::new()), None, false)).unwrap();
+        app.tx.send(BgDone::RevDiff(old_generation, 1, Ok("stale diff".into()))).unwrap();
+        app.tx.send(BgDone::RangeDiff(old_generation, 0, 1, Ok("stale range".into()))).unwrap();
+        app.tick();
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        assert!(app.log_path.is_none());
+        assert_eq!(app.mode, Mode::Log);
+        assert_eq!(app.busy.as_deref(), Some("新的后台任务"));
+        app.close_log();
+        assert_eq!(app.busy.as_deref(), Some("新的后台任务"), "退出历史不能释放其他任务的 busy");
     }
 
     #[test]

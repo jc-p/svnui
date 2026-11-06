@@ -407,8 +407,15 @@ impl Svn {
     ///
     /// 输出里的路径是仓库相对路径，不需要 shorten 处理。
     pub fn rev_diff(&self, rev: u64) -> Result<RawOutput> {
+        self.rev_diff_paths(rev, &[])
+    }
+
+    /// 查看指定路径在该版本中的改动；空路径保持整个工作副本范围。
+    pub fn rev_diff_paths(&self, rev: u64, paths: &[PathBuf]) -> Result<RawOutput> {
         let r = rev.to_string();
-        self.op_no_targets(&["diff".to_string(), "-c".to_string(), r])
+        let mut args = vec!["diff".to_string(), "-c".to_string(), r];
+        args.extend(self.history_targets(paths)?);
+        self.op_no_targets(&args)
     }
 
     /// `svn diff -r FROM:TO`：两个版本之间改了什么。
@@ -416,6 +423,11 @@ impl Svn {
     /// 与 `rev_diff`（`-c REV`，单个版本引入的变化）区分开：
     /// 这个回答的是"从 A 到 B 累计改了哪些"，跨多个提交。
     pub fn rev_range_diff(&self, from: u64, to: u64) -> Result<RawOutput> {
+        self.rev_range_diff_paths(from, to, &[])
+    }
+
+    /// 路径历史的区间对比沿用打开历史时锁定的范围。
+    pub fn rev_range_diff_paths(&self, from: u64, to: u64, paths: &[PathBuf]) -> Result<RawOutput> {
         let (a, b) = if from <= to {
             (from, to)
         } else {
@@ -423,11 +435,18 @@ impl Svn {
             // 让用户自己去想"谁在前面"是没必要的心智负担。
             (to, from)
         };
-        self.op_no_targets(&[
+        let mut args = vec![
             "diff".to_string(),
             "-r".to_string(),
             format!("{}:{}", a, b),
-        ])
+        ];
+        args.extend(self.history_targets(paths)?);
+        self.op_no_targets(&args)
+    }
+
+    fn history_targets(&self, paths: &[PathBuf]) -> Result<Vec<String>> {
+        // 空 peg 防止文件名中的 @ 被 SVN 当作历史修订号。
+        Ok(self.guard_paths(paths)?.into_iter().map(|p| format!("{p}@")).collect())
     }
 
     pub fn log(&self, limit: usize, paths: &[PathBuf]) -> Result<Vec<LogEntry>> {
@@ -500,7 +519,7 @@ impl Svn {
         paths: &[PathBuf],
         search: Option<&str>,
     ) -> Result<Vec<LogEntry>> {
-        let owned = self.guard_paths(paths)?;
+        let owned = self.history_targets(paths)?;
         let lim = limit.to_string();
         // 必须显式给 `-r`：不写时 svn 从「工作副本 revision」往回列，
         // 而刚提交过的工作副本是混合 revision（提交过的文件是新号、

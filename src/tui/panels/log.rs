@@ -1,6 +1,6 @@
 //! 提交历史。
 //!
-//! `l` 打开。列表里 Enter 看该版本的改动文件（`-v` 才拿得到，
+//! `L` 打开工作副本历史，`l` 打开当前路径历史。列表里 Enter 看版本 diff（`-v` 才拿得到改动文件，
 //! 所以延迟到选中时再取，避免第一次打开就跑全量 verbose）。
 
 use ratatui::{
@@ -29,6 +29,8 @@ pub struct LogPanel {
     /// 再本地过滤一遍属于重复劳动，还可能因为大小写差异误杀。
     /// 但标题得让用户知道"当前看的是搜索结果"，所以单独记一个。
     server_search: Option<String>,
+    /// None 为整个工作副本；路径范围同时显示在标题和空结果状态中。
+    path: Option<String>,
     state: ListState,
     /// 选中版本的改动文件（懒加载）。
     detail: Option<Vec<String>>,
@@ -54,6 +56,7 @@ impl LogPanel {
             visible,
             filter: None,
             server_search: None,
+            path: None,
             state,
             detail: None,
             detail_rev: None,
@@ -79,6 +82,14 @@ impl LogPanel {
         self.server_search = kw.filter(|s| !s.trim().is_empty());
         self.filter = None;
         self.rebuild_visible();
+    }
+
+    pub fn server_search(&self) -> Option<&String> {
+        self.server_search.as_ref()
+    }
+
+    pub fn set_path(&mut self, path: Option<String>) {
+        self.path = path;
     }
 
     /// 追加更多历史（"加载更多"）。
@@ -165,6 +176,10 @@ impl LogPanel {
     }
 
     pub fn set_detail(&mut self, rev: u64, lines: Vec<String>) {
+        // 快速切换版本时，上一版本的详情可能后到，不能覆盖当前版本。
+        if self.selected_rev() != Some(rev) {
+            return;
+        }
         self.detail_rev = Some(rev);
         self.detail = Some(lines);
     }
@@ -249,6 +264,7 @@ impl LogPanel {
             })
             .collect();
 
+        let scope = self.path.as_deref().unwrap_or("整个工作副本");
         let title = match (&self.filter, &self.server_search) {
             (Some(f), _) => format!(" 提交历史（搜索：{}，{} 条）", f, self.visible.len()),
             (None, Some(kw)) => {
@@ -261,15 +277,12 @@ impl LogPanel {
             Some(m) => format!("{title} · 基准 r{m}，按 D 与当前版本对比"),
             None => title,
         };
+        let revert_hint = if self.path.is_some() { "" } else { " | r 回退到此版本" };
+        // 路径和操作提示放在宽详情栏，避免被固定 28 列的列表截断。
+        let shortcuts = format!(" j/k 移动 | Enter 改动 | d 基准 | D 对比{revert_hint} | R 刷新 | / 搜索 | N 更早 | Esc 返回 ");
         let list_block = theme::block()
             .borders(Borders::ALL)
             .title(title)
-            .title_bottom(
-                Line::from(
-                    " j/k 移动 | d 设对比基准 | D 区间对比 | r 回退到此版本 | R 刷新 | / 搜索 | N 加载更早 | Esc 返回 ",
-                )
-                    .alignment(Alignment::Right),
-            )
             .border_style(theme::Theme::border_active());
 
         let list = List::new(items)
@@ -294,12 +307,13 @@ impl LogPanel {
         if self.visible.is_empty() {
             let block = theme::block()
                 .borders(Borders::ALL)
-                .title(format!(" 提交历史（搜索：{}）", self.filter.as_deref().unwrap_or("")))
+                .title(format!(" {scope} · 提交历史"))
+                .title_bottom(Line::from(shortcuts).alignment(Alignment::Right))
                 .border_style(theme::Theme::border_active());
-            let inner = block.inner(cols[0]);
-            f.render_widget(block, cols[0]);
+            let inner = block.inner(cols[1]);
+            f.render_widget(block, cols[1]);
             f.render_widget(
-                theme::empty_state("没有匹配的提交", &["按 / 换个关键词"]),
+                theme::empty_state("没有匹配的提交", &["按 / 换个关键词；按 R 刷新"]),
                 inner,
             );
             return;
@@ -332,7 +346,7 @@ impl LogPanel {
             match &self.detail {
                 Some(lines) if !lines.is_empty() => {
                     detail.push(Line::from(Span::styled(
-                        format!(" 改动文件（{}）", lines.len()),
+                        format!(" 本次提交的全部改动文件（{}）", lines.len()),
                         theme::Theme::props(),
                     )));
                     for l in lines {
@@ -359,15 +373,16 @@ impl LogPanel {
         // 版本号移到标题：左列不显示了，但看详情时要能看到是哪个版本
         let title = match sel {
             Some(e) => format!(
-                " r{} · {} ",
+                " {scope} · r{} · {} ",
                 e.revision,
                 truncate(&e.author, 12)
             ),
-            None => " 详情 ".to_string(),
+            None => format!(" {scope} · 详情 "),
         };
         let block = theme::block()
             .borders(Borders::ALL)
             .title(title)
+            .title_bottom(Line::from(shortcuts).alignment(Alignment::Right))
             .border_style(theme::Theme::border());
 
         // 详情也加滚动条
@@ -423,6 +438,38 @@ mod tests {
             msg: "m".into(),
             paths: Vec::new(),
         }
+    }
+
+    #[test]
+    fn path_history_title_empty_state_and_late_detail_keep_their_scope() {
+        let mut panel = LogPanel::new(vec![entry(10), entry(9)]);
+        panel.set_path(Some("tracked/记录 @.txt".into()));
+        panel.set_detail(9, vec!["迟到的其他版本详情".into()]);
+        assert!(panel.detail.is_none());
+        panel.set_detail(10, vec![" M tracked/记录 @.txt".into()]);
+        assert!(panel.detail.is_some());
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(240, 24)
+        ).unwrap();
+        let frame = terminal.draw(|f| panel.render(f, f.area())).unwrap();
+        // 宽字符占用的续格带有空白，文本断言忽略这些布局格。
+        let text: String = frame.buffer.content.iter().flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace()).collect();
+        assert!(text.contains("tracked/记录@.txt"));
+        assert!(!text.contains("r回退到此版本"));
+        assert!(text.contains("本次提交的全部改动文件"));
+        panel.set_filter(Some("不存在的提交".into()));
+        let frame = terminal.draw(|f| panel.render(f, f.area())).unwrap();
+        let text: String = frame.buffer.content.iter().flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace()).collect();
+        assert!(text.contains("tracked/记录@.txt"));
+        assert!(text.contains("没有匹配的提交"));
+        let mut root_panel = LogPanel::new(vec![entry(10)]);
+        let frame = terminal.draw(|f| root_panel.render(f, f.area())).unwrap();
+        let text: String = frame.buffer.content.iter().flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace()).collect();
+        assert!(text.contains("整个工作副本"));
+        assert!(text.contains("r回退到此版本"));
     }
 
     /// 标记是"开关"：同一个版本再按一次应该取消，

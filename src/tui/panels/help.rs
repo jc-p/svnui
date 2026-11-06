@@ -54,6 +54,7 @@ const GROUPS: &[Group] = &[
             ("T", "切换改动 / 全部文件，保留筛选和有效勾选"),
             ("S", "排序：状态 → 路径 → 文件名"),
             ("L", "仓库提交历史，查看各版本的改动"),
+            ("l", "当前文件或目录的提交历史，与勾选范围无关"),
             ("F3", "本人提交说明，无待提交文件也可查看"),
             ("Ctrl+B", "svn blame：查看每行最后修改的作者和版本"),
             ("I", "工作副本根、URL、版本与仓库 UUID"),
@@ -128,7 +129,7 @@ const GROUPS: &[Group] = &[
         keys: &[
             ("历史 · Enter", "查看该版本的改动；N 更早，R 刷新，/ 搜索"),
             ("历史 · d / D", "设对比基准 / 与基准做区间对比"),
-            ("历史 · r", "回退到选中版本，执行前确认"),
+            ("历史 · r", "整个工作副本历史中回退到选中版本，执行前确认"),
             ("仓库 · Enter / ←", "进入目录 / 返回上级；o 检出"),
             ("仓库 · Y", "复制路径；Shift+Y 复制本目录"),
             (
@@ -177,8 +178,9 @@ impl HelpPanel {
             {
                 return true;
             }
-            KeyCode::Tab | KeyCode::Right => self.select_group((self.group + 1) % GROUPS.len()),
-            KeyCode::BackTab | KeyCode::Left => {
+            // 方向键与 j/k 都对应左侧分类，说明内容通过翻页键阅读。
+            KeyCode::Tab | KeyCode::Right | KeyCode::Down | KeyCode::Char('j') => self.select_group((self.group + 1) % GROUPS.len()),
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Up | KeyCode::Char('k') => {
                 self.select_group((self.group + GROUPS.len() - 1) % GROUPS.len());
             }
             KeyCode::Char(ch @ '1'..='9') if key.modifiers.is_empty() => {
@@ -187,8 +189,6 @@ impl HelpPanel {
                     self.select_group(index);
                 }
             }
-            KeyCode::Down | KeyCode::Char('j') => self.scroll = self.scroll.saturating_add(1),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(page),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(page),
             KeyCode::Home | KeyCode::Char('g') => self.scroll = 0,
@@ -258,11 +258,11 @@ impl HelpPanel {
         theme::clear(f, area);
         let width = area.width.saturating_sub(2);
         let keys = if width >= 90 {
-            " Tab / ←→ 分类 · 1–9 直达 · ↑↓ 滚动 · Esc/q 关闭 "
+            " ↑↓/j/k/Tab/←→ 分类 · 1–9 直达 · PgUp/PgDn 翻页 · Esc/q 关闭 "
         } else if width >= 56 {
-            " Tab 分类 · ↑↓ 滚动 · Esc/q 关闭 "
+            " ↑↓/j/k 分类 · PgUp/PgDn 翻页 · Esc/q 关闭 "
         } else if width >= 28 {
-            " Tab 分类 · Esc 关闭 "
+            " ↑↓/j/k 分类 · Esc 关闭 "
         } else {
             " Esc 关闭 "
         };
@@ -373,6 +373,27 @@ mod tests {
             .flat_map(|cell| cell.symbol().chars())
             .filter(|ch| !ch.is_whitespace() && !"│┃─╭╮╰╯".contains(*ch))
             .collect()
+    }
+
+    #[test]
+    fn arrows_and_jk_select_categories_when_current_content_fits() {
+        let mut panel = HelpPanel::default();
+        for (up, down) in [(KeyCode::Up, KeyCode::Down), (KeyCode::Char('k'), KeyCode::Char('j'))] {
+            panel.select_group(GROUPS.len() - 1);
+            draw(&mut panel, 140, 40);
+            assert_eq!(panel.max_scroll(), 0, "复现截图中说明已全部显示的场景");
+            assert!(!panel.handle_key(key(up)));
+            assert_eq!(panel.group, GROUPS.len() - 2, "上键或 k 应切到上一个分类");
+            let text = draw(&mut panel, 140, 40);
+            assert!(text.contains(GROUPS[GROUPS.len() - 2].title));
+            assert!(!panel.handle_key(key(down)));
+            assert_eq!(panel.group, GROUPS.len() - 1);
+            panel.handle_key(key(down));
+            assert_eq!(panel.group, 0, "分类导航与 Tab 一样循环切换");
+            panel.handle_key(key(up));
+            assert_eq!(panel.group, GROUPS.len() - 1);
+            assert_eq!(panel.scroll, 0);
+        }
     }
 
     #[test]
