@@ -198,10 +198,9 @@ bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目�
 ```
 
 国内入口默认通过 `https://api.gitcode.com/api/v5/repos/pjc/svnui/releases/latest?type=latest` 查询最新正式版，校验正式版状态与版本号后下载；`--version` 可固定版本并跳过查询。
-安装脚本使用 `https://raw.gitcode.com/pjc/svnui/raw/<源码提交>/install.sh` 的固定提交地址；
-本次实测 `raw/main` 在推送后返回 403，而固定提交可正常下载。后续更新 README 时先验证固定提交的脚本内容。
+安装脚本使用 `https://api.gitcode.com/api/v5/repos/pjc/svnui/raw/install.sh?ref=<源码提交>` 的固定提交地址；
+更新 README 前匿名下载并与该提交的 Git blob 比对。API 地址已验证可用，原 `raw.gitcode.com` 域名对新提交可能返回 403。
 上传、匿名下载或校验失败时，保留已有版本和现有 formula，不切换到未验证的附件。
 
-新版本源码提交的固定原文地址也可能返回 403；更新 README 前必须实际下载校验。若新地址不可用，
-可保留已验证且支持 `--source gitcode --version <版本>` 的旧固定脚本地址，核对内容与该提交中的 Git blob 一致。
-0.8.1 发布时沿用 `5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh`，通过显式参数下载新版本。
+默认最新版本的入口应固定到包含自动查询逻辑的新脚本提交。下载地址不可用或内容不一致时，保留已验证的入口，先修复下载链路。
+历史上 0.8.1 发布时沿用 `5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh`，通过显式参数下载新版本；该旧脚本要求指定版本。
