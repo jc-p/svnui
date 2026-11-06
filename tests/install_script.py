@@ -15,19 +15,35 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 STUB = r'''#!/usr/bin/env python3
-import json, os, pathlib, shutil, sys
+import json, os, pathlib, plistlib, shutil, sys
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 if name == 'uname':
     print(os.environ.get('TEST_OS', 'Darwin') if args == ['-s'] else os.environ.get('TEST_ARCH', 'arm64'))
     raise SystemExit(0)
+if name == 'plutil':
+    try:
+        data = json.loads(pathlib.Path(args[-1]).read_text())
+        value = data[args[args.index('-extract') + 1]]
+        assert args[args.index('-extract') + 2] == 'xml1'
+        sys.stdout.buffer.write(plistlib.dumps(value))
+    except (ValueError, KeyError, TypeError):
+        raise SystemExit(1)
+    raise SystemExit(0)
 url = args[-1]
 with open(os.environ['TEST_CALLS'], 'a') as log:
     log.write(json.dumps(args) + '\n')
 base = os.environ.get('TEST_BASE', 'https://gitcode.com/pjc/svnui/releases')
-assert url.startswith(base + '/')
 assert args[args.index('--proto') + 1] == '=https'
 assert args[args.index('--proto-redir') + 1] == '=https'
+if url == 'https://api.gitcode.com/api/v5/repos/pjc/svnui/releases/latest?type=latest':
+    if os.environ.get('TEST_METADATA_FAIL') == '1':
+        raise SystemExit(22)
+    metadata = os.environ.get('TEST_GITCODE_LATEST', json.dumps(
+        dict(tag_name='0.7.1', release_status='latest', prerelease=False)))
+    pathlib.Path(args[args.index('--output') + 1]).write_text(metadata)
+    raise SystemExit(0)
+assert url.startswith(base + '/')
 if url.endswith('/latest'):
     print(os.environ.get('TEST_LATEST', 'https://github.com/jc-p/svnui/releases/tag/0.7.1'), end='')
     raise SystemExit(0)
@@ -50,7 +66,7 @@ class Installer(unittest.TestCase):
         self.destination.write_bytes(b'OLD_BINARY')
         self.stubs = self.root / 'stubs'
         self.stubs.mkdir()
-        for command in ['curl', 'uname']:
+        for command in ['curl', 'uname', 'plutil']:
             path = self.stubs / command
             path.write_text(STUB)
             path.chmod(0o755)
@@ -126,8 +142,40 @@ class Installer(unittest.TestCase):
         self.assertTrue(all(call[-1].startswith(self.env['TEST_BASE'] + '/download/0.7.1/')
                             for call in calls))
 
-    def test_gitcode_requires_version_and_rejects_unknown_source_before_download(self) -> None:
-        for args in [(), ('--source', 'gitcode'), ('--source', 'unknown'), ('--source',)]:
+    def test_gitcode_defaults_to_latest_stable_without_a_version(self) -> None:
+        for args in [(), ('--source', 'gitcode'), ('--version', 'latest')]:
+            with self.subTest(args=args):
+                result = self.run_installer(*args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(subprocess.check_output([self.destination, '--version'], text=True).strip(),
+                                 'svnui 0.7.1')
+        calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
+        self.assertEqual(len(calls), 9)
+        self.assertEqual(sum('/releases/latest?type=latest' in call[-1] for call in calls), 3)
+        self.assertFalse(any('github.com' in call[-1] for call in calls))
+
+    def test_invalid_latest_metadata_preserves_old_binary(self) -> None:
+        for metadata in [
+            'not JSON', '[]', '{}',
+            json.dumps(dict(tag_name='0.7.1', release_status='latest', prerelease=True)),
+            json.dumps(dict(tag_name='0.7.1', release_status='pre', prerelease=False)),
+            json.dumps(dict(tag_name='0.7.1-rc.1', release_status='latest', prerelease=False)),
+            json.dumps(dict(tag_name='../invalid', release_status='latest', prerelease=False)),
+            json.dumps(dict(tag_name=7, release_status='latest', prerelease=False)),
+            json.dumps(dict(tag_name='0.7.1', release_status='latest', prerelease='false')),
+        ]:
+            with self.subTest(metadata=metadata):
+                self.env['TEST_GITCODE_LATEST'] = metadata
+                self.assert_preserved(self.run_installer())
+        calls = [json.loads(line) for line in (self.root / 'calls').read_text().splitlines()]
+        self.assertTrue(all('/releases/latest?type=latest' in call[-1] for call in calls))
+
+    def test_latest_query_failure_preserves_old_binary(self) -> None:
+        self.env['TEST_METADATA_FAIL'] = '1'
+        self.assert_preserved(self.run_installer())
+
+    def test_unknown_source_is_rejected_before_download(self) -> None:
+        for args in [('--source', 'unknown'), ('--source',)]:
             with self.subTest(args=args):
                 self.assert_preserved(self.run_installer(*args))
         self.assertFalse((self.root / 'calls').exists())

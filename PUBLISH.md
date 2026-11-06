@@ -153,7 +153,7 @@ svnui --version
 
 - 确认 Release 的双架构附件、`SHA256SUMS`、`manifest.json` 都可下载，且版本与 tag 对应。
 - 更新 [README](README.md) 的当前正式版、双架构直链和指定版本示例，以及 [Q&A](docs/qa.md) 中的手动安装示例和适用版本。
-- 下载脚本 `install.sh` 默认使用 GitCode，必须指定已发布版本；GitHub 下载需显式选择。先跑安装脚本回归，再安装到临时目录验证；不要覆盖现有用户程序作为测试。
+- 下载脚本 `install.sh` 默认从 GitCode 查询最新正式版，`--version` 可固定已发布版本；GitHub 下载需显式选择。先跑安装脚本回归，再安装到临时目录验证；不要覆盖现有用户程序作为测试。
 - README 的国内安装命令使用固定提交的 `install.sh`，推送文档后核对公开脚本可访问。Release 说明应链接 README 下载区及 Q&A。
 - 验证 Homebrew formula 是否同步；未同步时明确告知使用 Release 或下载脚本，不能把 Release 成功当成 tap 成功。
 - 将本次实际遇到的问题、原因、恢复步骤与适用版本补入 Q&A；不覆盖旧版本二进制来修正文档。
@@ -197,7 +197,7 @@ https://gitcode.com/pjc/svnui/releases/download/<版本>/<附件名>
 bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目录/bin
 ```
 
-国内入口明确指定版本；GitCode `releases/latest` 不提供 GitHub 式版本跳转。
+国内入口默认通过 `https://api.gitcode.com/api/v5/repos/pjc/svnui/releases/latest?type=latest` 查询最新正式版，校验正式版状态与版本号后下载；`--version` 可固定版本并跳过查询。
 安装脚本使用 `https://raw.gitcode.com/pjc/svnui/raw/<源码提交>/install.sh` 的固定提交地址；
 本次实测 `raw/main` 在推送后返回 403，而固定提交可正常下载。后续更新 README 时先验证固定提交的脚本内容。
 上传、匿名下载或校验失败时，保留已有版本和现有 formula，不切换到未验证的附件。

@@ -46,8 +46,8 @@ chmod 755 "$HOME/.local/bin/svnui"
 ### Q：GitHub 下载失败，或者下载回来的是 HTML？
 
 优先使用 [README 的 GitCode 国内安装入口](../README.md#下载与安装)，脚本、校验清单和安装包均从国内地址取得，
-不要求下载者登录或提供 Token。`--source gitcode` 必须搭配 `--version 0.8.2` 等已同步版本；
-GitCode 的 `releases/latest` 不提供安装脚本所需的版本跳转。
+不要求下载者登录或提供 Token。不指定版本时，脚本通过 GitCode 官方 API 查询最新正式版；
+需要固定版本时可传 `--version 0.8.2`。查询或校验失败会停止安装，保留已有程序。
 
 也可使用 GitHub 原始 Release 附件。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
 本项目安装脚本已包含这两项，并检查 SHA256、压缩包内容和二进制版本。
