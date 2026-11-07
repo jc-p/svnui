@@ -298,6 +298,8 @@ pub struct Config {
     pub ui: UiConfig,
     pub preview: PreviewConfig,
     pub log: LogConfig,
+    /// 动作到按键序列的原始配置；单独由 TUI 校验，避免映射错误清空其他设置。
+    pub keymap: Option<toml::Value>,
     /// 登记的工作副本。可重复多段；不写也能用 —— 见 `projects` 模块的历史发现。
     pub projects: Vec<ProjectEntry>,
 }
@@ -405,6 +407,18 @@ page_size = 100
 # [[projects]]
 # name = "svnui"
 # path = "~/learn/Lazy/svnui"
+
+# ── 快捷键映射 ───────────────────────────────────────
+# 默认使用 Ctrl+x 前缀；例如先按 Ctrl+x，再按 h 查看本人历史。
+# 动作名必须加引号；数组替换该动作的默认按键，[] 表示禁用入口。
+# 非法键名、未知动作或当前页面中的冲突会提示，并回退整套默认映射。
+# 修改后重新启动；Esc 始终保留为安全返回，F1–F24 仅显式配置后启用。
+[keymap]
+# "global.help" = ["?", "ctrl+x ?"]
+# "global.notice" = ["ctrl+x n"]
+# "personal.open" = ["ctrl+x h"]
+# "commit.submit" = ["ctrl+s", "ctrl+x s"]
+# "refresh" = ["R", "ctrl+x r"]
 "##;
 
 impl Config {
@@ -551,6 +565,25 @@ mod tests {
         assert_eq!(custom.ui.theme, "nord");
         let unknown: Config = toml::from_str("[ui]\ntheme = \"unknown\"\n").unwrap();
         assert_eq!(unknown.ui.theme, "unknown");
+    }
+
+    #[test]
+    fn 快捷键原始配置不影响其他设置() {
+        for keymap in ["[keymap]\n\"global.help\" = [\"ctrl+x ?\"]", "keymap = 42"] {
+            let text = format!("{keymap}\n[ui]\ntheme = \"nord\"\n[log]\npage_size = 50\n");
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config.ui.theme, "nord");
+            assert_eq!(config.log.page_size, 50);
+            assert!(config.keymap.is_some());
+        }
+        let config: Config = toml::from_str("[ui]\ntheme = \"nord\"").unwrap();
+        assert!(config.keymap.is_none(), "旧配置应继续使用内置按键");
+    }
+
+    #[test]
+    fn 内置快捷键示例可被独立解析() {
+        let config: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert!(config.keymap.as_ref().is_some_and(|value| value.as_table().is_some()));
     }
 
     #[test]

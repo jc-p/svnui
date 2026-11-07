@@ -1,5 +1,7 @@
 //! 从 SVN 读取本人曾经使用的提交说明；回填只是编辑草稿，不执行提交。
 
+use crate::tui::keymap::KeyMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -205,6 +207,10 @@ impl CommitHistoryPanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear(f, area);
         let block = theme::block()
             .borders(Borders::ALL)
@@ -223,9 +229,9 @@ impl CommitHistoryPanel {
         let author = theme::block()
             .borders(Borders::ALL)
             .title(if self.editing {
-                " SVN 用户名 · Enter 查询 "
+                " SVN 用户名 · Enter 查询 ".to_owned()
             } else {
-                " SVN 用户名 · F2 修改 "
+                format!(" SVN 用户名 · {} 修改 ", bindings.label("personal.edit_author"))
             })
             .border_style(if self.editing {
                 theme::Theme::border_active()
@@ -289,7 +295,7 @@ impl CommitHistoryPanel {
                     "填写 SVN 用户名后查询当前项目的本人提交说明。\n只展示作者精确匹配的记录。"
                         .into()
                 } else if self.next_before.is_some() {
-                    "本批次未匹配到本人记录，按 N 继续查找更早记录。".into()
+                    format!("本批次未匹配到本人记录，按 {} 继续查找更早记录。", bindings.label("personal.more"))
                 } else {
                     "没有匹配的本人提交说明。请检查 SVN 用户名，也可能没有当前路径的历史读取权限。"
                         .into()
@@ -321,9 +327,9 @@ impl CommitHistoryPanel {
                     "检查 {} 条候选 · {} · {}",
                     self.scanned,
                     if self.next_before.is_some() {
-                        "N 查找更早"
+                        format!("{} 查找更早", bindings.label("personal.more"))
                     } else {
-                        "已到末尾"
+                        "已到末尾".to_owned()
                     },
                     if self.allow_insert {
                         "Enter 插入光标位置"
@@ -333,13 +339,23 @@ impl CommitHistoryPanel {
                 )
             }
         });
+        let keys = if self.editing {
+            format!("Enter 查询 · {} 修改作者", bindings.label("personal.edit_author"))
+        } else {
+            format!("{} / {} 选择 · {} / {} 阅读 · {} 修改作者",
+                bindings.label("navigation.up").split(" / ").next().unwrap_or("未绑定"),
+                bindings.label("navigation.down").split(" / ").next().unwrap_or("未绑定"),
+                bindings.label("navigation.page_up").split(" / ").next().unwrap_or("未绑定"),
+                bindings.label("navigation.page_down").split(" / ").next().unwrap_or("未绑定"),
+                bindings.label("personal.edit_author"))
+        };
+        let escape = format!(" · Esc 返回{back}");
+        let key_width = (chunks[2].width as usize).saturating_sub(theme::display_width(&escape));
+        let keys = format!("{}{}", theme::fit(&keys, key_width), escape);
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(theme::fit(&status, chunks[2].width as usize)),
-                Line::from(theme::fit(
-                    &format!("↑↓ 选择 · J/K 或 PgUp/PgDn 阅读 · F2 修改作者 · Esc 返回{back}"),
-                    chunks[2].width as usize,
-                )),
+                Line::from(theme::fit(&keys, chunks[2].width as usize)),
             ]),
             chunks[2],
         );

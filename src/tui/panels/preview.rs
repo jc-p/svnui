@@ -13,8 +13,13 @@
 //!
 //! 同一类型既用于右栏内嵌（`render_pane`），也用于全屏弹框（`render`）。
 
+mod intraline;
+mod syntax;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, Borders, Paragraph, ScrollbarOrientation, ScrollbarState},
     Frame,
@@ -23,6 +28,7 @@ use ratatui_image::{protocol::StatefulProtocol, StatefulImage};
 use crate::tui::image_support::ImageSupport;
 
 use crate::tui::theme;
+use crate::tui::keymap::{Context, KeyMap};
 
 /// 预览内容从哪来。影响标题措辞和是否需要"先 add"这类提示。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,6 +49,33 @@ pub enum Kind {
 pub enum BarHit {
     Vertical,
     Horizontal,
+}
+
+/// 只保存阅读状态，不保留文件正文，供同一文件刷新或切换视图时恢复。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadingState {
+    scroll: u16,
+    h_scroll: u16,
+    query: String,
+    current: Option<(usize, usize)>,
+    hunk: Option<u16>,
+}
+
+struct SearchMatch {
+    line: usize,
+    start: usize,
+    end: usize,
+    column: u16,
+}
+
+#[derive(Default)]
+struct Search {
+    query: String,
+    matches: Vec<SearchMatch>,
+    current: Option<usize>,
+    /// Esc 恢复进入搜索前的位置和查询；不复制正文或命中索引。
+    before_edit: Option<ReadingState>,
+    truncated: bool,
 }
 
 /// 预览面板。
@@ -70,19 +103,27 @@ pub struct PreviewPanel {
     /// 滚动条独占的区域；正文不绘制到这些格子里，拖拽也使用同一范围。
     v_bar_area: Rect,
     h_bar_area: Rect,
+    search: Search,
+    hunks: Vec<u16>,
+    /// 末尾改动块会被视口夹紧；记录导航目标，避免反复跳到同一块。
+    current_hunk: Option<u16>,
 }
 
 /// 单个预览最多显示多少行。
 ///
 /// 几万行的文件全解析成 Line 会让 hover 明显卡住。
 const MAX_LINES: usize = 5000;
+/// 单字符搜索也不能为整份大文件分配无限命中条目。
+const MAX_SEARCH_MATCHES: usize = 10_000;
+const MAX_SEARCH_CHARS: usize = 256;
 
 impl PreviewPanel {
     // ── 构造 ──────────────────────────────────────────────
 
-    /// 彩色 diff。按行首字符着色。
+    /// 保留整行增删语义，再在有界的替换组内强调具体变化。
     pub fn diff(title: impl Into<String>, raw: &str) -> Self {
-        let lines: Vec<Line<'static>> = raw.lines().take(MAX_LINES).map(colorize_diff).collect();
+        let mut lines: Vec<Line<'static>> = raw.lines().take(MAX_LINES).map(colorize_diff).collect();
+        intraline::highlight(&mut lines);
         Self::with_lines(Kind::Diff, title, lines, None)
     }
 
@@ -107,16 +148,28 @@ impl PreviewPanel {
 
     /// 文件内容。行号暗色显示，正文不套 diff 着色规则。
     pub fn file(title: impl Into<String>, content: &str) -> Self {
+        Self::file_inner(title, content, None)
+    }
+
+    /// 文件路径用于识别语言，不从展示标题推断，避免装饰文字影响扩展名。
+    pub(crate) fn file_at_path(
+        title: impl Into<String>,
+        content: &str,
+        path: &std::path::Path,
+    ) -> Self {
+        Self::file_inner(title, content, Some(path))
+    }
+
+    fn file_inner(title: impl Into<String>, content: &str, path: Option<&std::path::Path>) -> Self {
         let total = content.lines().count();
-        let lines: Vec<Line<'static>> = content
-            .lines()
-            .take(MAX_LINES)
+        let source = path.and_then(|path| syntax::highlight(path, content, MAX_LINES))
+            .unwrap_or_else(|| content.lines().take(MAX_LINES)
+                .map(|line| Line::from(line.replace('\t', "    "))).collect());
+        let lines: Vec<Line<'static>> = source.into_iter()
             .enumerate()
-            .map(|(i, l)| {
-                Line::from(vec![
-                    Span::styled(format!("{:>5} ", i + 1), theme::Theme::dim()),
-                    Span::raw(l.replace('\t', "    ")),
-                ])
+            .map(|(i, mut line)| {
+                line.spans.insert(0, Span::styled(format!("{:>5} ", i + 1), theme::Theme::dim()));
+                line
             })
             .collect();
 
@@ -162,9 +215,12 @@ impl PreviewPanel {
         content: &str,
         banner: impl Into<String>,
     ) -> Self {
-        let mut p = Self::file(title, content);
-        p.banner = Some(banner.into());
-        p
+        Self::file(title, content).with_banner(banner)
+    }
+
+    pub(crate) fn with_banner(mut self, banner: impl Into<String>) -> Self {
+        self.banner = Some(banner.into());
+        self
     }
 
     /// 已渲染行的纯文本（测试用：验证解析结果，不依赖终端绘制）。
@@ -223,6 +279,14 @@ impl PreviewPanel {
     ) -> Self {
         let max_width = lines.iter().map(Line::width).max().unwrap_or(0)
             .min(u16::MAX as usize) as u16;
+        let hunks = if kind == Kind::Diff {
+            lines.iter().enumerate().filter_map(|(index, line)| {
+                let first = line.spans.first()?.content.as_ref();
+                (first.starts_with("@@") || first.starts_with("##")).then_some(index as u16)
+            }).collect()
+        } else {
+            Vec::new()
+        };
         Self {
             max_width,
             kind,
@@ -236,6 +300,9 @@ impl PreviewPanel {
             vis_h: 0,
             v_bar_area: Rect::default(),
             h_bar_area: Rect::default(),
+            search: Search::default(),
+            hunks,
+            current_hunk: None,
         }
     }
 
@@ -247,17 +314,246 @@ impl PreviewPanel {
         self.lines.is_empty() && self.image.is_none()
     }
 
+    pub(crate) fn reading_state(&self) -> ReadingState {
+        ReadingState {
+            scroll: self.scroll,
+            h_scroll: self.h_scroll,
+            query: self.search.query.clone(),
+            current: self.search.current.and_then(|index| self.search.matches.get(index))
+                .map(|hit| (hit.line, hit.start)),
+            hunk: self.current_hunk,
+        }
+    }
+
+    pub(crate) fn restore_reading_state(&mut self, state: &ReadingState) {
+        self.search.query.clone_from(&state.query);
+        self.rebuild_matches();
+        self.search.current = state.current.and_then(|position| {
+            self.search.matches.iter().position(|hit| (hit.line, hit.start) == position)
+        });
+        self.scroll = state.scroll.min(self.lines.len().saturating_sub(1) as u16);
+        self.h_scroll = state.h_scroll.min(self.max_width);
+        self.current_hunk = state.hunk.filter(|line| self.hunks.contains(line));
+    }
+
+    pub(crate) fn is_searching(&self) -> bool {
+        self.search.before_edit.is_some()
+    }
+
+    /// 输入模式必须先于 App 的 q/Esc/文件操作处理，防止搜索字符穿透。
+    pub(crate) fn handle_reading_key(&mut self, key: KeyEvent) -> bool {
+        if self.is_searching() {
+            match key.code {
+                KeyCode::Esc => {
+                    if let Some(before) = self.search.before_edit.take() {
+                        self.restore_reading_state(&before);
+                    }
+                }
+                KeyCode::Enter => self.search.before_edit = None,
+                KeyCode::Backspace => {
+                    self.search.query.pop();
+                    self.query_changed();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.search.query.clear();
+                    self.query_changed();
+                }
+                KeyCode::Char(ch) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !ch.is_control() && self.search.query.chars().count() < MAX_SEARCH_CHARS => {
+                    self.search.query.push(ch);
+                    self.query_changed();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            || !matches!(self.kind, Kind::File | Kind::Diff | Kind::Blame)
+        {
+            return false;
+        }
+        match key.code {
+            KeyCode::Char('/') => {
+                self.search.before_edit = Some(self.reading_state());
+                self.search.query.clear();
+                self.rebuild_matches();
+            }
+            KeyCode::Char('n') => self.next_match(false),
+            KeyCode::Char('N') => self.next_match(true),
+            KeyCode::Char(']') if self.kind == Kind::Diff => self.jump_hunk(false),
+            KeyCode::Char('[') if self.kind == Kind::Diff => self.jump_hunk(true),
+            _ => return false,
+        }
+        true
+    }
+
+    /// 粘贴同样只进入当前搜索框；去除换行等控制字符并沿用输入长度限制。
+    pub(crate) fn append_search_text(&mut self, text: &str) -> bool {
+        if !self.is_searching() {
+            return false;
+        }
+        let remaining = MAX_SEARCH_CHARS.saturating_sub(self.search.query.chars().count());
+        self.search.query.extend(text.chars().filter(|ch| !ch.is_control()).take(remaining));
+        self.query_changed();
+        true
+    }
+
+    fn query_changed(&mut self) {
+        self.rebuild_matches();
+        let origin = self.search.before_edit.as_ref().map_or(self.scroll, |state| state.scroll);
+        self.search.current = self.search.matches.iter().position(|hit| hit.line >= origin as usize)
+            .or_else(|| (!self.search.matches.is_empty()).then_some(0));
+        self.reveal_match();
+    }
+
+    /// 只在查询或正文改变时建立索引，绘制与 n/N 导航不重新扫描全部文本。
+    fn rebuild_matches(&mut self) {
+        self.search.matches.clear();
+        self.search.current = None;
+        self.search.truncated = false;
+        if self.search.query.is_empty() {
+            return;
+        }
+        for (line_index, line) in self.lines.iter().enumerate() {
+            let text = line.to_string();
+            // 普通文件的第一段是行号，不把它算作文件内容的命中。
+            let prefix = if self.kind == Kind::File && line.spans.len() >= 2
+                && line.spans[0].content.trim().parse::<usize>().is_ok()
+            {
+                line.spans[0].content.len()
+            } else {
+                0
+            };
+            let mut previous_start = 0;
+            let mut column = 0usize;
+            for (offset, _) in text[prefix..].match_indices(&self.search.query) {
+                if self.search.matches.len() == MAX_SEARCH_MATCHES {
+                    self.search.truncated = true;
+                    return;
+                }
+                let start = prefix + offset;
+                column += Line::from(&text[previous_start..start]).width();
+                previous_start = start;
+                self.search.matches.push(SearchMatch {
+                    line: line_index,
+                    start,
+                    end: start + self.search.query.len(),
+                    column: column.min(u16::MAX as usize) as u16,
+                });
+            }
+        }
+    }
+
+    fn next_match(&mut self, reverse: bool) {
+        let count = self.search.matches.len();
+        if count == 0 {
+            return;
+        }
+        self.search.current = Some(match self.search.current {
+            Some(index) if reverse => (index + count - 1) % count,
+            Some(index) => (index + 1) % count,
+            None if reverse => count - 1,
+            None => 0,
+        });
+        self.reveal_match();
+    }
+
+    fn reveal_match(&mut self) {
+        let Some(hit) = self.search.current.and_then(|index| self.search.matches.get(index)) else {
+            return;
+        };
+        self.scroll = hit.line as u16;
+        self.current_hunk = None;
+        // 按显示列定位，不能把 UTF-8 字节偏移直接作为横向滚动距离。
+        self.h_scroll = hit.column.saturating_sub(self.vis_w / 3);
+    }
+
+    fn jump_hunk(&mut self, reverse: bool) {
+        let position = self.current_hunk.unwrap_or(self.scroll);
+        let target = if reverse {
+            self.hunks.iter().rev().find(|&&line| line < position)
+        } else {
+            self.hunks.iter().find(|&&line| line > position)
+        };
+        if let Some(&line) = target {
+            self.scroll = line;
+            self.h_scroll = 0;
+            self.current_hunk = Some(line);
+        }
+    }
+
+    fn search_hint(&self, bindings: &KeyMap, context: Context) -> Option<String> {
+        if self.is_searching() {
+            Some(format!(" /{}▏ · {}处 · Enter 确认 · Esc 取消 ",
+                self.search.query, self.search.matches.len()))
+        } else if !self.search.query.is_empty() {
+            let count = self.search.matches.len();
+            let index = self.search.current.map_or(0, |index| index + 1);
+            Some(format!(" /{} · {index}/{count}{} · {}/{} 下/上一处 ", self.search.query,
+                if self.search.truncated { "+" } else { "" },
+                bindings.label_in("preview.next_match", context), bindings.label_in("preview.previous_match", context)))
+        } else {
+            None
+        }
+    }
+
+    /// 只拆分当前可视行，命中样式叠加在原 span 上，保留 diff 的红绿语义色。
+    fn highlighted_line(&self, line_index: usize) -> Line<'static> {
+        let source = &self.lines[line_index];
+        let mut line = source.clone();
+        if self.current_hunk == Some(line_index as u16) {
+            line.style = line.style.patch(theme::Theme::selected());
+        }
+        let start = self.search.matches.partition_point(|hit| hit.line < line_index);
+        let end = self.search.matches.partition_point(|hit| hit.line <= line_index);
+        if start == end {
+            return line;
+        }
+        line.spans.clear();
+        let mut span_start = 0;
+        for span in &source.spans {
+            let span_end = span_start + span.content.len();
+            let mut cursor = span_start;
+            for (index, hit) in self.search.matches[start..end].iter().enumerate() {
+                let left = hit.start.max(span_start);
+                let right = hit.end.min(span_end);
+                if left >= right {
+                    continue;
+                }
+                if cursor < left {
+                    line.spans.push(Span::styled(span.content[cursor - span_start..left - span_start].to_string(), span.style));
+                }
+                let emphasis = if self.search.current == Some(start + index) {
+                    theme::Theme::selected().remove_modifier(Modifier::REVERSED)
+                        .add_modifier(Modifier::UNDERLINED)
+                } else {
+                    Style::default().add_modifier(Modifier::UNDERLINED)
+                };
+                line.spans.push(Span::styled(span.content[left - span_start..right - span_start].to_string(), span.style.patch(emphasis)));
+                cursor = right;
+            }
+            if cursor < span_end {
+                line.spans.push(Span::styled(span.content[cursor - span_start..].to_string(), span.style));
+            }
+            span_start = span_end;
+        }
+        line
+    }
+
     // ── 滚动 ──────────────────────────────────────────────
 
     pub fn scroll_down(&mut self, n: u16) {
+        self.current_hunk = None;
         self.scroll = self.scroll.saturating_add(n);
     }
 
     pub fn scroll_up(&mut self, n: u16) {
+        self.current_hunk = None;
         self.scroll = self.scroll.saturating_sub(n);
     }
 
     pub fn scroll_top(&mut self) {
+        self.current_hunk = None;
         self.scroll = 0;
     }
 
@@ -331,6 +627,7 @@ impl PreviewPanel {
     /// 按比例映射而不是"移动了多少就滚多少"：
     /// 后者在长文件里拖到底都滚不完，滑块和鼠标会越离越远。
     pub fn drag_v(&mut self, y: u16) {
+        self.current_hunk = None;
         let a = self.v_bar_area;
         let max = self.max_scroll_v();
         if a.height == 0 || max == 0 {
@@ -357,6 +654,10 @@ impl PreviewPanel {
 
     /// 内嵌在右栏。
     pub fn render_pane(&mut self, f: &mut Frame, area: Rect, focused: bool) {
+        self.render_pane_with_bindings(f, area, focused, &KeyMap::default());
+    }
+
+    pub(crate) fn render_pane_with_bindings(&mut self, f: &mut Frame, area: Rect, focused: bool, bindings: &KeyMap) {
         let label = match self.kind {
             Kind::Diff => "改动",
             Kind::File => "预览",
@@ -373,26 +674,42 @@ impl PreviewPanel {
         let block = theme::block()
             .borders(Borders::ALL)
             .title(title)
-            .title_bottom(if focused { " 预览操作 · Tab/Esc 返回文件树 " } else { " Tab 激活预览 " })
+            .title_bottom(self.search_hint(bindings, Context::Preview).unwrap_or_else(|| {
+                let focus = bindings.label_in("navigation.focus_next", Context::Preview);
+                if focused {
+                    let search = bindings.label_in("search", Context::Preview);
+                    let hunks = if self.kind == Kind::Diff { format!(" · {}/{} 改动块", bindings.label_in("preview.previous_hunk", Context::Preview), bindings.label_in("preview.next_hunk", Context::Preview)) } else { String::new() };
+                    format!(" 预览操作 · {search} 搜索{hunks} · {focus}/Esc 返回文件树 ")
+                } else { format!(" {focus} 激活预览 ") }
+            }))
             .border_style(if focused { theme::Theme::border_active() } else { theme::Theme::border() });
         self.paint(f, area, block);
     }
 
     /// 全屏弹框。
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default(), Context::Diff);
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap, context: Context) {
         theme::clear(f, area);
 
         let block = theme::block()
             .borders(Borders::ALL)
             .title(format!(" {} （Esc 返回）", self.title))
-            .title_bottom(if self.image.is_some() {
+            .title_bottom(if let Some(hint) = self.search_hint(bindings, context) {
+                Line::from(hint)
+            } else if self.image.is_some() {
                 Line::from(" 图片 · 自动适应窗口 · Esc 返回 ")
             } else if self.lines.is_empty() {
                 Line::from(" （无内容）").alignment(Alignment::Center)
             } else {
                 Line::from(format!(
-                    " {} 行 | j/k 滚动 | d/u 翻页 | ← → 慢移 | < > 翻页 | g 回顶部 | 拖滚动条 ",
-                    self.lines.len()
+                    " {} 行 | {} 搜索 | {}/{} 滚动 | {}/{} 翻页 | {}/{} 横移 ",
+                    self.lines.len(), bindings.label_in("search", context),
+                    bindings.label_in("navigation.up", context), bindings.label_in("navigation.down", context),
+                    bindings.label_in("navigation.page_up", context), bindings.label_in("navigation.page_down", context),
+                    bindings.label_in("navigation.left", context), bindings.label_in("navigation.right", context)
                 ))
                 .alignment(Alignment::Right)
             })
@@ -471,8 +788,8 @@ impl PreviewPanel {
         };
 
         // 未启用换行；只克隆当前视口，纵向偏移已由切片处理。
-        let visible: Vec<_> = self.lines.iter().skip(self.scroll as usize)
-            .take(visible_h as usize).cloned().collect();
+        let visible: Vec<_> = (self.scroll as usize..self.lines.len())
+            .take(visible_h as usize).map(|index| self.highlighted_line(index)).collect();
         f.render_widget(
             Paragraph::new(Text::from(visible)).scroll((0, self.h_scroll)),
             content,
@@ -500,6 +817,138 @@ impl PreviewPanel {
                 &mut state,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+
+    fn key(panel: &mut PreviewPanel, code: KeyCode) -> bool {
+        panel.handle_reading_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn search(panel: &mut PreviewPanel, query: &str) {
+        assert!(key(panel, KeyCode::Char('/')));
+        assert!(panel.append_search_text(query));
+        assert!(key(panel, KeyCode::Enter));
+    }
+
+    #[test]
+    fn unicode_search_visits_every_occurrence_and_wraps_both_ways() {
+        let mut panel = PreviewPanel::diff("中文", "+中文 中文\n-中文\n unchanged");
+        search(&mut panel, "中文");
+        assert_eq!(panel.search.matches.len(), 3);
+        assert_eq!(panel.search.current, Some(0));
+        assert_eq!(panel.search.matches[1].column, 6);
+        key(&mut panel, KeyCode::Char('n'));
+        assert_eq!(panel.search.current, Some(1));
+        key(&mut panel, KeyCode::Char('n'));
+        assert_eq!((panel.search.current, panel.scroll), (Some(2), 1));
+        key(&mut panel, KeyCode::Char('n'));
+        assert_eq!(panel.search.current, Some(0));
+        key(&mut panel, KeyCode::Char('N'));
+        assert_eq!(panel.search.current, Some(2));
+    }
+
+    #[test]
+    fn highlighting_preserves_diff_colors_and_original_text() {
+        let mut panel = PreviewPanel::diff("colors", "+中文 中文\n-中文");
+        search(&mut panel, "中文");
+        let added = panel.highlighted_line(0);
+        let removed = panel.highlighted_line(1);
+        assert_eq!(added.to_string(), "+中文 中文");
+        assert_eq!(removed.to_string(), "-中文");
+        assert!(added.spans.iter().all(|span| span.style.fg == theme::Theme::added().fg));
+        assert!(removed.spans.iter().all(|span| span.style.fg == theme::Theme::deleted().fg));
+        assert!(added.spans.iter().any(|span| span.content == "中文"
+            && span.style.add_modifier.contains(Modifier::UNDERLINED)));
+    }
+
+    #[test]
+    fn search_does_not_match_generated_file_line_numbers() {
+        let mut panel = PreviewPanel::file("lines", "alpha\nbeta\n");
+        search(&mut panel, "1");
+        assert!(panel.search.matches.is_empty());
+        assert!(panel.search_hint(&KeyMap::default(), Context::Preview).unwrap().contains("0/0"));
+        key(&mut panel, KeyCode::Char('n'));
+        key(&mut panel, KeyCode::Char('N'));
+        assert_eq!(panel.scroll, 0);
+    }
+
+    #[test]
+    fn cancelling_search_restores_query_and_both_scroll_offsets() {
+        let mut panel = PreviewPanel::diff("cancel", "+first\n+second\n+first");
+        search(&mut panel, "first");
+        key(&mut panel, KeyCode::Char('n'));
+        panel.h_scroll = 4;
+        key(&mut panel, KeyCode::Char('/'));
+        panel.append_search_text("second");
+        assert_eq!(panel.scroll, 1);
+        assert!(key(&mut panel, KeyCode::Char('q')), "q 应作为搜索文本消费");
+        key(&mut panel, KeyCode::Esc);
+        assert!(!panel.is_searching());
+        assert_eq!(panel.search.query, "first");
+        assert_eq!(panel.search.current, Some(1));
+        assert_eq!((panel.scroll, panel.h_scroll), (2, 4));
+    }
+
+    #[test]
+    fn restoring_after_refresh_rebuilds_matches_without_retaining_content() {
+        let mut original = PreviewPanel::file("file", "alpha\nbeta beta\ngamma");
+        search(&mut original, "beta");
+        key(&mut original, KeyCode::Char('n'));
+        original.h_scroll = 2;
+        let state = original.reading_state();
+        let mut refreshed = PreviewPanel::file("file", "changed\nbeta beta\nmore");
+        refreshed.restore_reading_state(&state);
+        assert_eq!(refreshed.search.matches.len(), 2);
+        assert_eq!(refreshed.search.current, Some(1));
+        assert_eq!((refreshed.scroll, refreshed.h_scroll), (1, 2));
+        let mut shorter = PreviewPanel::file("file", "empty");
+        shorter.restore_reading_state(&state);
+        assert_eq!(shorter.scroll, 0);
+        assert!(shorter.search.matches.is_empty());
+        assert_eq!(shorter.search.current, None);
+    }
+
+    #[test]
+    fn hunk_navigation_skips_headers_and_stops_at_boundaries() {
+        let mut panel = PreviewPanel::diff("diff", "--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n@@ -8 +8 @@\n-more\n+other");
+        key(&mut panel, KeyCode::Char('['));
+        assert_eq!(panel.scroll, 0);
+        key(&mut panel, KeyCode::Char(']'));
+        assert_eq!(panel.scroll, 2);
+        key(&mut panel, KeyCode::Char(']'));
+        assert_eq!(panel.scroll, 5);
+        key(&mut panel, KeyCode::Char(']'));
+        assert_eq!(panel.scroll, 5);
+        key(&mut panel, KeyCode::Char('['));
+        assert_eq!(panel.scroll, 2);
+        // 一屏能容纳全文时 paint 会把 scroll 夹到 0，导航仍须继续到下一块。
+        panel.clamp_scroll(20);
+        assert_eq!(panel.scroll, 0);
+        key(&mut panel, KeyCode::Char(']'));
+        assert_eq!(panel.current_hunk, Some(5));
+        panel.clamp_scroll(20);
+        key(&mut panel, KeyCode::Char('['));
+        assert_eq!(panel.current_hunk, Some(2));
+        let mut file = PreviewPanel::file("file", "@@ ordinary text");
+        assert!(!key(&mut file, KeyCode::Char(']')));
+    }
+
+    #[test]
+    fn search_limits_bound_input_and_match_storage() {
+        let mut panel = PreviewPanel::diff("bounded", &"+a".repeat(MAX_SEARCH_MATCHES + 1));
+        search(&mut panel, "a");
+        assert_eq!(panel.search.matches.len(), MAX_SEARCH_MATCHES);
+        assert!(panel.search.truncated);
+        assert!(panel.search_hint(&KeyMap::default(), Context::Preview).unwrap().contains('+'));
+        key(&mut panel, KeyCode::Char('/'));
+        panel.append_search_text(&format!("{}\n\r\t", "中".repeat(MAX_SEARCH_CHARS + 20)));
+        assert_eq!(panel.search.query.chars().count(), MAX_SEARCH_CHARS);
+        key(&mut panel, KeyCode::Backspace);
+        assert_eq!(panel.search.query.chars().count(), MAX_SEARCH_CHARS - 1);
     }
 }
 
@@ -656,6 +1105,78 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<String> {
         FileContent::Disabled(reason) => reason,
         FileContent::Image { .. } => "图片文件，请使用图片预览面板查看".into(),
     })
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn code_preview_uses_explicit_path_and_preserves_text_and_line_numbers() {
+        let text = "fn main() {\n\tlet 名称 = \"中文\"; // note\n}";
+        let panel = PreviewPanel::file_at_path("decorated title · 工作副本", text, Path::new("main.rs"));
+        assert_eq!(panel.lines_text(), vec![
+            "    1 fn main() {", "    2     let 名称 = \"中文\"; // note", "    3 }",
+        ]);
+        assert!(panel.lines[0].spans.iter().skip(1)
+            .any(|span| span.content.contains("fn")
+                && span.style.fg == theme::Theme::props().fg
+                && span.style.add_modifier.contains(Modifier::BOLD)));
+        let plain = PreviewPanel::file_at_path("looks-like.rs", text, Path::new("notes.txt"));
+        assert_eq!(plain.lines_text(), panel.lines_text());
+        assert!(plain.lines.iter().all(|line| line.spans.iter().skip(1)
+            .all(|span| span.style == Style::default())));
+    }
+
+    #[test]
+    fn diff_emphasis_preserves_patch_and_search_can_override_reverse_style() {
+        let raw = "Index: a.rs\n--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-let total = 1;\n+let total = 2;";
+        let mut panel = PreviewPanel::diff("a.rs", raw);
+        assert_eq!(panel.lines_text(), raw.lines().collect::<Vec<_>>());
+        assert!(panel.lines[4].spans.iter().any(|span|
+            span.content.contains('1') && span.style.add_modifier.contains(Modifier::REVERSED)
+                && span.style.fg == theme::Theme::deleted().fg));
+        assert!(panel.lines[5].spans.iter().any(|span|
+            span.content.contains('2') && span.style.add_modifier.contains(Modifier::REVERSED)
+                && span.style.fg == theme::Theme::added().fg));
+        panel.handle_reading_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        panel.append_search_text("total = 2");
+        panel.handle_reading_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let line = panel.highlighted_line(5);
+        assert_eq!(line.to_string(), "+let total = 2;");
+        assert!(line.spans.iter().any(|span| span.content == "2"
+            && span.style.sub_modifier.contains(Modifier::REVERSED)
+            && !span.style.add_modifier.contains(Modifier::REVERSED)));
+    }
+
+    #[test]
+    fn unicode_search_spans_multiple_syntax_tokens_without_changing_source() {
+        let mut panel = PreviewPanel::file_at_path("source", "let 名称 = \"中文\";", Path::new("file.rs"));
+        panel.handle_reading_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        panel.append_search_text("名称 = \"中文\"");
+        panel.handle_reading_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(panel.search.matches.len(), 1);
+        assert_eq!(panel.highlighted_line(0).to_string(), "    1 let 名称 = \"中文\";");
+        assert_eq!(panel.search.matches[0].start, "    1 let ".len());
+    }
+
+    #[test]
+    fn yaml_plain_scalar_quotes_do_not_change_following_boolean_style() {
+        for value in ["John's book", "He said \"hello\""] {
+            let text = format!("message: {value}\nenabled: true");
+            let panel = PreviewPanel::file_at_path("config", &text, Path::new("config.yaml"));
+            assert_eq!(panel.lines_text()[0], format!("    1 message: {value}"));
+            assert!(panel.lines[1].spans.iter().skip(1).any(|span|
+                span.content == "true" && span.style.add_modifier.contains(Modifier::BOLD)),
+                "plain scalar中的引号不能把下一行染成字符串：{value}");
+        }
+        for text in ["message: \"hello\"", "- \"hello\"", "[\"hello\"]"] {
+            let panel = PreviewPanel::file_at_path("config", text, Path::new("config.yaml"));
+            assert!(panel.lines[0].spans.iter().skip(1).any(|span|
+                span.content == "\"hello\"" && span.style == theme::Theme::success()));
+        }
+    }
 }
 
 #[cfg(test)]

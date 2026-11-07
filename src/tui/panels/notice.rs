@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::tui::theme;
+use crate::tui::{keymap::KeyMap, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -224,7 +224,7 @@ impl NoticePanel {
         }
     }
 
-    /// 非模态通知最多三行正文；省略只影响显示，F4 仍可读取、复制全文。
+    /// 非模态通知最多三行正文；省略只影响显示，详情入口仍可读取、复制全文。
     pub fn render_toast(&mut self, f: &mut Frame, area: Rect, details_key: &str) {
         let width = (self.content_width + 4).clamp(32, 60);
         let bounds = corner_area(area, width, 5);
@@ -270,6 +270,10 @@ impl NoticePanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         // 短消息详情也按内容收紧；长错误最多占窗口约三分之二，留出仓库上下文。
         let max_width = ((u32::from(area.width) * 2 / 3) as u16).clamp(40, 96);
         let width = (self.content_width + 4).clamp(40, max_width);
@@ -296,11 +300,16 @@ impl NoticePanel {
         self.viewport = body.height as usize;
         self.scroll = self.scroll.min(self.max_scroll());
         let scrolling = self.rows.len() > self.viewport;
-        let keys = if scrolling && pop.width >= 36 {
-            " ↑↓ 滚动 · y 复制 · Esc 关闭 "
+        let up = bindings.label("navigation.up");
+        let down = bindings.label("navigation.down");
+        let copy = bindings.label("notice.copy");
+        let short = |label: &str| label.split(" / ").next().unwrap_or("未绑定").to_owned();
+        let prefix = if scrolling && pop.width >= 36 {
+            format!("{} / {} 滚动 · {} 复制", short(&up), short(&down), short(&copy))
         } else {
-            " y 复制 · Esc 关闭 "
+            format!("{} 复制", short(&copy))
         };
+        let keys = format!(" {} · Esc 关闭 ", theme::fit(&prefix, pop.width.saturating_sub(14) as usize));
         let mut block = theme::block()
             .borders(Borders::ALL)
             .title(Span::styled(
@@ -314,7 +323,10 @@ impl NoticePanel {
         if scrolling && pop.width >= 48 {
             block = block.title_top(
                 Line::from(Span::styled(
-                    format!(" ↑↓ PgUp/PgDn · {}/{} ", self.scroll + 1, self.rows.len()),
+                    format!(" {} / {} · {}/{} ",
+                        short(&bindings.label("navigation.page_up")),
+                        short(&bindings.label("navigation.page_down")),
+                        self.scroll + 1, self.rows.len()),
                     theme::Theme::dim(),
                 ))
                 .alignment(Alignment::Right),

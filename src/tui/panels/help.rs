@@ -10,162 +10,192 @@ use ratatui::{
     Frame,
 };
 
-use crate::tui::theme;
+use crate::tui::{keymap::KeyMap, theme};
 
 struct Group {
     title: &'static str,
-    keys: &'static [(&'static str, &'static str)],
+    keys: Vec<(String, String)>,
 }
 
-// 同一组只描述对应上下文；小写 r 和大写 R 的后果必须清楚区分。
-const GROUPS: &[Group] = &[
-    Group {
-        title: "常用",
-        keys: &[
-            ("Space", "勾选文件；选中目录时批选其中的改动"),
-            ("C", "打开提交框；Esc 返回时保留草稿"),
-            ("F3", "查看本人写过的 SVN 提交说明"),
-            ("Tab / Shift+Tab", "切换文件树与预览焦点"),
-            ("? / F1", "打开帮助；文字输入中使用 F1"),
-            ("Esc", "逐层返回或清空过滤；主面板停留，不退出"),
-            ("q", "退出主面板；输入框中作为文字"),
-            ("操作确认", "危险操作先核对范围；高危操作需按 Y 执行"),
-        ],
-    },
-    Group {
-        title: "导航",
-        keys: &[
-            ("↑↓ / j / k", "文件树中选择；预览中滚动"),
-            ("Tab / Shift+Tab", "切换文件树与预览，高亮边框表示当前焦点"),
-            ("Enter", "目录展开或折叠；文件全屏预览"),
-            ("Esc", "从预览返回文件树，保留过滤及滚动位置"),
-            ("J / K", "文件树焦点下滚动右侧预览"),
-            ("PgUp / PgDn", "预览按可见高度翻页"),
-            ("Ctrl+d / Ctrl+u", "内嵌预览纵向翻页"),
-            ("Home / End", "预览跳到首尾；也可用 g / G"),
-            ("← / →", "预览左右移动；< / > 横向翻页，0 回最左"),
-            ("E / o", "用外部编辑器 / 系统默认应用打开文件"),
-            ("M", "切换鼠标：开启可拖滚动条；关闭可选中文字"),
-        ],
-    },
-    Group {
-        title: "查看",
-        keys: &[
-            ("T", "切换改动 / 全部文件，保留筛选和有效勾选"),
-            ("S", "排序：状态 → 路径 → 文件名"),
-            ("L", "仓库提交历史，查看各版本的改动"),
-            ("l", "当前文件或目录的提交历史，与勾选范围无关"),
-            ("F3", "本人提交说明，无待提交文件也可查看"),
-            ("Ctrl+B", "svn blame：查看每行最后修改的作者和版本"),
-            ("I", "工作副本根、URL、版本与仓库 UUID"),
-            ("H", "工作副本体检：冲突、锁、缺失"),
-            ("Ctrl+P", "切换项目；Enter 进入选中的工作副本"),
-            ("V", "浏览远端仓库，可复制 URL 或检出"),
-            ("B", "分支工作流：创建分支、标签、切换与合并预演"),
-            ("R / F5", "重新扫描主面板；空闲时也会自动刷新"),
-            ("Esc", "清空过滤；无过滤时停留主面板"),
-        ],
-    },
-    Group {
-        title: "搜索",
-        keys: &[
-            ("/", "主面板搜路径；仓库历史搜说明、作者和版本号"),
-            ("Enter", "确认搜索并保留过滤"),
-            ("Esc", "取消搜索并清除过滤"),
-            ("q / ?", "搜索中正常输入文字；F1 可临时查看帮助"),
-            ("Ctrl+A", "确认搜索后，全选当前筛选内的文件改动，包含折叠项"),
-            ("i", "确认搜索后，反选当前筛选内的文件改动"),
-        ],
-    },
-    Group {
-        title: "提交",
-        keys: &[
-            ("Space", "勾选文件或批选目录；[-] 表示部分选中"),
-            ("Ctrl+A / i", "全选 / 反选当前筛选内的文件改动"),
-            ("Ctrl+R", "清空勾选"),
-            ("C", "打开提交框；未勾选时自动选择全部可提交改动"),
-            ("Enter", "在说明中换行，不执行提交"),
-            ("Ctrl+G", "生成说明；再次按下轮换候选，可继续手动编辑"),
-            ("F3", "打开本人历史，将以前的说明插入光标处"),
-            ("Ctrl+S / F2", "提交当前选中文件与说明"),
-            ("Esc", "返回文件树并保留草稿，按 C 继续编辑"),
-        ],
-    },
-    Group {
-        title: "本人历史",
-        keys: &[
-            (
-                "Enter（用户名）",
-                "查询当前项目中该作者的提交，精确匹配且区分大小写",
-            ),
-            ("F2", "修改 SVN 用户名，本次会话按工作副本记住"),
-            ("↑↓ / j / k", "选择一条已提交的说明"),
-            ("J / K", "逐行阅读完整说明"),
-            ("PgUp / PgDn", "说明翻页；Home / End 跳到首尾"),
-            ("N", "查找更早记录；本批无匹配项时也可继续"),
-            ("R", "重新查询"),
-            ("Enter（记录）", "从提交框进入时插入光标处；主面板入口只读"),
-            ("Esc / q", "返回原面板；不清空草稿，不自动提交"),
-        ],
-    },
-    Group {
-        title: "改动",
-        keys: &[
-            ("a", "添加当前未纳管项；目录先列清单，可用 Space 裁剪"),
-            ("A", "批量添加；有搜索时默认预选匹配项"),
-            ("r", "丢弃本地改动；勾选项优先，执行前确认范围"),
-            ("d", "删除版本项及本地文件；高危，先核对清单"),
-            ("D", "只移出版本控制，保留本地文件；中危"),
-            ("u", "更新到最新版本，先检查远端及冲突风险"),
-            ("U", "更新到指定版本；可填 1234 或 1200:1234"),
-            ("X", "打开冲突解决面板"),
-            ("Ctrl+L", "svn lock / unlock，确认框可切换"),
-            ("Ctrl+K", "svn cleanup；删除未纳管或忽略项需单独选择"),
-            ("R", "刷新，不执行还原；注意与小写 r 区分"),
-        ],
-    },
-    Group {
-        title: "子面板",
-        keys: &[
-            ("历史 · Enter", "查看该版本的改动；N 更早，R 刷新，/ 搜索"),
-            ("历史 · d / D", "设对比基准 / 与基准做区间对比"),
-            ("历史 · r", "整个工作副本历史中回退到选中版本，执行前确认"),
-            ("仓库 · Enter / ←", "进入目录 / 返回上级；o 检出"),
-            ("仓库 · Y", "复制路径；Shift+Y 复制本目录"),
-            (
-                "冲突 · 1 / 2 / 3",
-                "切换预览；Enter 保留现状，m 用我的，t 用服务器的",
-            ),
-            ("确认 · Tab", "切换开关或字段；Space 切换开关或裁剪项"),
-            ("确认 · j / k", "清单移动；Ctrl+A 全选，Ctrl+R 清空"),
-            ("工作流 · F1–F4", "创建分支 / 标签 / 切换 / 合并预演"),
-            ("工作流 · Ctrl+S", "准备操作；Tab 切字段，Ctrl+U 清空字段"),
-        ],
-    },
-    Group {
-        title: "其他",
-        keys: &[
-            ("F4 / Shift+F4", "查看通知详情；分支工作流内用 Shift+F4"),
-            ("通知 · y", "复制完整提示；↑↓ / PgUp / PgDn 阅读，Esc 关闭"),
-            ("M", "开关鼠标；关闭后由终端处理文字选中与复制"),
-            ("q", "退出主面板；阅读面板返回上层，输入框正常输入"),
-            ("svnui probe", "检查 SVN 路径、版本、工作副本和能力"),
-            ("svnui login", "登录并缓存 SVN 凭据；auth 列出已缓存凭据"),
-            ("svnui config", "查看配置状态；--init 生成，--path 显示路径"),
-            ("svnui llm", "检查模型配置；--test 会实际请求模型服务"),
-        ],
-    },
+const GROUP_TITLES: &[&str] = &[
+    "常用",
+    "导航",
+    "查看",
+    "搜索",
+    "提交",
+    "本人历史",
+    "改动",
+    "子面板",
+    "其他",
 ];
 
-#[derive(Default)]
+/// 绑定由引擎提供；此处只补输入、安全约定及不属于动作映射的说明。
+fn groups_for(bindings: &KeyMap) -> Vec<Group> {
+    let mut groups: Vec<Group> = GROUP_TITLES
+        .iter()
+        .map(|&title| Group {
+            title,
+            keys: Vec::new(),
+        })
+        .collect();
+    for entry in bindings.help_entries() {
+        let category = GROUP_TITLES
+            .iter()
+            .position(|title| *title == entry.category)
+            .unwrap_or_else(|| match entry.action.split('.').next().unwrap_or("") {
+                "global" => 0,
+                "navigation" | "preview" => 1,
+                "browse" => 2,
+                "search" => 3,
+                "commit" => 4,
+                "personal" => 5,
+                "history" | "workflow" | "repo" | "checkout" => 7,
+                _ => 8,
+            });
+        groups[category].keys.push((
+            entry.keys,
+            format!("{}（{}） · 配置：{}", entry.description, entry.context, entry.action),
+        ));
+    }
+    let notes: &[(&str, &[(&str, &str)])] = &[
+        (
+            "常用",
+            &[
+                ("Esc", "逐层返回或清空过滤；主面板停留，不退出"),
+                (
+                    "输入保护",
+                    "文字输入中 q、?、v 等都作为正文；有修饰键的映射才执行动作",
+                ),
+                (
+                    "动作映射",
+                    "这里显示当前生效的映射；空数组可禁用动作入口，Esc 始终保留",
+                ),
+            ],
+        ),
+        (
+            "导航",
+            &[
+                ("Esc", "从预览返回文件树，保留过滤及滚动位置"),
+                ("阅读位置", "全文与 diff 分别保存位置；全屏返回后继续阅读"),
+            ],
+        ),
+        ("查看", &[("Esc", "清空过滤；无过滤时停留主面板")]),
+        (
+            "搜索",
+            &[
+                ("Enter", "确认搜索并保留过滤；历史搜索会查询服务端"),
+                ("Esc", "取消搜索并清除过滤；预览搜索恢复原查询和位置"),
+            ],
+        ),
+        (
+            "提交",
+            &[
+                ("Enter", "在提交说明中换行，不执行提交"),
+                ("Esc", "返回文件树并保留草稿，通过提交入口继续编辑"),
+                (
+                    "提交范围",
+                    "勾选项决定提交范围；未勾选时打开提交框会选择全部可提交改动",
+                ),
+            ],
+        ),
+        (
+            "本人历史",
+            &[
+                (
+                    "Enter（用户名）",
+                    "查询当前项目中该作者的提交，精确匹配且区分大小写",
+                ),
+                ("Enter（记录）", "从提交框进入时插入光标处；主面板入口只读"),
+                ("Esc", "返回原面板；不清空草稿，不自动提交"),
+            ],
+        ),
+        (
+            "改动",
+            &[
+                (
+                    "高危删除",
+                    "删除版本项及本地文件；高危，先核对清单并明确确认",
+                ),
+                ("中危移除", "只移出版本控制，保留本地文件；中危"),
+                (
+                    "刷新 / 撤销",
+                    "刷新不执行还原；撤销会丢弃选中范围内的本地改动",
+                ),
+            ],
+        ),
+        (
+            "子面板",
+            &[
+                (
+                    "确认 · Y",
+                    "高危操作必须明确按 Y；丢弃改动及分支操作中 Enter 是取消",
+                ),
+                (
+                    "路径历史",
+                    "历史查询保持当前路径范围，不允许回退整个工作副本",
+                ),
+                (
+                    "确认字段 / 清单",
+                    "可切换字段、开关及裁剪条目；执行前核对完整范围",
+                ),
+                (
+                    "冲突预览",
+                    "可比较并选择保留现状、我的或服务器版本；执行前确认范围",
+                ),
+            ],
+        ),
+        (
+            "其他",
+            &[
+                ("退出入口", "退出主面板；阅读面板返回上层，输入框正常输入"),
+                (
+                    "svnui config",
+                    "查看配置状态；--init 生成，--path 显示路径；修改映射后重启",
+                ),
+                ("svnui probe", "检查 SVN 路径、版本、工作副本和能力"),
+                ("svnui login", "登录并缓存 SVN 凭据；auth 列出已缓存凭据"),
+                ("svnui llm", "检查模型配置；--test 会实际请求模型服务"),
+            ],
+        ),
+    ];
+    for &(title, rows) in notes {
+        let group = groups
+            .iter_mut()
+            .find(|group| group.title == title)
+            .unwrap();
+        group.keys.extend(
+            rows.iter()
+                .map(|&(key, description)| (key.to_owned(), description.to_owned())),
+        );
+    }
+    groups
+}
+
 pub struct HelpPanel {
+    groups: Vec<Group>,
     group: usize,
     scroll: usize,
     viewport: usize,
     total: usize,
 }
 
+impl Default for HelpPanel {
+    fn default() -> Self {
+        Self::with_bindings(&KeyMap::default())
+    }
+}
+
 impl HelpPanel {
+    pub(crate) fn with_bindings(bindings: &KeyMap) -> Self {
+        Self {
+            groups: groups_for(bindings),
+            group: 0,
+            scroll: 0,
+            viewport: 0,
+            total: 0,
+        }
+    }
+
     /// 帮助消费所有输入，只有明确的关闭键返回 true。
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         let page = self.viewport.saturating_sub(1).max(1);
@@ -179,13 +209,15 @@ impl HelpPanel {
                 return true;
             }
             // 方向键与 j/k 都对应左侧分类，说明内容通过翻页键阅读。
-            KeyCode::Tab | KeyCode::Right | KeyCode::Down | KeyCode::Char('j') => self.select_group((self.group + 1) % GROUPS.len()),
+            KeyCode::Tab | KeyCode::Right | KeyCode::Down | KeyCode::Char('j') => {
+                self.select_group((self.group + 1) % self.groups.len())
+            }
             KeyCode::BackTab | KeyCode::Left | KeyCode::Up | KeyCode::Char('k') => {
-                self.select_group((self.group + GROUPS.len() - 1) % GROUPS.len());
+                self.select_group((self.group + self.groups.len() - 1) % self.groups.len());
             }
             KeyCode::Char(ch @ '1'..='9') if key.modifiers.is_empty() => {
                 let index = (ch as u8 - b'1') as usize;
-                if index < GROUPS.len() {
+                if index < self.groups.len() {
                     self.select_group(index);
                 }
             }
@@ -211,7 +243,7 @@ impl HelpPanel {
     }
 
     fn rows(&self, width: u16) -> Vec<Line<'static>> {
-        let group = &GROUPS[self.group];
+        let group = &self.groups[self.group];
         let mut lines = Vec::new();
         let key_width = group
             .keys
@@ -220,25 +252,25 @@ impl HelpPanel {
             .max()
             .unwrap_or(0)
             .clamp(14, 24);
-        for (key, desc) in group.keys {
+        for (key, desc) in &group.keys {
             if width >= 58 {
-                // 键位列固定，续行只进入说明列；按显示列宽处理中文和组合键。
+                // 自定义别名可能很长，按显示列同时折行，不能让键位挤出说明列。
                 let desc_width = width.saturating_sub(key_width as u16 + 3);
-                for (index, row) in super::notice::wrap_text(desc, desc_width)
-                    .into_iter()
-                    .enumerate()
-                {
-                    let label = if index == 0 { *key } else { "" };
+                let key_rows = super::notice::wrap_text(key, key_width as u16);
+                let desc_rows = super::notice::wrap_text(desc, desc_width);
+                for index in 0..key_rows.len().max(desc_rows.len()) {
+                    let label = key_rows.get(index).map_or("", String::as_str);
+                    let row = desc_rows.get(index).map_or("", String::as_str);
                     lines.push(Line::from(vec![
                         Span::styled(
                             format!(
                                 "{label}{}",
-                                " ".repeat(key_width - theme::display_width(label))
+                                " ".repeat(key_width.saturating_sub(theme::display_width(label)))
                             ),
                             theme::Theme::props(),
                         ),
                         Span::raw("   "),
-                        Span::styled(row, theme::Theme::text()),
+                        Span::styled(row.to_owned(), theme::Theme::text()),
                     ]));
                 }
             } else {
@@ -258,11 +290,11 @@ impl HelpPanel {
         theme::clear(f, area);
         let width = area.width.saturating_sub(2);
         let keys = if width >= 90 {
-            " ↑↓/j/k/Tab/←→ 分类 · 1–9 直达 · PgUp/PgDn 翻页 · Esc/q 关闭 "
+            " 分类与翻页按键见“导航” · Esc 关闭 "
         } else if width >= 56 {
-            " ↑↓/j/k 分类 · PgUp/PgDn 翻页 · Esc/q 关闭 "
+            " 导航映射见“导航” · Esc 关闭 "
         } else if width >= 28 {
-            " ↑↓/j/k 分类 · Esc 关闭 "
+            " 选择分类 · Esc 关闭 "
         } else {
             " Esc 关闭 "
         };
@@ -271,8 +303,8 @@ impl HelpPanel {
             .title(format!(
                 " 快捷键 · {}/{} {} ",
                 self.group + 1,
-                GROUPS.len(),
-                GROUPS[self.group].title
+                self.groups.len(),
+                self.groups[self.group].title
             ))
             .title_bottom(Line::from(theme::fit(keys, width as usize)).alignment(Alignment::Right))
             .border_style(theme::Theme::border_active());
@@ -295,7 +327,8 @@ impl HelpPanel {
             })
             .split(sections[1]);
         if columns[0].width > 0 {
-            let items: Vec<ListItem> = GROUPS
+            let items: Vec<ListItem> = self
+                .groups
                 .iter()
                 .enumerate()
                 .map(|(index, group)| ListItem::new(format!("{}  {}", index + 1, group.title)))
@@ -321,8 +354,8 @@ impl HelpPanel {
         let end = self.scroll.saturating_add(self.viewport).min(self.total);
         let status = format!(
             " {} · {} 个快捷键 · {}–{end}/{} 行",
-            GROUPS[self.group].title,
-            GROUPS[self.group].keys.len(),
+            self.groups[self.group].title,
+            self.groups[self.group].keys.len(),
             self.scroll + 1,
             self.total
         );
@@ -358,6 +391,93 @@ impl HelpPanel {
 mod tests {
     use super::*;
 
+    fn configured(text: &str) -> KeyMap {
+        let value: toml::Value = toml::from_str(text).unwrap();
+        let (bindings, warnings) = KeyMap::from_config(Some(&value));
+        assert!(warnings.is_empty(), "合法映射不应回退：{warnings:?}");
+        bindings
+    }
+
+    #[test]
+    fn keymap_help_uses_effective_bindings_and_wraps_long_aliases() {
+        let bindings = configured(
+            "\"global.help\" = [\"ctrl+x 1\", \"ctrl+x 2\", \"ctrl+x 3\"]\n\"global.notice\" = []",
+        );
+        let mut panel = HelpPanel::with_bindings(&bindings);
+        for entry in bindings.help_entries() {
+            assert!(
+                panel.groups.iter().any(|group| group
+                    .keys
+                    .iter()
+                    .any(|(keys, description)| keys == &entry.keys
+                        && description.starts_with(entry.description)
+                        && description.contains(entry.action))),
+                "帮助必须展示实际生效的动作：{}",
+                entry.action
+            );
+        }
+        assert!(panel
+            .groups
+            .iter()
+            .any(|group| group.keys.iter().any(|(keys, _)| keys == "未绑定")));
+        for width in [26, 58, 76, 120] {
+            for index in 0..panel.groups.len() {
+                panel.select_group(index);
+                assert!(panel
+                    .rows(width)
+                    .iter()
+                    .all(|line| line.width() <= width as usize));
+            }
+        }
+        let defaults = HelpPanel::default();
+        assert!(defaults
+            .groups
+            .iter()
+            .flat_map(|group| &group.keys)
+            .all(|(keys, _)| !(1..=5).any(|number| keys.contains(&format!("F{number}")))));
+    }
+
+    #[test]
+    fn keymap_panels_render_runtime_bindings_instead_of_legacy_function_keys() {
+        use crate::tui::panels::{
+            commit::CommitPanel, commit_history::CommitHistoryPanel, notice::NoticePanel,
+            workflow::WorkflowPanel,
+        };
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let bindings = configured("\"workflow.branch\" = [\"ctrl+x z\"]\n\"personal.edit_author\" = [\"ctrl+x 1\"]\n\"commit.submit\" = [\"ctrl+x 2\"]\n\"notice.copy\" = [\"ctrl+x y\"]");
+        let mut terminal = Terminal::new(TestBackend::new(160, 32)).unwrap();
+        let mut render = |draw: &mut dyn FnMut(&mut Frame)| {
+            let frame = terminal.draw(|frame| draw(frame)).unwrap();
+            frame
+                .buffer
+                .content
+                .iter()
+                .flat_map(|cell| cell.symbol().chars())
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        let workflow = WorkflowPanel::default();
+        let text =
+            render(&mut |frame| workflow.render_with_bindings(frame, frame.area(), &bindings));
+        assert!(text.contains("Ctrl+xz"));
+        assert!(!text.contains("F1分支"));
+        let mut history = CommitHistoryPanel::new("reader".into());
+        let text =
+            render(&mut |frame| history.render_with_bindings(frame, frame.area(), &bindings));
+        assert!(text.contains("Ctrl+x1修改作者"));
+        assert!(!text.contains("F2修改"));
+        let mut commit = CommitPanel::new(vec!["file.rs".into()], None, Vec::new());
+        let text = render(&mut |frame| commit.render_with_bindings(frame, frame.area(), &bindings));
+        assert!(text.contains("Ctrl+x2"));
+        assert!(!text.contains("F3"));
+        let mut notice =
+            NoticePanel::new("wide message for configured notification copy shortcut".repeat(3));
+        let text = render(&mut |frame| notice.render_with_bindings(frame, frame.area(), &bindings));
+        assert!(text.contains("Ctrl+xy复制"));
+        assert!(text.contains("Esc关闭"));
+    }
+
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
@@ -378,20 +498,27 @@ mod tests {
     #[test]
     fn arrows_and_jk_select_categories_when_current_content_fits() {
         let mut panel = HelpPanel::default();
-        for (up, down) in [(KeyCode::Up, KeyCode::Down), (KeyCode::Char('k'), KeyCode::Char('j'))] {
-            panel.select_group(GROUPS.len() - 1);
+        for (up, down) in [
+            (KeyCode::Up, KeyCode::Down),
+            (KeyCode::Char('k'), KeyCode::Char('j')),
+        ] {
+            panel.select_group(panel.groups.len() - 1);
             draw(&mut panel, 140, 40);
             assert_eq!(panel.max_scroll(), 0, "复现截图中说明已全部显示的场景");
             assert!(!panel.handle_key(key(up)));
-            assert_eq!(panel.group, GROUPS.len() - 2, "上键或 k 应切到上一个分类");
+            assert_eq!(
+                panel.group,
+                panel.groups.len() - 2,
+                "上键或 k 应切到上一个分类"
+            );
             let text = draw(&mut panel, 140, 40);
-            assert!(text.contains(GROUPS[GROUPS.len() - 2].title));
+            assert!(text.contains(panel.groups[panel.groups.len() - 2].title));
             assert!(!panel.handle_key(key(down)));
-            assert_eq!(panel.group, GROUPS.len() - 1);
+            assert_eq!(panel.group, panel.groups.len() - 1);
             panel.handle_key(key(down));
             assert_eq!(panel.group, 0, "分类导航与 Tab 一样循环切换");
             panel.handle_key(key(up));
-            assert_eq!(panel.group, GROUPS.len() - 1);
+            assert_eq!(panel.group, panel.groups.len() - 1);
             assert_eq!(panel.scroll, 0);
         }
     }
@@ -399,12 +526,12 @@ mod tests {
     #[test]
     fn every_category_is_reachable_and_resets_scroll() {
         let mut panel = HelpPanel::default();
-        for index in 0..GROUPS.len() {
+        for index in 0..panel.groups.len() {
             panel.handle_key(key(KeyCode::Char(char::from(b'1' + index as u8))));
             let text = draw(&mut panel, 100, 24);
             assert_eq!(panel.group, index);
-            assert!(text.contains(GROUPS[index].title));
-            let first_key: String = GROUPS[index].keys[0]
+            assert!(text.contains(panel.groups[index].title));
+            let first_key: String = panel.groups[index].keys[0]
                 .0
                 .chars()
                 .filter(|ch| !ch.is_whitespace())
@@ -416,7 +543,7 @@ mod tests {
         assert_eq!(panel.group, 0);
         assert_eq!(panel.scroll, 0);
         panel.handle_key(key(KeyCode::BackTab));
-        assert_eq!(panel.group, GROUPS.len() - 1);
+        assert_eq!(panel.group, panel.groups.len() - 1);
         panel.handle_key(key(KeyCode::Right));
         assert_eq!(panel.group, 0);
     }
@@ -425,7 +552,7 @@ mod tests {
     fn all_descriptions_fit_and_can_be_read_after_resize() {
         let mut panel = HelpPanel::default();
         for (width, height) in [(30, 10), (64, 20), (100, 24), (140, 40)] {
-            for index in 0..GROUPS.len() {
+            for index in 0..panel.groups.len() {
                 panel.select_group(index);
                 draw(&mut panel, width, height);
                 let body_width = width - 4 - if width - 2 >= 90 { 18 } else { 0 };
@@ -436,7 +563,7 @@ mod tests {
                 panel.handle_key(key(KeyCode::End));
                 let text = draw(&mut panel, width, height);
                 assert_eq!(panel.scroll, panel.max_scroll());
-                let last = GROUPS[index].keys.last().unwrap().1;
+                let last = &panel.groups[index].keys.last().unwrap().1;
                 let suffix: String = last
                     .chars()
                     .rev()
@@ -449,7 +576,7 @@ mod tests {
                 assert!(
                     text.contains(&suffix),
                     "{width}×{height} / {} must show {suffix}: {text}",
-                    GROUPS[index].title
+                    panel.groups[index].title
                 );
                 assert!(text.contains("Esc"));
                 panel.handle_key(key(KeyCode::Home));
@@ -492,26 +619,28 @@ mod tests {
         }
     }
 
-    fn desc_of(title: &str, key: &str) -> &'static str {
-        GROUPS
+    fn desc_of(title: &str, key: &str) -> String {
+        HelpPanel::default()
+            .groups
             .iter()
             .find(|group| group.title == title)
             .unwrap()
             .keys
             .iter()
-            .find(|(candidate, _)| *candidate == key)
+            .find(|(candidate, _)| candidate == key)
             .unwrap()
             .1
+            .clone()
     }
 
     #[test]
     fn help_preserves_exit_draft_and_destructive_key_contracts() {
         assert!(desc_of("查看", "Esc").contains("停留主面板"));
         assert!(desc_of("提交", "Esc").contains("保留草稿"));
-        assert!(desc_of("其他", "q").contains("退出主面板"));
-        assert!(desc_of("改动", "d").contains("高危"));
-        assert!(desc_of("改动", "D").contains("中危"));
-        for group in GROUPS {
+        assert!(desc_of("其他", "退出入口").contains("退出主面板"));
+        assert!(desc_of("改动", "高危删除").contains("高危"));
+        assert!(desc_of("改动", "中危移除").contains("中危"));
+        for group in HelpPanel::default().groups {
             for (_, desc) in group.keys {
                 assert!(!desc.contains("R 回退"));
             }

@@ -486,7 +486,12 @@ impl RepoPanel {
     // ------------------------------------------------------------ 渲染
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
         theme::clear(f, area);
+        let label = |id: &str| bindings.label_in(id, crate::tui::keymap::Context::Repo).split(" / ").next().unwrap_or("未绑定").to_string();
 
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -532,12 +537,12 @@ impl RepoPanel {
         // 就只能靠猜（或翻帮助），而这个面板本来就是为了省事才开的。
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" Enter 进入 ", theme::Theme::props()),
-                Span::styled("← 返回 ", theme::Theme::props()),
+                Span::styled(format!(" {} 进入 ", label("navigation.open")), theme::Theme::props()),
+                Span::styled(format!("{} 返回 ", label("navigation.left")), theme::Theme::props()),
                 Span::styled("o 检出此目录 ", theme::Theme::props()),
                 Span::styled("Y 复制路径 ", theme::Theme::props()),
                 Span::styled("Shift+Y 复制本目录 ", theme::Theme::props()),
-                Span::styled("R 刷新 ", theme::Theme::props()),
+                Span::styled(format!("{} 刷新 ", label("refresh")), theme::Theme::props()),
                 Span::styled("Esc 返回主界面", theme::Theme::props()),
             ])),
             rows[2],

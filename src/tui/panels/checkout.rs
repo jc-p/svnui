@@ -147,6 +147,10 @@ impl CheckoutPanel {
     }
 
     pub fn render(&self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
         theme::clear(f, area);
 
         // 外层再包一个边框：字段框自己有边框，外面这一层把它们收成一张
@@ -257,7 +261,8 @@ impl CheckoutPanel {
         let hint = match &self.hint {
             Some(h) => Line::from(Span::styled(h.as_str(), theme::Theme::conflicted())),
             None => Line::from(Span::styled(
-                " Tab 切换   Enter 开始检出（在最后一项按 Enter 直接开始）   Ctrl+U 清空   Esc 退出   可直接粘贴",
+                format!(" {} 切换   Enter 开始检出（在最后一项按 Enter 直接开始）   Ctrl+U 清空   Esc 退出   可直接粘贴",
+                    bindings.label_in("navigation.focus_next", crate::tui::keymap::Context::Checkout)),
                 theme::Theme::dim(),
             )),
         };

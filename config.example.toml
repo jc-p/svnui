@@ -77,3 +77,16 @@ pager = "auto"
 [log]
 # 首次加载多少条。svn log 是联网操作，多了要等服务器。
 page_size = 100
+
+# ── 快捷键映射 ───────────────────────────────────────
+# 默认直接按 Ctrl+o 查看本人历史、Ctrl+n 查看通知、Ctrl+y 查看帮助。
+# Ctrl+p 切换工作副本；旧 Ctrl+x 双键序列仍可用，但不必依赖前缀。
+# 动作名必须加引号；数组替换该动作的默认按键，[] 表示禁用入口。
+# 非法键名、未知动作或当前页面中的冲突会提示，并回退整套默认映射。
+# 修改后重新启动；Esc 始终保留为安全返回，F1–F24 仅显式配置后启用。
+[keymap]
+# "global.help" = ["?", "ctrl+y"]
+# "global.notice" = ["ctrl+n"]
+# "personal.open" = ["ctrl+o"]
+# "commit.submit" = ["ctrl+s"]
+# "refresh" = ["R"]

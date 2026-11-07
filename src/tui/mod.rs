@@ -5,6 +5,7 @@
 
 pub mod app;
 mod image_support;
+mod keymap;
 pub mod panels;
 mod preview_worker;
 mod refresh;

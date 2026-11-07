@@ -9,7 +9,10 @@ use ratatui::{
 };
 
 use crate::svn::workflow::{WorkflowOperation, WorkflowRequest};
-use crate::tui::theme::{self, Theme};
+use crate::tui::{
+    keymap::{Context, KeyMap},
+    theme::{self, Theme},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputAction {
@@ -102,6 +105,10 @@ impl WorkflowPanel {
     }
 
     pub fn render(&self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear(f, area);
         let block = theme::block()
             .borders(Borders::ALL)
@@ -116,28 +123,65 @@ impl WorkflowPanel {
             );
             return;
         }
+        // 页签只展示当前页面的首选键，兼容别名留在帮助中，避免挤掉表单。
+        let primary = |action| {
+            bindings
+                .label_in(action, Context::Workflow)
+                .split(" / ")
+                .next()
+                .unwrap_or("未绑定")
+                .to_owned()
+        };
         let tabs = [
-            (WorkflowOperation::Branch, "F1 分支  "),
-            (WorkflowOperation::Tag, "F2 标签  "),
-            (WorkflowOperation::Switch, "F3 切换  "),
-            (WorkflowOperation::MergePreview, "F4 合并预演"),
+            (
+                WorkflowOperation::Branch,
+                format!("{} 分支  ", primary("workflow.branch")),
+            ),
+            (
+                WorkflowOperation::Tag,
+                format!("{} 标签  ", primary("workflow.tag")),
+            ),
+            (
+                WorkflowOperation::Switch,
+                format!("{} 切换  ", primary("workflow.switch")),
+            ),
+            (
+                WorkflowOperation::MergePreview,
+                format!("{} 合并预演", primary("workflow.merge")),
+            ),
         ];
+        let mut tab_rows = vec![Line::default()];
+        for (operation, label) in tabs {
+            let label = theme::fit(&label, inner.width as usize);
+            if !tab_rows.last().unwrap().spans.is_empty()
+                && tab_rows.last().unwrap().width() + theme::display_width(&label)
+                    > inner.width as usize
+            {
+                tab_rows.push(Line::default());
+            }
+            tab_rows.last_mut().unwrap().spans.push(Span::styled(
+                label,
+                if operation == self.operation {
+                    Theme::props()
+                } else {
+                    Theme::dim()
+                },
+            ));
+        }
+        let tabs_height = tab_rows.len() as u16;
+        if inner.height < 13 + tabs_height {
+            f.render_widget(
+                Paragraph::new("请放大终端以编辑分支表单；Esc 返回").wrap(Wrap { trim: false }),
+                inner,
+            );
+            return;
+        }
         f.render_widget(
-            Paragraph::new(Line::from(
-                tabs.into_iter()
-                    .map(|(op, label)| {
-                        Span::styled(
-                            label,
-                            if op == self.operation {
-                                Theme::props()
-                            } else {
-                                Theme::dim()
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )),
-            Rect { height: 1, ..inner },
+            Paragraph::new(tab_rows),
+            Rect {
+                height: tabs_height,
+                ..inner
+            },
         );
         let labels = [
             if self.operation.is_copy() {
@@ -155,7 +199,7 @@ impl WorkflowPanel {
         for (index, label) in labels.iter().enumerate().take(self.field_count()) {
             let field = Rect {
                 x: inner.x,
-                y: inner.y + 2 + index as u16 * 3,
+                y: inner.y + tabs_height + 1 + index as u16 * 3,
                 width: inner.width,
                 height: 3,
             };
@@ -192,18 +236,46 @@ impl WorkflowPanel {
         } else {
             "只预演，不应用改动。N:M 表示从 N 到 M 的差异；所有输入不会触发真实 merge。"
         };
-        let top = inner.y + 2 + self.field_count() as u16 * 3;
+        let top = inner.y + tabs_height + 1 + self.field_count() as u16 * 3;
+        let hint_height = inner.bottom().saturating_sub(top + 1);
         f.render_widget(
-            Paragraph::new(vec![
-                Line::from(hint),
-                Line::from("Tab 切字段 · Ctrl+U 清空 · Ctrl+S 准备/预演 · Esc 返回"),
-            ])
-            .wrap(Wrap { trim: false }),
+            Paragraph::new(hint).wrap(Wrap { trim: false }),
             Rect {
                 x: inner.x,
                 y: top,
                 width: inner.width,
-                height: inner.bottom().saturating_sub(top),
+                height: hint_height,
+            },
+        );
+        let short = |action| {
+            bindings
+                .label_in(action, crate::tui::keymap::Context::Workflow)
+                .split(" / ")
+                .next()
+                .unwrap_or("未绑定")
+                .to_owned()
+        };
+        let prefix = format!(
+            "{} 切字段 · {} 准备/预演",
+            short("navigation.focus_next"),
+            short("workflow.prepare")
+        );
+        let escape = " · Esc 返回";
+        let keys = format!(
+            "{}{}",
+            theme::fit(
+                &prefix,
+                (inner.width as usize).saturating_sub(theme::display_width(escape))
+            ),
+            escape
+        );
+        f.render_widget(
+            Paragraph::new(keys),
+            Rect {
+                x: inner.x,
+                y: inner.bottom().saturating_sub(1),
+                width: inner.width,
+                height: 1,
             },
         );
     }
@@ -236,6 +308,34 @@ mod tests {
             panel.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             InputAction::Close
         );
+    }
+
+    #[test]
+    fn primary_shortcuts_keep_the_workflow_form_visible_at_80_by_16() {
+        let raw: toml::Value = "\"workflow.branch\" = [\"ctrl+x z\", \"alt+b\"]"
+            .parse()
+            .unwrap();
+        let (custom, warnings) = KeyMap::from_config(Some(&raw));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for (bindings, primary) in [(KeyMap::default(), "Ctrl+b分支"), (custom, "Ctrl+xz分支")]
+        {
+            let panel = WorkflowPanel::default();
+            let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+            terminal
+                .draw(|frame| panel.render_with_bindings(frame, frame.area(), &bindings))
+                .unwrap();
+            let text = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .flat_map(|cell| cell.symbol().chars())
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            assert!(!text.contains("请放大终端"));
+            assert!(text.contains("新目标URL"));
+            assert!(text.contains(primary));
+        }
     }
 
     #[test]

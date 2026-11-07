@@ -3,18 +3,19 @@
 //! `L` 打开工作副本历史，`l` 打开当前路径历史。列表里 Enter 看版本 diff（`-v` 才拿得到改动文件，
 //! 所以延迟到选中时再取，避免第一次打开就跑全量 verbose）。
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     text::{Line, Span},
     widgets::{
-        Borders, List, ListItem, ListState, Paragraph,
-        ScrollbarOrientation, ScrollbarState,
+        Borders, List, ListItem, ListState, Paragraph, ScrollbarOrientation, ScrollbarState,
     },
     Frame,
 };
 
 use crate::domain::LogEntry;
 use crate::tui::theme;
+use crate::tui::keymap::{Context, KeyMap};
 
 pub struct LogPanel {
     /// 完整列表（不过滤）。
@@ -41,8 +42,16 @@ pub struct LogPanel {
     /// 单版本 diff（Enter）回答"这一版改了什么"；
     /// "这两个版本之间到底动了多少"只能靠区间。
     mark: Option<u64>,
+    detail_focused: bool,
+    detail_scroll: usize,
+    detail_h_scroll: usize,
+    detail_view_height: usize,
+    detail_view_width: usize,
+    /// 仅保留当前版本的排版；重绘只复制可视行，不重复拼接全部改动路径。
+    detail_lines: Vec<Line<'static>>,
+    detail_width: usize,
+    detail_dirty: bool,
 }
-
 
 impl LogPanel {
     pub fn new(entries: Vec<LogEntry>) -> Self {
@@ -61,6 +70,14 @@ impl LogPanel {
             detail: None,
             detail_rev: None,
             mark: None,
+            detail_focused: false,
+            detail_scroll: 0,
+            detail_h_scroll: 0,
+            detail_view_height: 1,
+            detail_view_width: 1,
+            detail_lines: Vec::new(),
+            detail_width: 0,
+            detail_dirty: true,
         }
     }
 
@@ -112,6 +129,7 @@ impl LogPanel {
     }
 
     fn rebuild_visible(&mut self) {
+        let previous_rev = self.selected_rev();
         self.visible = match &self.filter {
             None => (0..self.entries.len()).collect(),
             Some(f) => self
@@ -129,8 +147,15 @@ impl LogPanel {
         if self.visible.is_empty() {
             self.state.select(None);
         } else {
-            let cur = self.state.selected().unwrap_or(0).min(self.visible.len() - 1);
+            let cur = self
+                .state
+                .selected()
+                .unwrap_or(0)
+                .min(self.visible.len() - 1);
             self.state.select(Some(cur));
+        }
+        if self.selected_rev() != previous_rev {
+            self.on_selection_changed();
         }
     }
 
@@ -182,6 +207,7 @@ impl LogPanel {
         }
         self.detail_rev = Some(rev);
         self.detail = Some(lines);
+        self.detail_dirty = true;
     }
 
     /// 选中项变了：清掉上一版的改动文件。
@@ -191,6 +217,11 @@ impl LogPanel {
     fn on_selection_changed(&mut self) {
         self.detail = None;
         self.detail_rev = None;
+        self.detail_scroll = 0;
+        self.detail_h_scroll = 0;
+        self.detail_lines.clear();
+        self.detail_width = 0;
+        self.detail_dirty = true;
     }
 
     pub fn move_up(&mut self) {
@@ -217,8 +248,218 @@ impl LogPanel {
         self.on_selection_changed();
     }
 
+    /// 只接管焦点和详情阅读；列表选择仍由 App 处理，避免滚动触发联网查询。
+    pub(crate) fn handle_reading_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if !self.detail_focused {
+                return false;
+            }
+            self.ensure_detail();
+            match key.code {
+                KeyCode::Char('d') => {
+                    self.detail_scroll = self
+                        .detail_scroll
+                        .saturating_add(self.detail_view_height.max(1))
+                }
+                KeyCode::Char('u') => {
+                    self.detail_scroll = self
+                        .detail_scroll
+                        .saturating_sub(self.detail_view_height.max(1))
+                }
+                _ => return false,
+            }
+            self.clamp_detail_scroll();
+            return true;
+        }
+        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            self.detail_focused = !self.detail_focused;
+            return true;
+        }
+        if !self.detail_focused {
+            return false;
+        }
+        self.ensure_detail();
+        match key.code {
+            KeyCode::Esc => self.detail_focused = false,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.detail_scroll = self.detail_scroll.saturating_add(1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(1)
+            }
+            KeyCode::PageDown => {
+                self.detail_scroll = self
+                    .detail_scroll
+                    .saturating_add(self.detail_view_height.max(1))
+            }
+            KeyCode::PageUp => {
+                self.detail_scroll = self
+                    .detail_scroll
+                    .saturating_sub(self.detail_view_height.max(1))
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.detail_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => self.detail_scroll = usize::MAX,
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.detail_h_scroll = self.detail_h_scroll.saturating_add(2)
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.detail_h_scroll = self.detail_h_scroll.saturating_sub(2)
+            }
+            KeyCode::Char('>') => {
+                self.detail_h_scroll = self
+                    .detail_h_scroll
+                    .saturating_add(self.detail_view_width.max(1))
+            }
+            KeyCode::Char('<') => {
+                self.detail_h_scroll = self
+                    .detail_h_scroll
+                    .saturating_sub(self.detail_view_width.max(1))
+            }
+            KeyCode::Char('0') => self.detail_h_scroll = 0,
+            _ => return false,
+        }
+        self.clamp_detail_scroll();
+        true
+    }
+
+    pub(crate) fn detail_focused(&self) -> bool {
+        self.detail_focused
+    }
+
+    fn clamp_detail_scroll(&mut self) {
+        self.detail_scroll = self.detail_scroll.min(
+            self.detail_lines
+                .len()
+                .saturating_sub(self.detail_view_height),
+        );
+        self.detail_h_scroll = self
+            .detail_h_scroll
+            .min(self.detail_width.saturating_sub(self.detail_view_width));
+    }
+
+    fn ensure_detail(&mut self) {
+        if !self.detail_dirty {
+            return;
+        }
+        let selected = self
+            .state
+            .selected()
+            .and_then(|i| self.visible.get(i))
+            .and_then(|&i| self.entries.get(i));
+        let mut lines = Vec::new();
+        if let Some(entry) = selected {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    " {}    {}",
+                    entry.date.get(..16).unwrap_or(&entry.date),
+                    entry.author
+                ),
+                theme::Theme::dim(),
+            )));
+            lines.push(Line::from(""));
+            lines.extend(entry.msg.lines().map(|line| Line::from(format!(" {line}"))));
+            lines.push(Line::from(""));
+            match &self.detail {
+                Some(paths) if !paths.is_empty() => {
+                    lines.push(Line::from(Span::styled(
+                        format!(" 本次提交的全部改动文件（{}）", paths.len()),
+                        theme::Theme::props(),
+                    )));
+                    lines.extend(paths.iter().map(|line| colorize_path(line)));
+                }
+                Some(_) => lines.push(Line::from(Span::styled(
+                    " 该版本没有文件改动记录",
+                    theme::Theme::dim(),
+                ))),
+                None => lines.push(Line::from(Span::styled(
+                    " 正在读取改动文件…",
+                    theme::Theme::dim(),
+                ))),
+            }
+        } else {
+            lines.push(Line::from(Span::styled(" 读取中…", theme::Theme::dim())));
+        }
+        self.detail_width = lines.iter().map(Line::width).max().unwrap_or(0);
+        self.detail_lines = lines;
+        self.detail_dirty = false;
+        self.clamp_detail_scroll();
+    }
+
+    fn render_detail(&mut self, f: &mut Frame, inner: Rect) {
+        // 两条滚动条各占正文外的一行/列，避免覆盖路径或彼此的拇指。
+        let (mut vertical, mut horizontal) = (false, false);
+        for _ in 0..3 {
+            let width = inner.width.saturating_sub(u16::from(vertical));
+            let height = inner.height.saturating_sub(u16::from(horizontal));
+            let next = (
+                self.detail_lines.len() > height as usize && inner.width > 1,
+                self.detail_width > width as usize && inner.height > 1,
+            );
+            if next == (vertical, horizontal) {
+                break;
+            }
+            (vertical, horizontal) = next;
+        }
+        let body = Rect::new(
+            inner.x,
+            inner.y,
+            inner.width.saturating_sub(u16::from(vertical)),
+            inner.height.saturating_sub(u16::from(horizontal)),
+        );
+        self.detail_view_height = body.height as usize;
+        self.detail_view_width = body.width as usize;
+        self.clamp_detail_scroll();
+        let end = self
+            .detail_scroll
+            .saturating_add(self.detail_view_height)
+            .min(self.detail_lines.len());
+        let visible: Vec<_> = self.detail_lines[self.detail_scroll..end]
+            .iter()
+            .map(|line| visible_line(line, self.detail_h_scroll, self.detail_view_width))
+            .collect();
+        f.render_widget(Paragraph::new(ratatui::text::Text::from(visible)), body);
+        if vertical {
+            let area = Rect::new(body.right(), body.y, 1, body.height);
+            let mut state = ScrollbarState::new(
+                self.detail_lines
+                    .len()
+                    .saturating_sub(self.detail_view_height)
+                    + 1,
+            )
+            .position(self.detail_scroll)
+            .viewport_content_length(self.detail_view_height);
+            f.render_stateful_widget(
+                theme::scrollbar(ScrollbarOrientation::VerticalRight),
+                area,
+                &mut state,
+            );
+        }
+        if horizontal {
+            let area = Rect::new(body.x, body.bottom(), body.width, 1);
+            let mut state =
+                ScrollbarState::new(self.detail_width.saturating_sub(self.detail_view_width) + 1)
+                    .position(self.detail_h_scroll)
+                    .viewport_content_length(self.detail_view_width);
+            f.render_stateful_widget(
+                theme::scrollbar(ScrollbarOrientation::HorizontalBottom),
+                area,
+                &mut state,
+            );
+        }
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear(f, area);
+        self.ensure_detail();
+        let context = if self.detail_focused { Context::LogDetails } else { Context::Log };
+        let label = |id: &str| bindings.label_in(id, context).split(" / ").next().unwrap_or("未绑定").to_string();
 
         // 左栏固定 28 列：内容就是 "2026-05-12 pengjiecheng"，定宽，
         // 用百分比的话终端一宽就多余、一窄又挤。
@@ -230,7 +471,11 @@ impl LogPanel {
         //
         // 终端太窄时退回百分比：固定 28 列会把右栏挤没了，
         // 宁可左栏跟着缩。
-        let left_w = if area.width >= 78 { 28 } else { (area.width / 3).max(16) };
+        let left_w = if area.width >= 78 {
+            28
+        } else {
+            (area.width / 3).max(16)
+        };
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(left_w), Constraint::Min(20)])
@@ -274,16 +519,33 @@ impl LogPanel {
         };
         // 基准版本要看得见：不然按 D 时用户不知道自己在跟谁比。
         let title = match self.mark {
-            Some(m) => format!("{title} · 基准 r{m}，按 D 与当前版本对比"),
+            Some(m) => format!("{title} · 基准 r{m}，按 {} 与当前版本对比", label("history.compare")),
             None => title,
         };
-        let revert_hint = if self.path.is_some() { "" } else { " | r 回退到此版本" };
+        let revert_hint = if self.path.is_some() {
+            String::new()
+        } else {
+            format!(" | {} 回退到此版本", label("history.revert"))
+        };
         // 路径和操作提示放在宽详情栏，避免被固定 28 列的列表截断。
-        let shortcuts = format!(" j/k 移动 | Enter 改动 | d 基准 | D 对比{revert_hint} | R 刷新 | / 搜索 | N 更早 | Esc 返回 ");
+        let shortcuts = if self.detail_focused {
+            format!(" 详情 · {}/{} 滚动 · {}/{} 翻页 · {}/{} 首尾 · {}/{} 横移 · {}/Esc 返回列表 ",
+                label("navigation.up"), label("navigation.down"), label("navigation.page_up"), label("navigation.page_down"),
+                label("navigation.home"), label("navigation.end"), label("navigation.left"), label("navigation.right"),
+                label("navigation.focus_next"))
+        } else {
+            format!(" {} 详情 | {}/{} 选版本 | {} 改动 | {} 基准 | {} 对比{revert_hint} | {} 刷新 | {} 搜索 | {} 更早 | Esc 返回 ",
+                label("navigation.focus_next"), label("navigation.up"), label("navigation.down"), label("navigation.open"),
+                label("history.mark"), label("history.compare"), label("refresh"), label("search"), label("history.more"))
+        };
         let list_block = theme::block()
             .borders(Borders::ALL)
-            .title(title)
-            .border_style(theme::Theme::border_active());
+            .title(theme::focus_title(title, !self.detail_focused))
+            .border_style(if self.detail_focused {
+                theme::Theme::border()
+            } else {
+                theme::Theme::border_active()
+            });
 
         let list = List::new(items)
             .block(list_block)
@@ -307,9 +569,16 @@ impl LogPanel {
         if self.visible.is_empty() {
             let block = theme::block()
                 .borders(Borders::ALL)
-                .title(format!(" {scope} · 提交历史"))
+                .title(theme::focus_title(
+                    format!("{scope} · 提交历史"),
+                    self.detail_focused,
+                ))
                 .title_bottom(Line::from(shortcuts).alignment(Alignment::Right))
-                .border_style(theme::Theme::border_active());
+                .border_style(if self.detail_focused {
+                    theme::Theme::border_active()
+                } else {
+                    theme::Theme::border()
+                });
             let inner = block.inner(cols[1]);
             f.render_widget(block, cols[1]);
             f.render_widget(
@@ -331,78 +600,60 @@ impl LogPanel {
             .and_then(|i| self.visible.get(i))
             .and_then(|&i| self.entries.get(i));
 
-        let mut detail: Vec<Line> = Vec::new();
-        if let Some(e) = sel {
-            detail.push(Line::from(Span::styled(
-                format!(" {}    {}", e.date.get(..16).unwrap_or(&e.date), e.author),
-                theme::Theme::dim(),
-            )));
-            detail.push(Line::from(""));
-            // 完整 message（多行都显示），不是只有首行
-            for l in e.msg.lines() {
-                detail.push(Line::from(Span::raw(format!(" {}", l))));
-            }
-            detail.push(Line::from(""));
-            match &self.detail {
-                Some(lines) if !lines.is_empty() => {
-                    detail.push(Line::from(Span::styled(
-                        format!(" 本次提交的全部改动文件（{}）", lines.len()),
-                        theme::Theme::props(),
-                    )));
-                    for l in lines {
-                        detail.push(colorize_path(l));
-                    }
-                }
-                Some(_) => {
-                    detail.push(Line::from(Span::styled(
-                        " 该版本没有文件改动记录",
-                        theme::Theme::dim(),
-                    )));
-                }
-                None => {
-                    detail.push(Line::from(Span::styled(
-                        " 正在读取改动文件…",
-                        theme::Theme::dim(),
-                    )));
-                }
-            }
-        } else {
-            detail.push(Line::from(Span::styled(" 读取中…", theme::Theme::dim())));
-        }
-
         // 版本号移到标题：左列不显示了，但看详情时要能看到是哪个版本
         let title = match sel {
-            Some(e) => format!(
-                " {scope} · r{} · {} ",
-                e.revision,
-                truncate(&e.author, 12)
-            ),
+            Some(e) => format!(" {scope} · r{} · {} ", e.revision, truncate(&e.author, 12)),
             None => format!(" {scope} · 详情 "),
         };
         let block = theme::block()
             .borders(Borders::ALL)
-            .title(title)
+            .title(theme::focus_title(title, self.detail_focused))
             .title_bottom(Line::from(shortcuts).alignment(Alignment::Right))
-            .border_style(theme::Theme::border());
+            .border_style(if self.detail_focused {
+                theme::Theme::border_active()
+            } else {
+                theme::Theme::border()
+            });
 
-        // 详情也加滚动条
-        let inner_h = cols[1].height.saturating_sub(2) as usize;
-        // 先算长度：Text::from 会 move 掉 detail，之后就借不到了
-        let detail_len = detail.len();
-        let mut sb_state = ScrollbarState::new(detail_len.saturating_sub(inner_h));
+        let inner = block.inner(cols[1]);
+        f.render_widget(block, cols[1]);
+        self.render_detail(f, inner);
+    }
+}
 
-        f.render_widget(
-            Paragraph::new(ratatui::text::Text::from(detail)).block(block),
-            cols[1],
-        );
-        if detail_len > inner_h {
-            f.render_stateful_widget(
-                theme::scrollbar(ScrollbarOrientation::VerticalRight),
-                cols[1],
-                &mut sb_state,
-            );
+/// 按显示列裁剪可视正文。宽字符落在左/右边界时补空格，不把半个汉字
+/// 当作完整字符向后推一列，保证横滚到底仍能看到路径最后一个字符。
+fn visible_line(line: &Line<'_>, offset: usize, width: usize) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut column = 0usize;
+    let end = offset.saturating_add(width);
+    for span in &line.spans {
+        for grapheme in span.styled_graphemes(line.style) {
+            let next = column.saturating_add(Span::raw(grapheme.symbol).width());
+            if column >= end {
+                break;
+            }
+            if next > offset {
+                let padding;
+                let content = if column < offset || next > end {
+                    padding = " ".repeat(next.min(end).saturating_sub(column.max(offset)));
+                    padding.as_str()
+                } else {
+                    grapheme.symbol
+                };
+                if let Some(previous) = spans.last_mut().filter(|s| s.style == grapheme.style) {
+                    previous.content.to_mut().push_str(content);
+                } else {
+                    spans.push(Span::styled(content.to_owned(), grapheme.style));
+                }
+            }
+            column = next;
+        }
+        if column >= end {
+            break;
         }
     }
+    Line::from(spans)
 }
 
 /// `-v` 输出形如 `   M /trunk/src/a.txt`，按动作字母着色。
@@ -422,13 +673,162 @@ fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
     } else {
-        format!("{}…", s.chars().take(n.saturating_sub(1)).collect::<String>())
+        format!(
+            "{}…",
+            s.chars().take(n.saturating_sub(1)).collect::<String>()
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn draw(panel: &mut LogPanel, width: u16, height: u16) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| panel.render(frame, frame.area()))
+            .unwrap()
+            .buffer
+            .clone()
+    }
+
+    fn text(buffer: &Buffer) -> String {
+        buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect()
+    }
+
+    fn long_history() -> LogPanel {
+        let mut current = entry(10);
+        current.msg = "完整的提交说明\n第二行说明".into();
+        let mut panel = LogPanel::new(vec![current, entry(9)]);
+        panel.set_detail(
+            10,
+            (0..155)
+                .map(|index| format!(" M /trunk/{}尾部{index:03}.sql", "中文目录/".repeat(12)))
+                .collect(),
+        );
+        panel
+    }
+
+    #[test]
+    fn details_focus_pages_to_last_of_155_paths_without_changing_revision() {
+        let mut panel = long_history();
+        let initial = text(&draw(&mut panel, 100, 18));
+        assert!(initial.contains("完整的提交说明"));
+        assert!(
+            !panel.handle_reading_key(key(KeyCode::Down)),
+            "列表移动仍交给App"
+        );
+        assert!(panel.handle_reading_key(key(KeyCode::Tab)));
+        assert!(panel.detail_focused);
+        let page = panel.detail_view_height;
+        panel.handle_reading_key(key(KeyCode::PageDown));
+        assert_eq!(panel.detail_scroll, page);
+        assert_eq!(panel.selected_rev(), Some(10));
+        panel.handle_reading_key(key(KeyCode::End));
+        panel.handle_reading_key(key(KeyCode::Char('>')));
+        panel.handle_reading_key(key(KeyCode::Char('>')));
+        panel.handle_reading_key(key(KeyCode::Char('>')));
+        let end = text(&draw(&mut panel, 100, 18));
+        assert!(end.contains("尾部154.sql"), "详情尾部应可完整读到：{end}");
+        assert_eq!(
+            panel.detail_scroll,
+            panel.detail_lines.len() - panel.detail_view_height
+        );
+        assert!(panel.handle_reading_key(key(KeyCode::Esc)));
+        assert!(!panel.detail_focused);
+        assert!(
+            !panel.handle_reading_key(key(KeyCode::Esc)),
+            "列表Esc交给App关闭历史"
+        );
+    }
+
+    #[test]
+    fn chinese_paths_horizontal_scroll_uses_display_columns_and_clamps_after_resize() {
+        let mut panel = long_history();
+        draw(&mut panel, 90, 14);
+        panel.handle_reading_key(key(KeyCode::Tab));
+        panel.handle_reading_key(key(KeyCode::End));
+        for _ in 0..30 {
+            panel.handle_reading_key(key(KeyCode::Right));
+        }
+        assert!(panel.detail_h_scroll > 0);
+        let narrow = text(&draw(&mut panel, 90, 14));
+        assert!(!narrow.contains("/trunk/"), "横滚不能仍显示路径起点");
+        for _ in 0..30 {
+            panel.handle_reading_key(key(KeyCode::Char('>')));
+        }
+        let tail = text(&draw(&mut panel, 90, 14));
+        assert!(tail.contains("尾部154.sql"));
+        draw(&mut panel, 240, 50);
+        assert_eq!(panel.detail_h_scroll, 0, "宽窗口容纳整行时应恢复有效偏移");
+        assert_eq!(
+            panel.detail_scroll,
+            panel.detail_lines.len() - panel.detail_view_height
+        );
+        panel.handle_reading_key(key(KeyCode::Home));
+        assert_eq!(panel.detail_scroll, 0);
+    }
+
+    #[test]
+    fn async_details_keep_same_revision_position_and_ignore_late_other_revision() {
+        let mut panel = long_history();
+        draw(&mut panel, 100, 20);
+        panel.handle_reading_key(key(KeyCode::Tab));
+        panel.handle_reading_key(key(KeyCode::PageDown));
+        panel.handle_reading_key(key(KeyCode::Right));
+        let before = (panel.detail_scroll, panel.detail_h_scroll);
+        panel.set_detail(9, vec!["迟到的错误路径".into()]);
+        assert!(!text(&draw(&mut panel, 100, 20)).contains("迟到"));
+        assert_eq!((panel.detail_scroll, panel.detail_h_scroll), before);
+        panel.set_detail(
+            10,
+            (0..160)
+                .map(|n| format!(" M /{}-{n}", "路径".repeat(40)))
+                .collect(),
+        );
+        draw(&mut panel, 100, 20);
+        assert_eq!((panel.detail_scroll, panel.detail_h_scroll), before);
+        panel.move_down();
+        assert_eq!(panel.selected_rev(), Some(9));
+        assert_eq!((panel.detail_scroll, panel.detail_h_scroll), (0, 0));
+        assert!(panel.detail.is_none());
+        assert!(text(&draw(&mut panel, 100, 20)).contains("正在读取改动文件"));
+    }
+
+    #[test]
+    fn control_page_keys_and_empty_narrow_details_remain_readable() {
+        let mut panel = long_history();
+        draw(&mut panel, 100, 20);
+        panel.handle_reading_key(key(KeyCode::BackTab));
+        assert!(panel.handle_reading_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)));
+        assert_eq!(panel.detail_scroll, panel.detail_view_height);
+        panel.handle_reading_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(panel.detail_scroll, 0);
+        assert!(
+            !panel.handle_reading_key(key(KeyCode::Char('d'))),
+            "小写d仍交给App设置比较基准"
+        );
+        let mut empty = LogPanel::new(Vec::new());
+        empty.handle_reading_key(key(KeyCode::Tab));
+        empty.handle_reading_key(key(KeyCode::End));
+        for width in [0, 1, 12, 30, 60] {
+            for height in [0, 1, 3, 8] {
+                draw(&mut empty, width, height);
+            }
+        }
+        assert_eq!(empty.detail_scroll, 0);
+    }
 
     fn entry(rev: u64) -> LogEntry {
         LogEntry {
@@ -448,26 +848,40 @@ mod tests {
         assert!(panel.detail.is_none());
         panel.set_detail(10, vec![" M tracked/记录 @.txt".into()]);
         assert!(panel.detail.is_some());
-        let mut terminal = ratatui::Terminal::new(
-            ratatui::backend::TestBackend::new(240, 24)
-        ).unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(240, 24)).unwrap();
         let frame = terminal.draw(|f| panel.render(f, f.area())).unwrap();
         // 宽字符占用的续格带有空白，文本断言忽略这些布局格。
-        let text: String = frame.buffer.content.iter().flat_map(|cell| cell.symbol().chars())
-            .filter(|c| !c.is_whitespace()).collect();
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(text.contains("tracked/记录@.txt"));
         assert!(!text.contains("r回退到此版本"));
         assert!(text.contains("本次提交的全部改动文件"));
         panel.set_filter(Some("不存在的提交".into()));
         let frame = terminal.draw(|f| panel.render(f, f.area())).unwrap();
-        let text: String = frame.buffer.content.iter().flat_map(|cell| cell.symbol().chars())
-            .filter(|c| !c.is_whitespace()).collect();
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(text.contains("tracked/记录@.txt"));
         assert!(text.contains("没有匹配的提交"));
         let mut root_panel = LogPanel::new(vec![entry(10)]);
         let frame = terminal.draw(|f| root_panel.render(f, f.area())).unwrap();
-        let text: String = frame.buffer.content.iter().flat_map(|cell| cell.symbol().chars())
-            .filter(|c| !c.is_whitespace()).collect();
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(text.contains("整个工作副本"));
         assert!(text.contains("r回退到此版本"));
     }

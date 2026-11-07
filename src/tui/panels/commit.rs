@@ -34,7 +34,7 @@ use tui_textarea::TextArea;
 
 use super::commit_gen::{self, Change};
 
-use crate::tui::theme;
+use crate::tui::{keymap::KeyMap, theme};
 
 /// 提交面板。
 ///
@@ -69,7 +69,7 @@ impl CommitPanel {
                 .borders(Borders::ALL)
                 .title(" 提交信息 "),
         );
-        textarea.set_placeholder_text("写点什么说明这次改动（Ctrl+G 生成、Ctrl+S 提交）");
+        textarea.set_placeholder_text("写点什么说明这次改动（操作按键见底栏）");
 
         // 恢复草稿：按 Enter 前按过 Esc 的话，内容不该丢。
         // 只有真的有非空白内容才填 —— 空串会让 placeholder 消失，
@@ -187,18 +187,18 @@ impl CommitPanel {
         let idx = match &self.gen {
             Some((i, last)) if cur == *last => (*i + 1) % cands.len(),
             Some(_) => {
-                return "内容已改过，清空后再按 Ctrl+G 可重新生成".to_string();
+                return "内容已改过，清空后再使用生成入口".to_string();
             }
             None if cur.is_empty() => 0,
             None => {
-                return "已有内容，清空后再按 Ctrl+G 可重新生成".to_string();
+                return "已有内容，清空后再使用生成入口".to_string();
             }
         };
         let text = cands[idx].clone();
         self.textarea = Self::build_editor(&text);
         self.gen = Some((idx, text));
         self.hint = None;
-        format!("已生成 {}/{}，再按 Ctrl+G 换下一个", idx + 1, cands.len())
+        format!("已生成 {}/{}，再次生成可换下一个", idx + 1, cands.len())
     }
 
     /// 按给定文本重建编辑器。
@@ -213,7 +213,7 @@ impl CommitPanel {
                 .borders(Borders::ALL)
                 .title(" 提交信息 "),
         );
-        ta.set_placeholder_text("写点什么说明这次改动（Ctrl+G 生成、Ctrl+S 提交）");
+        ta.set_placeholder_text("写点什么说明这次改动（操作按键见底栏）");
         for (i, line) in text.lines().enumerate() {
             if i > 0 {
                 ta.insert_newline();
@@ -232,6 +232,10 @@ impl CommitPanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         let pop = theme::centered(area, 70, 70, 40, 10);
         theme::clear(f, pop);
 
@@ -299,16 +303,17 @@ impl CommitPanel {
                     format!(" {}", n),
                     theme::Theme::success(),
                 )),
-                None => Line::from(vec![
-                    Span::styled(" Ctrl+S ", theme::Theme::title()),
-                    Span::styled("提交    ", theme::Theme::dim()),
-                    Span::styled(" Ctrl+G ", theme::Theme::title()),
-                    Span::styled("生成    ", theme::Theme::dim()),
-                    Span::styled(" F3 ", theme::Theme::title()),
-                    Span::styled("本人历史    ", theme::Theme::dim()),
-                    Span::styled(" Esc ", theme::Theme::title()),
-                    Span::styled("返回·保留草稿", theme::Theme::dim()),
-                ]),
+                None => {
+                    let short = |action| bindings.label_in(action, crate::tui::keymap::Context::Commit).split(" / ").next().unwrap_or("未绑定").to_owned();
+                    let prefix = format!("{} 提交 · {} 生成 · {} 本人历史",
+                        short("commit.submit"), short("commit.generate"), short("personal.open"));
+                    let escape = " · Esc 返回·保留草稿";
+                    let width = (chunks[2].width as usize).saturating_sub(theme::display_width(escape) + 1);
+                    Line::from(vec![
+                        Span::styled(format!(" {}", theme::fit(&prefix, width)), theme::Theme::title()),
+                        Span::styled(escape, theme::Theme::dim()),
+                    ])
+                },
             },
         };
         f.render_widget(Paragraph::new(line), chunks[2]);

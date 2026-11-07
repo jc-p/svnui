@@ -201,6 +201,10 @@ impl ProjectsPanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
         theme::clear(f, area);
 
         let n = self.all.len();
@@ -221,7 +225,7 @@ impl ProjectsPanel {
         } else {
             self.render_list(f, rows[0]);
         }
-        self.render_hints(f, rows[1]);
+        self.render_hints(f, rows[1], bindings);
     }
 
     /// 空状态必须说清"下一步干什么" ——
@@ -317,13 +321,15 @@ impl ProjectsPanel {
     ///
     /// 键位提示底栏已经有了，再抄一遍只是白占一行高度 ——
     /// 这一行留给"已登记 X""当前副本不能移除"这类即时反馈。
-    fn render_hints(&self, f: &mut Frame, area: Rect) {
+    fn render_hints(&self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
         let line = if self.searching {
             format!(" 搜索: {}_", self.query)
         } else if let Some(n) = &self.notice {
             format!(" {n}")
         } else {
-            return;
+            let open = bindings.label_in("navigation.open", crate::tui::keymap::Context::Projects);
+            let search = bindings.label_in("search", crate::tui::keymap::Context::Projects);
+            format!(" {open} 打开 · {search} 过滤 · a 登记 · d 移除 · Esc 返回")
         };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(
