@@ -1,6 +1,6 @@
 # Q&A
 
-适用于 svnui 0.8.2；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
+适用于 svnui 0.9.0；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
 本文集中记录实际遇到的问题；发布与源码步骤另见 [PUBLISH.md](../PUBLISH.md)，配色选项见 [主题配置](theme.md)。
 
 [下载与安装](#manual-install) · [认证与证书](#authentication) · [AI 提交信息](#ai-commit) · [外观与输入](#appearance) ·
@@ -21,33 +21,33 @@
 
 ### Q：不用在线安装脚本，怎样手动安装？
 
-以 Apple Silicon 的 0.8.2 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.8.2/svnui-0.8.2-aarch64-apple-darwin.tar.gz)
-和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.8.2/SHA256SUMS) 下载到 `~/Downloads`。
+以 Apple Silicon 的 0.9.0 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.9.0/svnui-0.9.0-aarch64-apple-darwin.tar.gz)
+和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.9.0/SHA256SUMS) 下载到 `~/Downloads`。
 
 先校验实际下载的那一个包，预期显示文件名与 `OK`：
 
 ```bash
 cd "$HOME/Downloads"
-awk '$2 == "svnui-0.8.2-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
+awk '$2 == "svnui-0.9.0-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
 ```
 
 只在校验通过后安装；Intel 用户将文件名中的 `aarch64` 换成 `x86_64`：
 
 ```bash
 mkdir -p "$HOME/.local/bin"
-tar -xzf svnui-0.8.2-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
+tar -xzf svnui-0.9.0-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
 chmod 755 "$HOME/.local/bin/svnui"
 "$HOME/.local/bin/svnui" --version
 ```
 
-预期版本为 `svnui 0.8.2`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
+预期版本为 `svnui 0.9.0`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
 不要把 `shasum -c SHA256SUMS` 对“未下载的另一架构包”的缺失提示误认为当前包损坏。
 
 ### Q：GitHub 下载失败，或者下载回来的是 HTML？
 
 优先使用 [README 的 GitCode 国内安装入口](../README.md#下载与安装)，脚本、校验清单和安装包均从国内地址取得，
 不要求下载者登录或提供 Token。不指定版本时，脚本通过 GitCode 官方 API 查询最新正式版；
-需要固定版本时可传 `--version 0.8.2`。查询或校验失败会停止安装，保留已有程序。
+需要固定版本时可传 `--version 0.9.0`。查询或校验失败会停止安装，保留已有程序。
 
 也可使用 GitHub 原始 Release 附件。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
 本项目安装脚本已包含这两项，并检查 SHA256、压缩包内容和二进制版本。
@@ -82,7 +82,7 @@ brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
 brew info jc-p/svnui/svnui
 ```
 
-预期 `brew info` 显示 0.8.2，并使用 GitCode 下载地址。然后升级：
+预期 `brew info` 显示 0.9.0，并使用 GitCode 下载地址。然后升级：
 
 ```bash
 HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade jc-p/svnui/svnui
@@ -325,9 +325,30 @@ Unix 上超时会清理本次任务进程组，成功和失败都会清理私有
 
 ### Q：快捷键帮助太长，怎样快速找到对应操作？
 
-0.8.0 起，`F1` / `?` 打开的帮助按九类任务组织。0.8.2 起，`↑↓`、`j/k`、`Tab` / `Shift+Tab` 或 `←→` 都用于切换分类，`1`–`9` 直接选择；说明内容使用 `PgUp/PgDn` 翻页，`Home/End` 到首尾。
+0.9.0 默认按 `Ctrl+y` 打开帮助，非输入状态也可按 `?`，不必使用功能键。帮助按九类任务组织；`↑↓`、`j/k`、`Tab` / `Shift+Tab` 或 `←→` 切换分类，`1`–`9` 直接选择；说明内容使用 `PgUp/PgDn` 翻页，`Home/End` 到首尾。
 宽窗口显示分类侧栏和对齐的键位说明；窄窗口改为上下折行，仍可滚动读到末尾。`Esc` / `q` 只关闭帮助，返回原面板。
 如果仍看到旧版长列表，按[旧版本排查](#old-version)核对程序路径，退出旧界面后重启。完整键位见 [TUI 操作说明](tui-keymap.md)。
+
+### Q：快捷键要加 Fn，或者某个组合键没有反应，能改成直接按键吗？
+
+0.9.0 常用操作直接触发：`Ctrl+o` 查看本人历史、`Ctrl+n` 查看通知、`Ctrl+y` 查看帮助，`Ctrl+p` 仍切换工作副本。旧 `Ctrl+x` 双键序列保留兼容，无需依赖它。
+键盘或终端可能改变某个组合键的投递方式；本次实测中，`Ctrl+x` 需要同时按 `Fn`，但 `Ctrl+o`、`Ctrl+p` 可以直接传入程序。不同环境以实际投递为准。
+
+也可在 `~/.config/svnui/config.toml` 配置自己的键，修改后退出并重开 TUI：
+
+```toml
+[keymap]
+"personal.open" = ["ctrl+o"]
+"global.notice" = ["ctrl+n"]
+"global.help" = ["?", "ctrl+y"]
+```
+
+数组替换该动作的全部默认入口，`[]` 禁用入口。非法配置或冲突会提示并回退默认映射；帮助显示当前生效的按键。传统终端中的 `Ctrl+i`、`Ctrl+m`、`Ctrl+[` 应分别按 `Tab`、`Enter`、`Esc` 理解，配置时使用对应键名，`Esc` 保留不可改绑。
+
+### Q：历史右侧内容太长，怎样滚动？
+
+0.9.0 中按 `Tab` 把焦点切到右侧详情，使用 `↑↓` / `j/k` 纵向阅读、`PgUp/PgDn` 翻页、`Home/End` 到首尾，`←→` / `h/l` 横向滚动。
+`Esc` 先把焦点退回左侧列表，再次按下才关闭历史；滚动详情不会触发 SVN 刷新。
 
 ### Q：怎样查看单个文件或文件夹的提交历史？
 
