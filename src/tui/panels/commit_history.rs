@@ -211,7 +211,7 @@ impl CommitHistoryPanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
         let block = theme::block()
             .borders(Borders::ALL)
             .title(" 本人提交说明 · 来自 SVN ")

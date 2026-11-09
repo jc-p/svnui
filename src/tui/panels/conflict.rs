@@ -195,7 +195,7 @@ impl ConflictPanel {
 
     pub fn render(&mut self, f: &mut Frame, area: Rect, root: &std::path::Path) {
         let pop = theme::centered(area, 85, 85, 40, 10);
-        theme::clear(f, pop);
+        theme::clear_popup(f, pop);
 
         let n = self.files.len();
         let block = theme::block()

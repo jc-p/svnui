@@ -490,7 +490,7 @@ impl RepoPanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
         let label = |id: &str| bindings.label_in(id, crate::tui::keymap::Context::Repo).split(" / ").next().unwrap_or("未绑定").to_string();
 
         let rows = Layout::default()

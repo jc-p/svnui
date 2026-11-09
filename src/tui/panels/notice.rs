@@ -37,6 +37,8 @@ impl Level {
             .any(|s| heading.starts_with(s))
         {
             Self::Warning
+        } else if heading.starts_with("已取消") {
+            Self::Info
         } else if heading.starts_with("已") {
             Self::Success
         } else {
@@ -224,9 +226,9 @@ impl NoticePanel {
         }
     }
 
-    /// 非模态通知最多三行正文；省略只影响显示，详情入口仍可读取、复制全文。
+    /// 短回执只展示正文；超过三行时才提示首选详情键，原文始终保留。
     pub fn render_toast(&mut self, f: &mut Frame, area: Rect, details_key: &str) {
-        let width = (self.content_width + 4).clamp(32, 60);
+        let width = (self.content_width + 4).clamp(16, 60);
         let bounds = corner_area(area, width, 5);
         if bounds.width < 6 || bounds.height < 3 {
             return;
@@ -235,20 +237,28 @@ impl NoticePanel {
         let height = (self.rows.len().min(3) as u16 + 2).min(bounds.height);
         let pop = Rect::new(bounds.x, bounds.y, bounds.width, height);
         theme::clear(f, pop);
-        let block = theme::block()
+        let truncated = self.rows.len() > height.saturating_sub(2) as usize;
+        let mut block = theme::block()
             .borders(Borders::ALL)
-            .title(Span::styled(
+            .border_style(self.level.style().remove_modifier(Modifier::BOLD));
+        // 完整的普通回执已经说明了结果；仅严重提示和长摘要需要等级标题。
+        if truncated || matches!(self.level, Level::Warning | Level::Error) {
+            block = block.title(Span::styled(
                 format!(" {} ", self.level.label()),
                 self.level.style(),
-            ))
-            .title_bottom(
-                Line::from(Span::styled(
-                    format!(" {details_key} 详情 "),
-                    theme::Theme::dim(),
-                ))
-                .alignment(Alignment::Right),
-            )
-            .border_style(self.level.style().remove_modifier(Modifier::BOLD));
+            ));
+        }
+        // 只展示实际可按的首选入口，避免兼容别名挤满边框或显示“未绑定”。
+        let primary = details_key.split(" / ").next().unwrap_or("").trim();
+        if truncated && !primary.is_empty() && primary != "未绑定" {
+            let hint = Line::from(Span::styled(
+                format!(" {primary} 详情 "),
+                theme::Theme::dim(),
+            ));
+            if hint.width() <= pop.width.saturating_sub(2) as usize {
+                block = block.title_bottom(hint.alignment(Alignment::Right));
+            }
+        }
         let body = padded_body(block.inner(pop));
         f.render_widget(block, pop);
         let mut lines = self
@@ -305,11 +315,19 @@ impl NoticePanel {
         let copy = bindings.label("notice.copy");
         let short = |label: &str| label.split(" / ").next().unwrap_or("未绑定").to_owned();
         let prefix = if scrolling && pop.width >= 36 {
-            format!("{} / {} 滚动 · {} 复制", short(&up), short(&down), short(&copy))
+            format!(
+                "{} / {} 滚动 · {} 复制",
+                short(&up),
+                short(&down),
+                short(&copy)
+            )
         } else {
             format!("{} 复制", short(&copy))
         };
-        let keys = format!(" {} · Esc 关闭 ", theme::fit(&prefix, pop.width.saturating_sub(14) as usize));
+        let keys = format!(
+            " {} · Esc 关闭 ",
+            theme::fit(&prefix, pop.width.saturating_sub(14) as usize)
+        );
         let mut block = theme::block()
             .borders(Borders::ALL)
             .title(Span::styled(
@@ -323,16 +341,19 @@ impl NoticePanel {
         if scrolling && pop.width >= 48 {
             block = block.title_top(
                 Line::from(Span::styled(
-                    format!(" {} / {} · {}/{} ",
+                    format!(
+                        " {} / {} · {}/{} ",
                         short(&bindings.label("navigation.page_up")),
                         short(&bindings.label("navigation.page_down")),
-                        self.scroll + 1, self.rows.len()),
+                        self.scroll + 1,
+                        self.rows.len()
+                    ),
                     theme::Theme::dim(),
                 ))
                 .alignment(Alignment::Right),
             );
         }
-        theme::clear(f, pop);
+        theme::clear_popup(f, pop);
         f.render_widget(block, pop);
         let lines = self
             .rows
@@ -433,7 +454,65 @@ mod tests {
     }
 
     #[test]
-    fn notice_colors_and_toasts_keep_details_entry() {
+    fn short_toast_only_shows_feedback_without_redundant_titles_or_keys() {
+        let mut panel = NoticePanel::with_level("已取消".into(), Level::Info);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = terminal
+            .draw(|f| panel.render_toast(f, f.area(), "Ctrl+n / Ctrl+x n"))
+            .unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(text.contains("已取消"));
+        for redundant in ["提示", "成功", "详情", "Ctrl+"] {
+            assert!(!text.contains(redundant), "短反馈不应显示 {redundant}");
+        }
+        let occupied = frame
+            .buffer
+            .content
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| !cell.symbol().trim().is_empty())
+            .map(|(i, _)| (i % 80, i / 80))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            occupied.iter().map(|(_, y)| y).max().unwrap()
+                - occupied.iter().map(|(_, y)| y).min().unwrap(),
+            2
+        );
+        assert!(
+            occupied.iter().map(|(x, _)| x).max().unwrap()
+                - occupied.iter().map(|(x, _)| x).min().unwrap()
+                < 18,
+            "短反馈应按内容收紧宽度"
+        );
+    }
+
+    #[test]
+    fn cancelled_feedback_is_informational_without_changing_successful_results() {
+        for message in [
+            "已取消",
+            "已取消提交",
+            "已取消分支操作",
+            "已取消丢弃本地改动",
+        ] {
+            assert_eq!(Notice::new(message).level, Level::Info, "{message}");
+            assert_eq!(NoticePanel::new(message.into()).level, Level::Info);
+        }
+        assert_eq!(Notice::new("已提交 3 项").level, Level::Success);
+        assert_eq!(
+            Notice::success("已取消订阅").level,
+            Level::Success,
+            "显式等级仍应优先于文案推断"
+        );
+    }
+
+    #[test]
+    fn notice_toasts_keep_severity_without_unnecessary_detail_hints() {
         for (message, level, color) in [
             (
                 "提交失败：/a/path/失败.sql",
@@ -462,8 +541,11 @@ mod tests {
                     .flat_map(|c| c.symbol().chars())
                     .filter(|c| !c.is_whitespace())
                     .collect::<String>();
-                assert!(text.contains("F4详情"));
-                assert!(text.contains(level.label()));
+                assert!(!text.contains("F4详情"), "完整正文无需详情提示");
+                assert_eq!(
+                    text.contains(level.label()),
+                    matches!(level, Level::Warning | Level::Error)
+                );
                 assert!(frame.buffer.content.iter().any(|c| Some(c.fg) == color));
             }
         }
@@ -576,8 +658,11 @@ mod tests {
                     .flat_map(|c| c.symbol().chars())
                     .filter(|c| !c.is_whitespace())
                     .collect::<String>();
-                assert!(text.contains("成功"));
-                assert!(text.contains(if details { "Esc关闭" } else { "F4详情" }));
+                if details {
+                    assert!(text.contains("成功") && text.contains("Esc关闭"));
+                } else {
+                    assert!(!text.contains("成功") && !text.contains("F4详情"));
+                }
                 assert_eq!(panel.message(), "已切换到 A8_V26.1.12.4_ZZJR");
             }
         }
@@ -589,7 +674,7 @@ mod tests {
         let mut panel = NoticePanel::with_level(message.clone(), Level::Info);
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         let frame = terminal
-            .draw(|f| panel.render_toast(f, f.area(), "F4"))
+            .draw(|f| panel.render_toast(f, f.area(), "Ctrl+n / Ctrl+x n"))
             .unwrap();
         let text = frame
             .buffer
@@ -599,6 +684,21 @@ mod tests {
             .collect::<String>();
         assert!(text.contains('…'));
         assert!(!text.contains("TAIL"));
+        let compact = text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(compact.contains("Ctrl+n详情"));
+        assert!(!compact.contains("Ctrl+xn"), "兼容别名不应挤占摘要边框");
+        let unbound = terminal
+            .draw(|f| panel.render_toast(f, f.area(), "未绑定"))
+            .unwrap()
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(!unbound.contains("未绑定") && !unbound.contains("详情"));
         assert!(matches!(
             panel.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
             Action::Copy

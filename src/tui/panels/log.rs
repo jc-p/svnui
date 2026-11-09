@@ -456,7 +456,7 @@ impl LogPanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
         self.ensure_detail();
         let context = if self.detail_focused { Context::LogDetails } else { Context::Log };
         let label = |id: &str| bindings.label_in(id, context).split(" / ").next().unwrap_or("未绑定").to_string();

@@ -449,7 +449,7 @@ impl ConfirmPanel {
         } else {
             theme::centered(area, 70, 80, 30, 8)
         };
-        theme::clear(f, pop);
+        theme::clear_popup(f, pop);
 
         let accent = self.accent();
         // 危险级写进标题：`svn rm` 关掉「保留本地文件」时这里从「中危」变「高危·不可撤销」。

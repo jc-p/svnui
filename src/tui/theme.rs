@@ -64,9 +64,9 @@ pub fn clear(f: &mut Frame, area: Rect) {
     f.render_widget(Block::default().style(Theme::base()), area);
 }
 
-/// 终端中的柔化遮罩：抹掉字形，只留下低对比、同色倾向的布局色块。
+/// 保留底层文字和布局，仅降低对比度；弹框自身仍通过 `clear_popup` 不透明绘制。
 ///
-/// 采样的是当前帧颜色，不保存正文或跨帧快照；前景弹框仍使用 `clear` 不透明绘制。
+/// 只修改当前帧样式，不复制正文或保存跨帧快照。
 pub fn modal_mask(f: &mut Frame, area: Rect) {
     let theme = palette();
     mask_buffer(
@@ -80,7 +80,6 @@ pub fn modal_mask(f: &mut Frame, area: Rect) {
 #[derive(Clone, Copy)]
 struct MaskColors {
     background: [u8; 3],
-    veil: [u8; 3],
     text: [u8; 3],
 }
 
@@ -89,30 +88,24 @@ impl MaskColors {
         if theme.id() == "no-color" {
             return None;
         }
-        let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb), Color::Rgb(tr, tg, tb)) =
-            (theme.background(), theme.surface(), theme.text())
+        let (Color::Rgb(r, g, b), Color::Rgb(tr, tg, tb)) = (theme.background(), theme.text())
         else {
-            // Reset / 索引色没有可靠的实际 RGB，保持原有纯色遮挡，不能猜终端底色。
+            // 默认色和索引色依赖终端调色板，保留原色并用 DIM 弱化。
             return None;
         };
         let background = [r, g, b];
         Some(Self {
             background,
-            veil: blend_rgb(background, [sr, sg, sb], 85),
             text: [tr, tg, tb],
         })
     }
 }
 
-/// 权重以 255 为满值；只在主题色方向上变化，不保留底层状态色的色相。
+/// 权重以 255 为满值，弱化颜色时仍保留底层状态色的色相。
 fn blend_rgb(from: [u8; 3], to: [u8; 3], weight: u16) -> [u8; 3] {
     std::array::from_fn(|channel| {
         ((u16::from(from[channel]) * (255 - weight) + u16::from(to[channel]) * weight) / 255) as u8
     })
-}
-
-fn rgb_luma(rgb: [u8; 3]) -> u16 {
-    (u16::from(rgb[0]) * 77 + u16::from(rgb[1]) * 150 + u16::from(rgb[2]) * 29) / 256
 }
 
 fn rgb_or(color: Color, fallback: [u8; 3]) -> [u8; 3] {
@@ -124,53 +117,97 @@ fn rgb_or(color: Color, fallback: [u8; 3]) -> [u8; 3] {
 
 fn mask_buffer(buffer: &mut Buffer, area: Rect, base: Style, colors: Option<MaskColors>) {
     let area = area.intersection(buffer.area);
-    let (width, height) = (usize::from(area.width), usize::from(area.height));
-    if width == 0 || height == 0 {
-        return;
-    }
-    let Some(colors) = colors else {
-        for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let cell = &mut buffer[(x, y)];
-                cell.reset();
-                cell.set_style(base);
-            }
-        }
-        return;
-    };
-
-    // 每格只暂存一个亮度差，不复制文本。3×3 采样使轮廓变成柔和色块，
-    // 最多使用正文方向 1/8 的颜色，避免背景再次与弹框争夺注意力。
-    let base_luma = rgb_luma(colors.background);
-    let mut activity = Vec::with_capacity(width * height);
+    let emphasis = Modifier::BOLD
+        | Modifier::REVERSED
+        | Modifier::UNDERLINED
+        | Modifier::SLOW_BLINK
+        | Modifier::RAPID_BLINK;
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
-            let cell = &buffer[(x, y)];
-            let background = rgb_or(cell.bg, colors.background);
-            let sample = if cell.symbol().chars().all(char::is_whitespace) {
-                background
-            } else {
-                blend_rgb(background, rgb_or(cell.fg, colors.text), 128)
-            };
-            activity.push(rgb_luma(sample).abs_diff(base_luma));
-        }
-    }
-    for y in 0..height {
-        for x in 0..width {
-            let (mut sum, mut count) = (0u16, 0u16);
-            for sy in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-                for sx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                    sum += activity[sy * width + sx];
-                    count += 1;
+            let cell = &mut buffer[(x, y)];
+            // 不 reset：中文宽字符、组合字符和终端绘制标记必须原样保留。
+            cell.modifier.remove(emphasis);
+            if let Some(colors) = colors {
+                let fg = masked_color(
+                    cell.fg,
+                    rgb_or(base.fg.unwrap_or(Color::Reset), colors.text),
+                    colors.background,
+                    112,
+                );
+                let bg = masked_color(
+                    cell.bg,
+                    rgb_or(base.bg.unwrap_or(Color::Reset), colors.background),
+                    colors.background,
+                    100,
+                );
+                if let Some(fg) = fg {
+                    cell.set_fg(fg);
+                } else {
+                    cell.modifier.insert(Modifier::DIM);
                 }
+                if let Some(bg) = bg {
+                    cell.set_bg(bg);
+                }
+            } else {
+                cell.modifier.insert(Modifier::DIM);
             }
-            let shade = blend_rgb(colors.veil, colors.text, (sum / count) * 32 / 255);
-            let color = Color::Rgb(shade[0], shade[1], shade[2]);
-            let cell = &mut buffer[(area.x + x as u16, area.y + y as u16)];
-            cell.reset();
-            cell.set_bg(color).set_fg(color);
         }
     }
+}
+
+fn masked_color(
+    color: Color,
+    fallback: [u8; 3],
+    background: [u8; 3],
+    weight: u16,
+) -> Option<Color> {
+    let original = match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        Color::Reset => fallback,
+        _ => return None,
+    };
+    let [r, g, b] = blend_rgb(background, original, weight);
+    Some(Color::Rgb(r, g, b))
+}
+
+/// 阴影只落在弹框右侧和下侧，保留外围文字；弹框内部随后完全清屏。
+pub fn clear_popup(f: &mut Frame, area: Rect) {
+    let bounds = f.area();
+    let area = area.intersection(bounds);
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let shadows = [
+        Rect::new(
+            area.right(),
+            area.y.saturating_add(1),
+            1,
+            area.height.saturating_sub(1),
+        ),
+        Rect::new(area.x.saturating_add(1), area.bottom(), area.width, 1),
+    ];
+    let darken = |color| match color {
+        Color::Rgb(r, g, b) => {
+            let [r, g, b] = blend_rgb([0; 3], [r, g, b], 170);
+            Color::Rgb(r, g, b)
+        }
+        other => other,
+    };
+    let buffer = f.buffer_mut();
+    for shadow in shadows {
+        let shadow = shadow.intersection(bounds);
+        for y in shadow.y..shadow.bottom() {
+            for x in shadow.x..shadow.right() {
+                let cell = &mut buffer[(x, y)];
+                if !matches!(cell.fg, Color::Rgb(..)) {
+                    cell.modifier.insert(Modifier::DIM);
+                }
+                cell.fg = darken(cell.fg);
+                cell.bg = darken(cell.bg);
+            }
+        }
+    }
+    clear(f, area);
 }
 
 #[cfg(test)]
@@ -198,14 +235,14 @@ mod modal_mask_tests {
     }
 
     #[test]
-    fn modal_mask_removes_readable_glyphs_and_old_emphasis() {
+    fn modal_mask_preserves_glyphs_and_removes_old_emphasis() {
         let area = Rect::new(0, 0, 9, 5);
         let mut buffer = filled(area);
         mask_buffer(&mut buffer, area, Style::default(), Some(colors()));
         for cell in &buffer.content {
-            assert_eq!(cell.symbol(), " ");
+            assert_eq!(cell.symbol(), "字");
             assert!(cell.modifier.is_empty());
-            assert_eq!(cell.fg, cell.bg);
+            assert_ne!(cell.fg, cell.bg, "背景正文仍须能够辨认");
             assert_ne!(cell.fg, Color::Rgb(255, 0, 0), "状态色不能穿过遮罩");
         }
     }
@@ -220,7 +257,8 @@ mod modal_mask_tests {
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
                 if target.contains((x, y).into()) {
-                    assert_eq!(buffer[(x, y)].symbol(), " ");
+                    assert_eq!(buffer[(x, y)].symbol(), before[(x, y)].symbol());
+                    assert_ne!(buffer[(x, y)].fg, before[(x, y)].fg);
                 } else {
                     assert_eq!(buffer[(x, y)], before[(x, y)]);
                 }
@@ -241,7 +279,7 @@ mod modal_mask_tests {
     }
 
     #[test]
-    fn modal_mask_softens_layout_into_low_contrast_theme_tones() {
+    fn modal_mask_lowers_contrast_while_retaining_text_and_layout() {
         let area = Rect::new(0, 0, 9, 9);
         let colors = colors();
         let mut buffer = Buffer::empty(area);
@@ -260,34 +298,32 @@ mod modal_mask_tests {
             }
         }
         mask_buffer(&mut buffer, area, Style::default(), Some(colors));
-        assert_ne!(
-            buffer[(4, 4)].bg,
-            buffer[(0, 0)].bg,
-            "应保留柔化后的布局轮廓"
+        let cell = &buffer[(4, 4)];
+        assert_eq!(cell.symbol(), "X");
+        let original = contrast(Color::Rgb(255, 255, 255), cell.bg).unwrap();
+        let shaded = contrast(cell.fg, cell.bg).unwrap();
+        assert!(
+            shaded > 1.5 && shaded < original,
+            "降低对比但不抹掉正文：{shaded}"
         );
-        assert_ne!(buffer[(2, 4)].bg, buffer[(0, 0)].bg, "邻格也应获得柔化采样");
-        for cell in &buffer.content {
-            let actual = rgb_or(cell.bg, [0; 3]);
-            for (channel, value) in actual.into_iter().enumerate() {
-                assert!(
-                    value.abs_diff(colors.veil[channel]) <= 32,
-                    "背景对比度需显著受限"
-                );
-            }
-        }
+        assert_eq!(buffer[(2, 4)].symbol(), " ");
+        assert_eq!(buffer[(2, 4)].bg, buffer[(0, 0)].bg, "遮罩不改写邻格布局");
     }
 
     #[test]
-    fn modal_mask_no_color_and_unknown_rgb_use_opaque_fallback() {
+    fn modal_mask_no_color_and_unknown_rgb_preserve_text_with_dim_fallback() {
         assert!(MaskColors::from_theme(&ratatui_themekit::NO_COLOR).is_none());
         let area = Rect::new(0, 0, 3, 2);
         let mut buffer = filled(area);
         let base = Style::default().fg(Color::Reset).bg(Color::Reset);
         mask_buffer(&mut buffer, area, base, None);
         for cell in &buffer.content {
-            assert_eq!(cell.symbol(), " ");
-            assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
-            assert!(cell.modifier.is_empty());
+            assert_eq!(cell.symbol(), "字");
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Rgb(255, 0, 0), Color::Rgb(10, 20, 30))
+            );
+            assert_eq!(cell.modifier, Modifier::DIM);
         }
     }
 
@@ -297,7 +333,7 @@ mod modal_mask_tests {
         let frame = terminal
             .draw(|f| {
                 f.render_widget(
-                    Paragraph::new("SECRET BACKGROUND").style(Theme::danger_bold()),
+                    Paragraph::new("BASE BACKGROUND\n".repeat(7)).style(Theme::danger_bold()),
                     f.area(),
                 );
                 modal_mask(f, f.area());
@@ -317,7 +353,113 @@ mod modal_mask_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(!text.contains("SECRET"));
+        assert!(text.contains("BASE BACKGROUND"), "弹框外仍可看见底层正文");
+        for y in 2..5 {
+            let row = (3..15)
+                .map(|x| frame.buffer[(x, y)].symbol())
+                .collect::<String>();
+            assert_eq!(
+                row.trim(),
+                if y == 2 { "FOREGROUND" } else { "" },
+                "弹框内不能混入底层文字"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_mask_preserves_wide_and_combining_characters_and_hidden_style() {
+        let mut terminal = Terminal::new(TestBackend::new(22, 3)).unwrap();
+        let mut buffer = terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new("╭──╮\n│中e\u{301}文│").style(Theme::text()),
+                    frame.area(),
+                );
+            })
+            .unwrap()
+            .buffer
+            .clone();
+        buffer[(0, 2)]
+            .set_symbol("x")
+            .set_style(Style::default().add_modifier(Modifier::HIDDEN));
+        let before = buffer.clone();
+        let area = buffer.area;
+        mask_buffer(&mut buffer, area, Theme::base(), Some(colors()));
+        for (actual, original) in buffer.content.iter().zip(&before.content) {
+            assert_eq!(
+                actual.symbol(),
+                original.symbol(),
+                "字形、宽字符占位和组合字符必须原样保留"
+            );
+        }
+        assert!(
+            buffer[(0, 2)].modifier.contains(Modifier::HIDDEN),
+            "遮罩不能暴露原本隐藏的内容"
+        );
+    }
+
+    #[test]
+    fn modal_mask_keeps_terminal_palette_colors_without_guessing_rgb() {
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buffer = Buffer::empty(area);
+        for (x, fg) in [(0, Color::Indexed(42)), (1, Color::Red)] {
+            buffer[(x, 0)]
+                .set_symbol("x")
+                .set_fg(fg)
+                .set_bg(Color::Indexed(17));
+        }
+        mask_buffer(&mut buffer, area, Style::default(), Some(colors()));
+        assert_eq!(buffer[(0, 0)].fg, Color::Indexed(42));
+        assert_eq!(buffer[(1, 0)].fg, Color::Red);
+        for cell in &buffer.content {
+            assert_eq!(cell.bg, Color::Indexed(17));
+            assert_eq!(cell.symbol(), "x");
+            assert!(cell.modifier.contains(Modifier::DIM));
+        }
+    }
+
+    #[test]
+    fn popup_shadow_preserves_surrounding_text_and_clips_at_frame_edges() {
+        for popup in [
+            Rect::new(3, 2, 12, 3),
+            Rect::new(18, 5, 2, 2),
+            Rect::new(0, 0, 20, 7),
+            Rect::new(0, 0, 0, 0),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+            let mut before = None;
+            let frame = terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new("abcdefghijklmnopqrst\n".repeat(7)).style(
+                            Style::default()
+                                .fg(Color::Rgb(200, 210, 220))
+                                .bg(Color::Rgb(60, 70, 80)),
+                        ),
+                        frame.area(),
+                    );
+                    before = Some(frame.buffer_mut().clone());
+                    clear_popup(frame, popup);
+                })
+                .unwrap();
+            let before = before.unwrap();
+            for y in 0..7 {
+                for x in 0..20 {
+                    if !popup.contains((x, y).into()) {
+                        assert_eq!(
+                            frame.buffer[(x, y)].symbol(),
+                            before[(x, y)].symbol(),
+                            "阴影不能清空外围正文"
+                        );
+                    }
+                }
+            }
+            if popup.x == 3 {
+                assert_ne!(frame.buffer[(15, 3)].bg, before[(15, 3)].bg, "右侧应有阴影");
+                assert_ne!(frame.buffer[(4, 5)].bg, before[(4, 5)].bg, "下侧应有阴影");
+                assert_eq!(frame.buffer[(2, 2)], before[(2, 2)], "左侧不能被阴影涂改");
+            }
+        }
     }
 }
 

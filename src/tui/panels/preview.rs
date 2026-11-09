@@ -692,7 +692,11 @@ impl PreviewPanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap, context: Context) {
-        theme::clear(f, area);
+        if context == Context::Diff {
+            theme::clear_popup(f, area);
+        } else {
+            theme::clear(f, area);
+        }
 
         let block = theme::block()
             .borders(Borders::ALL)

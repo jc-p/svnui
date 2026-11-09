@@ -287,7 +287,7 @@ impl HelpPanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
         let width = area.width.saturating_sub(2);
         let keys = if width >= 90 {
             " 分类与翻页按键见“导航” · Esc 关闭 "

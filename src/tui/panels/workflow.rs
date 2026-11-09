@@ -109,7 +109,7 @@ impl WorkflowPanel {
     }
 
     pub(crate) fn render_with_bindings(&self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
         let block = theme::block()
             .borders(Borders::ALL)
             .title(format!(" 分支工作流 · {} ", self.operation.title()))

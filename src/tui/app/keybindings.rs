@@ -69,6 +69,11 @@ impl App {
         if self.show_help {
             return Context::Help;
         }
+        self.panel_key_context()
+    }
+
+    /// 弹框背后的底栏仍描述原页面；帮助和通知只改变实际收键上下文。
+    fn panel_key_context(&self) -> Context {
         if self.local_preview_searching() {
             return Context::PreviewSearch;
         }
@@ -126,7 +131,7 @@ impl App {
 
     /// 只扫描提示原文一次；替换结果不再解析，用户显式绑定 Fx 也不会被二次改写。
     pub(super) fn bound_hint(&self, original: &str) -> String {
-        let context = self.key_context();
+        let context = self.panel_key_context();
         let label = |id: &str| {
             self.keymap
                 .label_in(id, context)

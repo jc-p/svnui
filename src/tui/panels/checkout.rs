@@ -151,7 +151,7 @@ impl CheckoutPanel {
     }
 
     pub(crate) fn render_with_bindings(&self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
 
         // 外层再包一个边框：字段框自己有边框，外面这一层把它们收成一张
         // "表单卡片"，跟底下的主界面分开。标题放进 Block 的 title，

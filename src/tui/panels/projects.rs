@@ -205,7 +205,7 @@ impl ProjectsPanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
-        theme::clear(f, area);
+        theme::clear_popup(f, area);
 
         let n = self.all.len();
         let block = theme::block().border_style(theme::Theme::border_active()).borders(Borders::ALL).title(theme::focus_title(

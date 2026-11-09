@@ -237,7 +237,7 @@ impl CommitPanel {
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         let pop = theme::centered(area, 70, 70, 40, 10);
-        theme::clear(f, pop);
+        theme::clear_popup(f, pop);
 
         let n = self.files.len();
         let block = theme::block()

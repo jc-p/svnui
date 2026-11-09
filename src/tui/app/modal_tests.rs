@@ -1,9 +1,8 @@
-//! 弹层必须遮住下层内容；保留面板状态不等于继续绘制那个面板。
+//! 弹框外保留变暗的上下文；弹框内不透字，保留状态的非活动面板不能覆盖前景。
 
 use super::*;
 use crate::domain::LogEntry;
-use ratatui::{backend::TestBackend, buffer::Buffer, style::Color, Terminal};
-use std::collections::HashSet;
+use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
 use std::path::Path;
 use std::process::Command;
 
@@ -87,32 +86,28 @@ fn capture(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Buffer {
         .clone()
 }
 
-fn assert_base_hidden(text: &str, mode: Mode, width: u16, height: u16) {
+fn assert_base_visible(text: &str, mode: Mode, width: u16, height: u16) {
     assert!(
-        !text.contains(BASE_MARK),
-        "{mode:?} {width}×{height} 不能透出主界面标题"
-    );
-    assert!(
-        !text.contains(PREVIEW_MARK),
-        "{mode:?} {width}×{height} 不能透出底层预览"
+        text.contains(BASE_MARK),
+        "{mode:?} {width}×{height} 弹框外仍应保留主界面标题"
     );
 }
 
 #[test]
 #[ignore = "需要 svn + svnadmin；弹层遮挡只操作临时 file:// 仓库"]
-fn modal_log_and_repo_hide_underlying_main_content_at_multiple_sizes() {
+fn modal_log_and_repo_preserve_main_context_at_multiple_sizes() {
     let (_temp, mut app) = fixture();
     for (width, height) in [(120, 30), (64, 18), (160, 44)] {
         app.mode = Mode::Log;
         app.logpanel = Some(log_panel());
         let text = screen(&mut app, width, height);
-        assert_base_hidden(&text, app.mode, width, height);
+        assert_base_visible(&text, app.mode, width, height);
         assert!(text.contains(HISTORY_MARK), "当前历史正文仍须可见");
 
         app.logpanel = None;
         app.busy = Some("读取历史".into());
         let text = screen(&mut app, width, height);
-        assert_base_hidden(&text, app.mode, width, height);
+        assert_base_visible(&text, app.mode, width, height);
         assert!(text
             .chars()
             .filter(|ch| !ch.is_whitespace())
@@ -121,7 +116,7 @@ fn modal_log_and_repo_hide_underlying_main_content_at_multiple_sizes() {
 
         app.log_error = Some(("LOG_ERROR_MARK".into(), "error detail".into()));
         let text = screen(&mut app, width, height);
-        assert_base_hidden(&text, app.mode, width, height);
+        assert_base_visible(&text, app.mode, width, height);
         assert!(text.contains("LOG_ERROR_MARK"));
         app.log_error = None;
 
@@ -129,7 +124,7 @@ fn modal_log_and_repo_hide_underlying_main_content_at_multiple_sizes() {
         app.busy = None;
         app.repo = Some(RepoPanel::new("file:///modal-repo".into()));
         let text = screen(&mut app, width, height);
-        assert_base_hidden(&text, app.mode, width, height);
+        assert_base_visible(&text, app.mode, width, height);
         assert!(text
             .chars()
             .filter(|ch| !ch.is_whitespace())
@@ -153,20 +148,20 @@ fn modal_diff_does_not_render_retained_history_over_it() {
             !text.contains(HISTORY_MARK),
             "保留的历史状态不能盖在 diff 上面"
         );
-        assert_base_hidden(&text, app.mode, width, height);
+        assert_base_visible(&text, app.mode, width, height);
     }
 }
 
 #[test]
-#[ignore = "需要 svn + svnadmin；帮助和通知详情不透出其他弹层正文"]
-fn modal_help_and_notice_cover_lower_panel_text() {
+#[ignore = "需要 svn + svnadmin；上层弹框内部不透字，外围保留变暗的上下文"]
+fn modal_help_and_notice_keep_lower_panel_context_outside_the_dialog() {
     let (_temp, mut app) = fixture();
     app.mode = Mode::Log;
     app.logpanel = Some(log_panel());
     app.show_help = true;
     let text = screen(&mut app, 120, 36);
-    assert!(!text.contains(HISTORY_MARK), "帮助层四周不能透出历史正文");
-    assert_base_hidden(&text, app.mode, 120, 36);
+    assert!(text.contains(HISTORY_MARK), "帮助框外仍可辨认历史上下文");
+    assert_base_visible(&text, app.mode, 120, 36);
     assert!(text
         .chars()
         .filter(|ch| !ch.is_whitespace())
@@ -178,8 +173,8 @@ fn modal_help_and_notice_cover_lower_panel_text() {
     app.show_notice = true;
     let text = screen(&mut app, 120, 36);
     assert!(text.contains("NOTICE_TOP_MARK"));
-    assert!(!text.contains(HISTORY_MARK), "通知详情四周不能透出历史正文");
-    assert_base_hidden(&text, app.mode, 120, 36);
+    assert!(text.contains(HISTORY_MARK), "通知框外仍可辨认历史上下文");
+    assert_base_visible(&text, app.mode, 120, 36);
 }
 
 #[test]
@@ -195,7 +190,7 @@ fn modal_closing_history_restores_main_view_in_same_terminal() {
     );
     app.mode = Mode::Log;
     app.logpanel = Some(log_panel());
-    assert_base_hidden(&draw(&mut app, &mut terminal), app.mode, 120, 30);
+    assert_base_visible(&draw(&mut app, &mut terminal), app.mode, 120, 30);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
         .unwrap();
     assert_eq!(app.mode, Mode::Browse);
@@ -206,7 +201,7 @@ fn modal_closing_history_restores_main_view_in_same_terminal() {
 
 #[test]
 #[ignore = "需要 svn + svnadmin；历史搜索条在当前面板之上，帮助之下"]
-fn modal_history_search_prompt_remains_visible_until_help_opens() {
+fn modal_history_search_prompt_is_dimmed_outside_the_help_dialog() {
     let (_temp, mut app) = fixture();
     app.mode = Mode::Log;
     app.logpanel = Some(log_panel());
@@ -218,31 +213,120 @@ fn modal_history_search_prompt_remains_visible_until_help_opens() {
             text.contains("SEARCH_QUERY_MARK"),
             "历史面板不能盖住搜索输入"
         );
-        assert_base_hidden(&text, app.mode, width, height);
+        assert_base_visible(&text, app.mode, width, height);
     }
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let before = capture(&mut app, &mut terminal);
     app.show_help = true;
-    let text = screen(&mut app, 120, 30);
+    let after = capture(&mut app, &mut terminal);
+    let text = after
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
     assert!(
-        !text.contains("SEARCH_QUERY_MARK"),
-        "搜索条不能浮到帮助弹层之上"
+        text.contains("SEARCH_QUERY_MARK"),
+        "帮助框外的搜索条应作为变暗的上下文保留"
     );
-    assert!(!text.contains(HISTORY_MARK));
+    let query_x = (0..120)
+        .find(|&x| before[(x, 25)].symbol() == "S")
+        .expect("基准搜索行必须包含查询正文");
+    let query = &after[(query_x, 25)];
+    assert_eq!(query.symbol(), "S");
+    assert!(
+        query.fg != before[(query_x, 25)].fg
+            || query.modifier.contains(ratatui::style::Modifier::DIM),
+        "搜索条应处于变暗的背景层"
+    );
 }
 
 #[test]
-#[ignore = "需要 svn + svnadmin；柔化底板不透字，当前弹框保留正常主题样式"]
-fn frost_mask_retains_layout_tints_without_dimming_the_current_dialog() {
+#[ignore = "需要 svn + svnadmin；帮助位于主界面或历史之上时，背景只降低一次对比度"]
+fn modal_topmost_help_dims_background_once_and_keeps_its_body_opaque() {
     let (_temp, mut app) = fixture();
+    let area = Rect::new(0, 0, 120, 36);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let base = capture(&mut app, &mut terminal);
+    let mut reference = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let single_mask = reference
+        .draw(|frame| {
+            *frame.buffer_mut() = base.clone();
+            theme::modal_mask(frame, area);
+        })
+        .unwrap()
+        .buffer
+        .clone();
+    let mut popup = theme::centered(area, 86, 84, 30, 8);
+    popup.y += (popup.height - 18) / 2;
+    popup.height = 18;
+    for mode in [Mode::Browse, Mode::Log] {
+        app.mode = mode;
+        app.logpanel = Some(log_panel());
+        app.show_help = true;
+        let actual = capture(&mut app, &mut terminal);
+        assert_eq!(
+            actual[(1, 0)],
+            single_mask[(1, 0)],
+            "{mode:?} 主界面不能重复变暗"
+        );
+        if mode == Mode::Browse {
+            for y in area.height - 3..area.height {
+                for x in 0..area.width {
+                    assert_eq!(
+                        actual[(x, y)].symbol(),
+                        base[(x, y)].symbol(),
+                        "底栏必须保留主界面的有效快捷键，不能变成未绑定：{x},{y}"
+                    );
+                }
+            }
+        }
+        let expected = reference
+            .draw(|frame| app.help_panel.render(frame, popup))
+            .unwrap()
+            .buffer
+            .clone();
+        for y in popup.y..popup.bottom() {
+            for x in popup.x..popup.right() {
+                assert_eq!(
+                    actual[(x, y)],
+                    expected[(x, y)],
+                    "{mode:?} 帮助框内不能混入底层文字或样式：{x},{y}"
+                );
+            }
+        }
+    }
+    app.show_help = false;
+    app.set_notice("NOTICE_ONCE_MARK");
+    app.show_notice = true;
+    let notice = capture(&mut app, &mut terminal);
+    assert_eq!(
+        notice[(1, 0)],
+        single_mask[(1, 0)],
+        "通知详情也只能对底层弱化一次"
+    );
+    assert!(notice
+        .content
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>()
+        .contains("NOTICE_ONCE_MARK"));
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；背景保留正文并变暗，当前弹框保持不透明和正常样式"]
+fn modal_backdrop_preserves_text_without_dimming_the_current_dialog() {
+    let (_temp, mut app) = fixture();
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let baseline = capture(&mut app, &mut terminal);
     app.mode = Mode::Log;
     app.logpanel = Some(log_panel());
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let actual = capture(&mut app, &mut terminal);
     let text = actual
         .content
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert_base_hidden(&text, app.mode, 120, 30);
+    assert_base_visible(&text, app.mode, 120, 30);
     assert!(text.contains(HISTORY_MARK));
 
     let area = Rect::new(0, 0, 120, 30);
@@ -258,35 +342,35 @@ fn frost_mask_retains_layout_tints_without_dimming_the_current_dialog() {
         .buffer
         .clone();
 
-    let mut background_tints = HashSet::new();
+    let mut retained_body_glyphs = 0;
     for y in area.y..area.bottom() {
         for x in area.x..area.right() {
             let cell = &actual[(x, y)];
             if dialog.contains((x, y).into()) {
                 assert_eq!(cell, &expected[(x, y)], "弹框前景不应被遮罩改变：{x},{y}");
-            } else {
-                assert!(
-                    cell.symbol().chars().all(char::is_whitespace),
-                    "遮罩外围只能保留色块，不能留下可辨识字形：{x},{y}"
+            } else if y > 0 && y < area.height - 3 {
+                assert_eq!(
+                    cell.symbol(),
+                    baseline[(x, y)].symbol(),
+                    "弹框外不能清空底层文字：{x},{y}"
                 );
-                if let Color::Rgb(r, g, b) = cell.bg {
-                    background_tints.insert([r, g, b]);
+                if !cell.symbol().chars().all(char::is_whitespace) {
+                    retained_body_glyphs += 1;
+                    assert!(
+                        cell.fg != baseline[(x, y)].fg
+                            || cell.modifier.contains(ratatui::style::Modifier::DIM),
+                        "背景正文必须弱化：{x},{y}"
+                    );
                 }
             }
         }
     }
-    // 无色/默认终端色允许回退纯色；RGB主题应实际保留柔化的布局色块。
-    if matches!(theme::Theme::base().bg, Some(Color::Rgb(..))) {
-        assert!(
-            background_tints.len() > 1,
-            "RGB遮罩不能退化为原来的单一纯色背景"
-        );
-    }
+    assert!(retained_body_glyphs > 0, "弹框外应有可以辨认的正文");
 }
 
 #[test]
-#[ignore = "需要 svn + svnadmin；关闭柔化弹层后底板颜色及字符完全恢复"]
-fn frost_mask_leaves_no_tint_in_the_restored_main_body() {
+#[ignore = "需要 svn + svnadmin；关闭弹框后底板颜色及字符完全恢复"]
+fn modal_mask_leaves_no_tint_in_the_restored_main_body() {
     let (_temp, mut app) = fixture();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let original = capture(&mut app, &mut terminal);
@@ -310,8 +394,8 @@ fn frost_mask_leaves_no_tint_in_the_restored_main_body() {
 }
 
 #[test]
-#[ignore = "需要 svn + svnadmin；绘制柔化底板不能改变历史详情键盘焦点"]
-fn frost_backdrop_preserves_the_current_history_detail_focus() {
+#[ignore = "需要 svn + svnadmin；绘制遮罩不能改变历史详情键盘焦点"]
+fn modal_backdrop_preserves_the_current_history_detail_focus() {
     let (_temp, mut app) = fixture();
     app.mode = Mode::Log;
     app.logpanel = Some(log_panel());

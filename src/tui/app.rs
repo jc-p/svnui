@@ -3842,11 +3842,12 @@ impl App {
             .split(area);
 
         self.render_top(f, chunks[0]);
-        // render_body 在弹层激活时抑制图片协议；底板只参与遮罩的颜色采样。
+        // 弹层激活时抑制图片协议；文字底板仍保留，稍后只降低其对比度。
         self.render_body(f, chunks[1]);
         self.render_bottom(f, chunks[2], vec![footer_row], footer_truncated);
-        if self.mode != Mode::Browse || self.show_help || self.show_notice {
-            // 底层字形彻底抹去，只留下低对比的柔化色块；前景面板随后不透明绘制。
+        let top_overlay = self.show_help || (self.show_notice && self.notice_panel.is_some());
+        if self.mode != Mode::Browse && !top_overlay {
+            // 最上层弹框统一处理背景，避免帮助/通知让底板重复变暗。
             theme::modal_mask(f, area);
         }
 
@@ -3869,7 +3870,7 @@ impl App {
         // 日志：加载中 / 失败 / 正常，三种状态都要有明确画面
         if self.mode == Mode::Log && self.logpanel.is_none() {
             let rect = theme::centered(area, 60, 40, 30, 8);
-            theme::clear(f, rect);
+            theme::clear_popup(f, rect);
 
             // 失败优先于"加载中"：错误已经有了，别再转圈
             if let Some((summary, detail)) = &self.log_error {
@@ -3919,7 +3920,7 @@ impl App {
         }
         if self.mode == Mode::Conflict && self.conflict.is_none() {
             let rect = theme::centered(area, 60, 25, 30, 8);
-            theme::clear(f, rect);
+            theme::clear_popup(f, rect);
             loading::Loading::new("扫描冲突", self.busy_ms())
                 .detail(Some("正在检查工作副本的冲突标记"))
                 .render(f, rect);
@@ -3945,7 +3946,7 @@ impl App {
                 None => {
                     // panel 还没建好（理论上不会），至少别黑屏
                     let rect = theme::centered(area, 60, 25, 30, 8);
-                    theme::clear(f, rect);
+                    theme::clear_popup(f, rect);
                     loading::Loading::new("连接仓库", self.busy_ms())
                         .detail(Some("正在读取远端目录"))
                         .render(f, rect);
@@ -5993,7 +5994,7 @@ mod refresh_tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)).unwrap();
         assert!(app.searching.is_some(), "通知显示时仍可操作文件树");
-        press_chord(&mut app, 'n');
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)).unwrap();
         assert!(app.show_notice);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         assert!(!app.show_notice);
