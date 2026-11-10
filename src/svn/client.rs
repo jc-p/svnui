@@ -418,6 +418,27 @@ impl Svn {
         self.op_no_targets(&args)
     }
 
+    /// 按日志中的仓库路径查看单项改动，不依赖该文件仍在工作副本或 HEAD 中。
+    pub fn rev_path_diff(&self, rev: u64, path: &crate::domain::LogPath) -> Result<RawOutput> {
+        if rev == 0 || !path.path.as_str().starts_with('/') {
+            return Err(Error::Parse("历史 diff 需要有效版本和仓库绝对路径".into()));
+        }
+        // 日志路径是未编码文本；保留分隔符，编码 %、@、空格和非 ASCII 字节。
+        let mut target = String::from("^");
+        for byte in path.path.as_str().bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                target.push(byte as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(target, "%{byte:02X}");
+            }
+        }
+        // 删除项在提交后已不存在，必须以删除前的版本定位；其余以提交版本定位。
+        let peg = if path.action == 'D' { rev - 1 } else { rev };
+        target.push_str(&format!("@{peg}"));
+        self.op_no_targets(&["diff".into(), "-c".into(), rev.to_string(), target])
+    }
+
     /// `svn diff -r FROM:TO`：两个版本之间改了什么。
     ///
     /// 与 `rev_diff`（`-c REV`，单个版本引入的变化）区分开：

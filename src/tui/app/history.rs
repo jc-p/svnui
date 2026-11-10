@@ -107,9 +107,22 @@ impl App {
         let paths = self.log_paths();
         self.log_read_pending = true;
         self.busy = Some(format!("读取 r{} 的改动", rev));
-        spawn_background(tx.clone(), BgDone::RevDiff(generation, rev, Err(background_error())), move || {
+        spawn_background(tx.clone(), BgDone::RevDiff(generation, rev, None, Err(background_error())), move || {
             let r = svn.rev_diff_paths(rev, &paths).map(|o| o.stdout);
-            let _ = tx.send(BgDone::RevDiff(generation, rev, r));
+            let _ = tx.send(BgDone::RevDiff(generation, rev, None, r));
+        });
+    }
+
+    pub(super) fn open_rev_path_diff(&mut self, rev: u64, path: crate::domain::LogPath) {
+        let svn = self.svn.clone();
+        let tx = self.tx.clone();
+        let generation = self.log_generation;
+        let name = path.path.to_string();
+        self.log_read_pending = true;
+        self.busy = Some(format!("读取 r{rev} · {name} 的改动"));
+        spawn_background(tx.clone(), BgDone::RevDiff(generation, rev, Some(name.clone()), Err(background_error())), move || {
+            let result = svn.rev_path_diff(rev, &path).map(|out| out.stdout);
+            let _ = tx.send(BgDone::RevDiff(generation, rev, Some(name), result));
         });
     }
 
@@ -120,20 +133,10 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         let generation = self.log_generation;
-        spawn_background(tx.clone(), BgDone::LogDetail(generation, rev, vec!["后台任务异常退出；可重新选择版本重试".into()]), move || {
-            let lines = match svn.log_rev(&rev.to_string(), true) {
-                Ok(es) => es
-                    .into_iter()
-                    .flat_map(|e| {
-                        e.paths
-                            .iter()
-                            .map(|p| format!(" {} {}", p.action, p.path))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>(),
-                Err(e) => vec![format!("读取失败：{}", e)],
-            };
-            let _ = tx.send(BgDone::LogDetail(generation, rev, lines));
+        spawn_background(tx.clone(), BgDone::LogDetail(generation, rev, Err(background_error())), move || {
+            let paths = svn.log_rev(&rev.to_string(), true)
+                .map(|entries| entries.into_iter().flat_map(|entry| entry.paths).collect());
+            let _ = tx.send(BgDone::LogDetail(generation, rev, paths));
         });
     }
 }

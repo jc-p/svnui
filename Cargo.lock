@@ -2282,6 +2282,7 @@ dependencies = [
  "crossterm",
  "csv",
  "docx-lite",
+ "encoding_rs",
  "image",
  "notify",
  "quick-xml 0.36.2",

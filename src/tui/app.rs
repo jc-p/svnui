@@ -176,7 +176,7 @@ enum BgDone {
         bool,
     ),
     /// (查询代次, 版本号, 该提交的全部改动路径)。
-    LogDetail(u64, u64, Vec<String>),
+    LogDetail(u64, u64, crate::domain::Result<Vec<crate::domain::LogPath>>),
     /// 检出的**中间进度**：(已落盘条目数, 最后一项)。
     ///
     /// 只在检出过程中发，由调用方节流（约 10 次/秒）。
@@ -210,8 +210,8 @@ enum BgDone {
     RepoList(String, crate::domain::Result<Vec<crate::svn::parser::DirEntry>>),
     /// 冲突文件列表加载完成。
     Conflicts(crate::domain::Result<Vec<ConflictItem>>),
-    /// 某个历史版本在当前查询范围内的 diff：(查询代次, 版本号, 结果)。
-    RevDiff(u64, u64, crate::domain::Result<String>),
+    /// 历史 diff：(查询代次, 版本号, 单项路径或当前查询范围, 结果)。
+    RevDiff(u64, u64, Option<String>, crate::domain::Result<String>),
     /// 冲突三路内容加载完成。
     ConflictContent(crate::domain::Result<String>),
     /// `svn blame` 结果（展示名, 输出）。
@@ -1381,8 +1381,8 @@ impl App {
                     }
                 }
 
-                BgDone::RevDiff(generation, _, _) if generation != self.log_generation => {}
-                BgDone::RevDiff(_, rev, res) => {
+                BgDone::RevDiff(generation, _, _, _) if generation != self.log_generation => {}
+                BgDone::RevDiff(_, rev, path, res) => {
                     self.log_read_pending = false;
                     self.busy = None;
                     match res {
@@ -1390,35 +1390,9 @@ impl App {
                             if text.trim().is_empty() {
                                 self.notice = Some(Notice::new(format!("r{} 没有内容改动（可能只改了属性）", rev)));
                             } else {
-                                // 彩色 diff：+ 绿、- 红、@@ 青
-                                let lines: Vec<Line> = text
-                                    .lines()
-                                    .take(5000)
-                                    .map(|l| {
-                                        // 走 theme 的语义色，不在这里另起一套：
-                                        // 同一个"新增"在文件树是 added()，
-                                        // 在 diff 里也必须是同一个绿。
-                                        let st = if l.starts_with('+') && !l.starts_with("+++") {
-                                            theme::Theme::added()
-                                        } else if l.starts_with('-') && !l.starts_with("---") {
-                                            theme::Theme::deleted()
-                                        } else if l.starts_with("@@") {
-                                            theme::Theme::props()
-                                        } else if l.starts_with("Index:") {
-                                            theme::Theme::title()
-                                        } else {
-                                            theme::Theme::text()
-                                        };
-                                        Line::from(Span::styled(l.to_string(), st))
-                                    })
-                                    .collect();
-                                let title = format!("{} · r{} 的改动", self.log_scope_label(), rev);
-                                self.diff = Some(PreviewPanel::with_lines(
-                                    PreviewKind::Diff,
-                                    title,
-                                    lines,
-                                    None,
-                                ));
+                                let scope = path.unwrap_or_else(|| self.log_scope_label());
+                                let title = format!("{scope} · r{rev} 的改动");
+                                self.diff = Some(PreviewPanel::diff(title, &text));
                                 self.mode = Mode::Diff;
                             }
                         }
@@ -1523,10 +1497,13 @@ impl App {
                         p.set_hint(format!("检出失败：{}", e));
                     }
                 }
-                BgDone::LogDetail(generation, rev, lines) => {
+                BgDone::LogDetail(generation, rev, result) => {
                     if generation != self.log_generation { continue; }
                     if let Some(p) = self.logpanel.as_mut() {
-                        p.set_detail(rev, lines);
+                        match result {
+                            Ok(paths) => p.set_detail(rev, paths),
+                            Err(error) => p.set_detail_error(rev, error.to_string()),
+                        }
                     }
                 }
                 BgDone::CommitHistory(generation, append, result) => {
@@ -2549,7 +2526,13 @@ impl App {
         match key.code {
             // Enter：看这个版本改了什么（完整 diff）
             KeyCode::Enter => {
-                if let Some(rev) = panel.selected_rev() {
+                if panel.detail_focused() {
+                    if let Some((rev, path)) = panel.selected_rev().zip(panel.selected_path().cloned()) {
+                        self.open_rev_path_diff(rev, path);
+                    } else {
+                        self.notice = Some(Notice::new("请用 ↑/↓ 选中改动文件后按 Enter 查看 diff"));
+                    }
+                } else if let Some(rev) = panel.selected_rev() {
                     self.open_rev_diff(rev);
                 }
                 return Ok(());
@@ -4920,7 +4903,7 @@ mod refresh_tests {
         app.busy = Some("检出".into());
         spawn_background(
             app.tx.clone(),
-            BgDone::LogDetail(app.log_generation, 7, vec!["后台任务异常退出".into()]),
+            BgDone::LogDetail(app.log_generation, 7, Err(background_error())),
             || panic!("injected readonly panic"),
         );
         let failure = app.rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -5637,7 +5620,7 @@ mod refresh_tests {
             revision: 7, author: "reader".into(), date: "2026-11-07".into(),
             msg: "提交说明".into(), paths: vec![],
         }]);
-        panel.set_detail(7, (0..155).map(|i| format!("A /path/{i:03}_ENDMARK")).collect());
+        panel.set_detail(7, (0..155).map(|i| crate::domain::LogPath::new('A', format!("/path/{i:03}_ENDMARK"))).collect());
         app.logpanel = Some(panel);
         app.mode = Mode::Log;
         app.busy = Some("读取提交详情".into());
@@ -5749,6 +5732,55 @@ mod refresh_tests {
     }
 
     #[test]
+    #[ignore = "需要 svn + svnadmin；历史详情选择文件、查看 diff 和返回，仅操作临时本地仓库"]
+    fn history_file_diff_opens_selected_path_and_returns_to_same_selection() {
+        let (_tmp, mut app) = temporary_app();
+        std::fs::write(app.root.join("b.txt"), "b original\n").unwrap();
+        run("svn", &["add", "b.txt"], &app.root);
+        run("svn", &["commit", "-m", "add b"], &app.root);
+        std::fs::write(app.root.join("a.txt"), "a committed\n").unwrap();
+        std::fs::write(app.root.join("b.txt"), "b committed\n").unwrap();
+        run("svn", &["commit", "-m", "shared change"], &app.root);
+        std::fs::write(app.root.join("a.txt"), "a uncommitted\n").unwrap();
+        app.reload_sync().unwrap();
+        app.open_path_log();
+        wait_until(&mut app, |a| a.logpanel.as_ref().is_some_and(|p| p.need_detail().is_none()));
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 28)).unwrap();
+        terminal.draw(|f| app.render(f, f.area())).unwrap();
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_path().unwrap().path.as_str(), "/a.txt");
+        app.handle_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_path().unwrap().path.as_str(), "/b.txt");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.mode, Mode::Diff);
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text: String = frame.buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("/b.txt") && text.contains("r3"), "{text}");
+        assert!(text.contains("-b original") && text.contains("+b committed"), "{text}");
+        assert!(!text.contains("+a committed") && !text.contains("a uncommitted"));
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        for ch in "b committed".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        app.handle_key(key(KeyCode::Char(']'))).unwrap();
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Log);
+        let panel = app.logpanel.as_ref().unwrap();
+        assert_eq!(panel.selected_rev(), Some(3));
+        assert_eq!(panel.selected_path().unwrap().path.as_str(), "/b.txt");
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Log);
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(std::fs::read_to_string(app.root.join("a.txt")).unwrap(), "a uncommitted\n");
+    }
+
+    #[test]
     #[ignore = "需要 svn + svnadmin；目录、空选择及未纳管文件入口，仅操作临时本地仓库"]
     fn path_history_directory_and_unversioned_entries() {
         let (_tmp, mut app) = temporary_app();
@@ -5792,7 +5824,7 @@ mod refresh_tests {
         wait_for_scan(&mut app);
         app.busy = Some("新的后台任务".into());
         app.tx.send(BgDone::LogLoad(old_generation, Ok(Vec::new()), None, false)).unwrap();
-        app.tx.send(BgDone::RevDiff(old_generation, 1, Ok("stale diff".into()))).unwrap();
+        app.tx.send(BgDone::RevDiff(old_generation, 1, None, Ok("stale diff".into()))).unwrap();
         app.tx.send(BgDone::RangeDiff(old_generation, 0, 1, Ok("stale range".into()))).unwrap();
         app.tick();
         assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);

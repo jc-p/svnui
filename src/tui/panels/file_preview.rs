@@ -93,9 +93,7 @@ pub fn load(path: &Path) -> io::Result<FileContent> {
         ));
     }
 
-    Ok(FileContent::Text(
-        String::from_utf8_lossy(&bytes).into_owned(),
-    ))
+    Ok(FileContent::Text(crate::text::decode_display(&bytes, false)))
 }
 
 fn large_file(bytes: u64) -> FileContent {
@@ -278,5 +276,18 @@ mod tests {
         let path = tmp.path().join("binary.bin");
         std::fs::write(&path, b"data\0binary").unwrap();
         assert!(disabled(&path).contains("二进制文件"));
+    }
+
+    #[test]
+    fn gbk_sql_preview_displays_chinese_without_changing_source_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("script.sql");
+        let gbk = b"-- \xD6\xD0\xCE\xC4\nselect 1;\n";
+        std::fs::write(&path, gbk).unwrap();
+        match load(&path).unwrap() {
+            FileContent::Text(text) => assert_eq!(text, "-- 中文\nselect 1;\n"),
+            _ => panic!("GBK SQL 应显示为文本"),
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), gbk);
     }
 }

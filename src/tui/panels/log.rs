@@ -13,7 +13,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::domain::LogEntry;
+use crate::domain::{LogEntry, LogPath};
 use crate::tui::theme;
 use crate::tui::keymap::{Context, KeyMap};
 
@@ -34,7 +34,11 @@ pub struct LogPanel {
     path: Option<String>,
     state: ListState,
     /// 选中版本的改动文件（懒加载）。
-    detail: Option<Vec<String>>,
+    detail: Option<Vec<LogPath>>,
+    detail_error: Option<String>,
+    /// 正文行游标；只有落在改动路径上时才可打开单项 diff。
+    detail_cursor: Option<usize>,
+    detail_paths_start: Option<usize>,
     /// 当前在看的修订号，避免重复请求。
     detail_rev: Option<u64>,
     /// 区间对比的基准版本（`d` 标记）。
@@ -68,6 +72,9 @@ impl LogPanel {
             path: None,
             state,
             detail: None,
+            detail_error: None,
+            detail_cursor: None,
+            detail_paths_start: None,
             detail_rev: None,
             mark: None,
             detail_focused: false,
@@ -200,14 +207,33 @@ impl LogPanel {
         }
     }
 
-    pub fn set_detail(&mut self, rev: u64, lines: Vec<String>) {
+    pub fn set_detail(&mut self, rev: u64, paths: Vec<LogPath>) {
         // 快速切换版本时，上一版本的详情可能后到，不能覆盖当前版本。
         if self.selected_rev() != Some(rev) {
             return;
         }
         self.detail_rev = Some(rev);
-        self.detail = Some(lines);
+        self.detail = Some(paths);
+        self.detail_error = None;
         self.detail_dirty = true;
+    }
+
+    pub(crate) fn set_detail_error(&mut self, rev: u64, error: String) {
+        if self.selected_rev() != Some(rev) {
+            return;
+        }
+        self.detail_rev = Some(rev);
+        self.detail = None;
+        self.detail_error = Some(error);
+        self.detail_dirty = true;
+    }
+
+    pub(crate) fn selected_path(&self) -> Option<&LogPath> {
+        if !self.detail_focused {
+            return None;
+        }
+        let index = self.detail_cursor?.checked_sub(self.detail_paths_start?)?;
+        self.detail.as_ref()?.get(index)
     }
 
     /// 选中项变了：清掉上一版的改动文件。
@@ -216,6 +242,9 @@ impl LogPanel {
     /// 配上新版本的标题 —— 数据张冠李戴，比白屏更难发现问题。
     fn on_selection_changed(&mut self) {
         self.detail = None;
+        self.detail_error = None;
+        self.detail_cursor = None;
+        self.detail_paths_start = None;
         self.detail_rev = None;
         self.detail_scroll = 0;
         self.detail_h_scroll = 0;
@@ -276,6 +305,13 @@ impl LogPanel {
         }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             self.detail_focused = !self.detail_focused;
+            if self.detail_focused {
+                self.ensure_detail();
+                if self.detail_cursor.is_none() {
+                    self.detail_cursor = self.detail_paths_start;
+                    self.reveal_detail_cursor();
+                }
+            }
             return true;
         }
         if !self.detail_focused {
@@ -285,10 +321,10 @@ impl LogPanel {
         match key.code {
             KeyCode::Esc => self.detail_focused = false,
             KeyCode::Down | KeyCode::Char('j') => {
-                self.detail_scroll = self.detail_scroll.saturating_add(1)
+                self.move_detail_cursor(1);
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                self.detail_scroll = self.detail_scroll.saturating_sub(1)
+                self.move_detail_cursor(-1);
             }
             KeyCode::PageDown => {
                 self.detail_scroll = self
@@ -300,8 +336,14 @@ impl LogPanel {
                     .detail_scroll
                     .saturating_sub(self.detail_view_height.max(1))
             }
-            KeyCode::Home | KeyCode::Char('g') => self.detail_scroll = 0,
-            KeyCode::End | KeyCode::Char('G') => self.detail_scroll = usize::MAX,
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.detail_scroll = 0;
+                self.detail_cursor = Some(0);
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.detail_scroll = usize::MAX;
+                self.detail_cursor = Some(self.detail_lines.len().saturating_sub(1));
+            }
             KeyCode::Right | KeyCode::Char('l') => {
                 self.detail_h_scroll = self.detail_h_scroll.saturating_add(2)
             }
@@ -325,6 +367,27 @@ impl LogPanel {
         true
     }
 
+    fn move_detail_cursor(&mut self, step: isize) {
+        let row = self.detail_cursor.unwrap_or(self.detail_scroll);
+        self.detail_cursor = Some(
+            row.saturating_add_signed(step)
+                .min(self.detail_lines.len().saturating_sub(1)),
+        );
+        self.reveal_detail_cursor();
+    }
+
+    fn reveal_detail_cursor(&mut self) {
+        let Some(row) = self.detail_cursor else {
+            return;
+        };
+        if row < self.detail_scroll {
+            self.detail_scroll = row;
+        } else if row >= self.detail_scroll.saturating_add(self.detail_view_height.max(1)) {
+            self.detail_scroll = row.saturating_sub(self.detail_view_height.saturating_sub(1));
+        }
+        self.clamp_detail_scroll();
+    }
+
     pub(crate) fn detail_focused(&self) -> bool {
         self.detail_focused
     }
@@ -338,6 +401,14 @@ impl LogPanel {
         self.detail_h_scroll = self
             .detail_h_scroll
             .min(self.detail_width.saturating_sub(self.detail_view_width));
+        // 翻页和窗口缩放后，游标始终对应当前可见的一行，避免 Enter 打开屏外文件。
+        if let Some(row) = self.detail_cursor.as_mut() {
+            *row = (*row).max(self.detail_scroll).min(
+                self.detail_scroll
+                    .saturating_add(self.detail_view_height.max(1) - 1)
+                    .min(self.detail_lines.len().saturating_sub(1)),
+            );
+        }
     }
 
     fn ensure_detail(&mut self) {
@@ -350,6 +421,7 @@ impl LogPanel {
             .and_then(|i| self.visible.get(i))
             .and_then(|&i| self.entries.get(i));
         let mut lines = Vec::new();
+        self.detail_paths_start = None;
         if let Some(entry) = selected {
             lines.push(Line::from(Span::styled(
                 format!(
@@ -368,14 +440,20 @@ impl LogPanel {
                         format!(" 本次提交的全部改动文件（{}）", paths.len()),
                         theme::Theme::props(),
                     )));
-                    lines.extend(paths.iter().map(|line| colorize_path(line)));
+                    self.detail_paths_start = Some(lines.len());
+                    lines.extend(paths.iter().map(|path| {
+                        colorize_path(&format!(" {} {}", path.action, path.path))
+                    }));
                 }
                 Some(_) => lines.push(Line::from(Span::styled(
                     " 该版本没有文件改动记录",
                     theme::Theme::dim(),
                 ))),
                 None => lines.push(Line::from(Span::styled(
-                    " 正在读取改动文件…",
+                    self.detail_error
+                        .as_ref()
+                        .map(|e| format!(" 读取失败：{e}"))
+                        .unwrap_or_else(|| " 正在读取改动文件…".into()),
                     theme::Theme::dim(),
                 ))),
             }
@@ -385,6 +463,10 @@ impl LogPanel {
         self.detail_width = lines.iter().map(Line::width).max().unwrap_or(0);
         self.detail_lines = lines;
         self.detail_dirty = false;
+        if self.detail_focused && self.detail_cursor.is_none() {
+            self.detail_cursor = self.detail_paths_start;
+            self.reveal_detail_cursor();
+        }
         self.clamp_detail_scroll();
     }
 
@@ -418,7 +500,15 @@ impl LogPanel {
             .min(self.detail_lines.len());
         let visible: Vec<_> = self.detail_lines[self.detail_scroll..end]
             .iter()
-            .map(|line| visible_line(line, self.detail_h_scroll, self.detail_view_width))
+            .enumerate()
+            .map(|(index, line)| {
+                let mut line = visible_line(line, self.detail_h_scroll, self.detail_view_width);
+                if self.detail_focused && self.selected_path().is_some()
+                    && self.detail_cursor == Some(self.detail_scroll + index) {
+                    line = line.style(theme::Theme::selected());
+                }
+                line
+            })
             .collect();
         f.render_widget(Paragraph::new(ratatui::text::Text::from(visible)), body);
         if vertical {
@@ -529,7 +619,8 @@ impl LogPanel {
         };
         // 路径和操作提示放在宽详情栏，避免被固定 28 列的列表截断。
         let shortcuts = if self.detail_focused {
-            format!(" 详情 · {}/{} 滚动 · {}/{} 翻页 · {}/{} 首尾 · {}/{} 横移 · {}/Esc 返回列表 ",
+            format!(" {} 文件 diff · {}/{} 选择/滚动 · {}/{} 翻页 · {}/{} 首尾 · {}/{} 横移 · {}/Esc 返回列表 ",
+                label("navigation.open"),
                 label("navigation.up"), label("navigation.down"), label("navigation.page_up"), label("navigation.page_down"),
                 label("navigation.home"), label("navigation.end"), label("navigation.left"), label("navigation.right"),
                 label("navigation.focus_next"))
@@ -714,7 +805,7 @@ mod tests {
         panel.set_detail(
             10,
             (0..155)
-                .map(|index| format!(" M /trunk/{}尾部{index:03}.sql", "中文目录/".repeat(12)))
+                .map(|index| LogPath::new('M', format!("/trunk/{}尾部{index:03}.sql", "中文目录/".repeat(12))))
                 .collect(),
         );
         panel
@@ -788,13 +879,13 @@ mod tests {
         panel.handle_reading_key(key(KeyCode::PageDown));
         panel.handle_reading_key(key(KeyCode::Right));
         let before = (panel.detail_scroll, panel.detail_h_scroll);
-        panel.set_detail(9, vec!["迟到的错误路径".into()]);
+        panel.set_detail(9, vec![LogPath::new('M', "/迟到的错误路径")]);
         assert!(!text(&draw(&mut panel, 100, 20)).contains("迟到"));
         assert_eq!((panel.detail_scroll, panel.detail_h_scroll), before);
         panel.set_detail(
             10,
             (0..160)
-                .map(|n| format!(" M /{}-{n}", "路径".repeat(40)))
+                .map(|n| LogPath::new('M', format!("/{}-{n}", "路径".repeat(40))))
                 .collect(),
         );
         draw(&mut panel, 100, 20);
@@ -830,6 +921,56 @@ mod tests {
         assert_eq!(empty.detail_scroll, 0);
     }
 
+    #[test]
+    fn detail_cursor_selects_exact_paths_and_never_selects_errors_or_message_lines() {
+        let mut panel = long_history();
+        draw(&mut panel, 100, 18);
+        assert!(panel.selected_path().is_none());
+        panel.handle_reading_key(key(KeyCode::Tab));
+        let first = panel.selected_path().unwrap().clone();
+        assert!(first.path.as_str().ends_with("尾部000.sql"));
+        panel.handle_reading_key(key(KeyCode::Down));
+        assert!(panel.selected_path().unwrap().path.as_str().ends_with("尾部001.sql"));
+        let cursor = panel.detail_cursor;
+        panel.handle_reading_key(key(KeyCode::Tab));
+        assert!(panel.selected_path().is_none());
+        panel.handle_reading_key(key(KeyCode::Tab));
+        assert_eq!(panel.detail_cursor, cursor, "返回详情应保留文件选择");
+        panel.handle_reading_key(key(KeyCode::Home));
+        assert!(panel.selected_path().is_none(), "提交说明不是可打开的路径");
+        panel.handle_reading_key(key(KeyCode::End));
+        assert!(panel.selected_path().unwrap().path.as_str().ends_with("尾部154.sql"));
+        draw(&mut panel, 80, 8);
+        assert!(panel.selected_path().is_some(), "缩小窗口后仍能选择可见文件");
+        panel.move_down();
+        assert!(panel.selected_path().is_none(), "换版本不能沿用旧路径");
+        panel.set_detail_error(9, "权限不足".into());
+        panel.handle_reading_key(key(KeyCode::End));
+        assert!(panel.selected_path().is_none());
+        let rendered = text(&draw(&mut panel, 100, 18));
+        assert!(rendered.contains("读取失败：权限不足"));
+        panel.set_detail(9, vec![first]);
+        draw(&mut panel, 100, 18);
+        panel.handle_reading_key(key(KeyCode::End));
+        assert!(panel.selected_path().is_some(), "重新加载成功后恢复选择");
+    }
+
+    #[test]
+    fn entering_details_reveals_first_file_after_a_long_commit_message() {
+        let mut current = entry(10);
+        current.msg = "多行说明\n".repeat(100);
+        let mut panel = LogPanel::new(vec![current]);
+        panel.set_detail(10, vec![LogPath::new('M', "/记录 @.sql")]);
+        draw(&mut panel, 100, 18);
+        panel.handle_reading_key(key(KeyCode::Tab));
+        let rendered = text(&draw(&mut panel, 100, 18));
+        assert!(rendered.contains("/记录@.sql"));
+        assert_eq!(panel.selected_path().unwrap().path.as_str(), "/记录 @.sql");
+        panel.handle_reading_key(key(KeyCode::Home));
+        assert!(text(&draw(&mut panel, 100, 18)).contains("多行说明"));
+        assert!(panel.selected_path().is_none());
+    }
+
     fn entry(rev: u64) -> LogEntry {
         LogEntry {
             revision: rev,
@@ -844,9 +985,9 @@ mod tests {
     fn path_history_title_empty_state_and_late_detail_keep_their_scope() {
         let mut panel = LogPanel::new(vec![entry(10), entry(9)]);
         panel.set_path(Some("tracked/记录 @.txt".into()));
-        panel.set_detail(9, vec!["迟到的其他版本详情".into()]);
+        panel.set_detail(9, vec![LogPath::new('M', "/迟到的其他版本详情")]);
         assert!(panel.detail.is_none());
-        panel.set_detail(10, vec![" M tracked/记录 @.txt".into()]);
+        panel.set_detail(10, vec![LogPath::new('M', "/tracked/记录 @.txt")]);
         assert!(panel.detail.is_some());
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(240, 24)).unwrap();

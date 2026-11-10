@@ -245,13 +245,21 @@ fn finish(
     status: ExitStatus,
     cwd: &Path,
     opts: &RunOpts,
+    args: &[&str],
 ) -> Result<PreviewOutput> {
     let mut diagnostic = stderr.text();
     if stderr.truncated {
         diagnostic.push_str("\n[stderr truncated]");
     }
     let out = RawOutput {
-        stdout: stdout.text(),
+        // 只有 diff/cat 的文件正文尝试传统编码，XML 与诊断继续遵守 UTF-8 契约。
+        stdout: if matches!(args.first().copied(), Some("diff" | "cat"))
+            && !args.contains(&"--xml")
+        {
+            crate::text::decode_display(&stdout.bytes, stdout.truncated)
+        } else {
+            stdout.text()
+        },
         stderr: diagnostic,
         code: status.code(),
     };
@@ -413,7 +421,7 @@ fn execute(
                     lines.emit();
                 }
                 guard.finished = true;
-                return finish(stdout, stderr, status, cwd, opts);
+                return finish(stdout, stderr, status, cwd, opts, args);
             }
         }
         // 有输出时继续排空，空闲时退让。大输出仍每轮检查期限。
@@ -664,6 +672,7 @@ fn execute(
                 status.expect("checked status"),
                 cwd,
                 opts,
+                args,
             );
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -693,6 +702,31 @@ mod tests {
         let mut capture = Capture::new(4);
         capture.push("中文".as_bytes());
         assert_eq!(capture.text(), "中");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_file_content_commands_use_legacy_encoding_detection() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (args, expected) in [
+            (vec!["diff", "-c", "2"], "中文"),
+            (vec!["cat"], "中文"),
+            (vec!["log", "--xml"], "����"),
+            (vec!["diff", "--xml", "--summarize"], "����"),
+        ] {
+            let mut stdout = Capture::new(100);
+            stdout.push(b"\xD6\xD0\xCE\xC4");
+            let output = finish(
+                stdout,
+                Capture::new(100),
+                ExitStatus::from_raw(0),
+                Path::new("."),
+                &RunOpts::default(),
+                &args,
+            ).unwrap();
+            assert_eq!(output.output.stdout, expected, "{args:?}");
+        }
     }
 
     #[test]
