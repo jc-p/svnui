@@ -2,8 +2,8 @@ class Svnui < Formula
   desc "Subversion with a real TUI: status, diff, commit, conflicts"
   homepage "https://gitcode.com/pjc/svnui"
 
-  url "https://gitcode.com/pjc/svnui/releases/download/0.9.1/svnui-0.9.1-x86_64-apple-darwin.tar.gz"
-  sha256 "6d4f8e193042148db27a57b4ff9090c3772c11b77e053ff0317aa4c7c2ac4067"
+  url "https://gitcode.com/pjc/svnui/releases/download/0.9.2/svnui-0.9.2-x86_64-apple-darwin.tar.gz"
+  sha256 "b689ff95b6b5ef0553d2250573b4a6086507d11c8c29c3c8550fd6e23c833c16"
 
   license "MIT"
 
@@ -11,8 +11,8 @@ class Svnui < Formula
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://gitcode.com/pjc/svnui/releases/download/0.9.1/svnui-0.9.1-aarch64-apple-darwin.tar.gz"
-      sha256 "a4b8da26d36dbc4330b800a6de9952ed1b8a641acc3b0fad88ee5ff96edc6e99"
+      url "https://gitcode.com/pjc/svnui/releases/download/0.9.2/svnui-0.9.2-aarch64-apple-darwin.tar.gz"
+      sha256 "f389bddc77b25a1067d7be640b719012ee1e438386b14f58c5bf218811a95c76"
     end
   end
 
@@ -21,6 +21,6 @@ class Svnui < Formula
   end
 
   test do
-    assert_match "0.9.1", shell_output("#{bin}/svnui --version")
+    assert_match "0.9.2", shell_output("#{bin}/svnui --version")
   end
 end
