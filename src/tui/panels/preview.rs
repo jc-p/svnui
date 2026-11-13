@@ -27,7 +27,7 @@ use ratatui::{
 use ratatui_image::{protocol::StatefulProtocol, StatefulImage};
 
 use crate::tui::keymap::{Context, KeyMap};
-use crate::tui::theme;
+use crate::tui::{icons, theme};
 
 /// 预览内容从哪来。影响标题措辞和是否需要"先 add"这类提示。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +38,18 @@ pub enum Kind {
     Image,
     /// `svn blame`：每行最后一个改动者。
     Blame,
+}
+
+impl Kind {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Diff => icons::DIFF,
+            Self::File => icons::PREVIEW,
+            Self::Notice => icons::INFO,
+            Self::Image => icons::IMAGE,
+            Self::Blame => icons::COMMIT,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -72,7 +84,18 @@ impl PreviewPanel {
                 max_lines: MAX_LINES,
             },
         );
-        Self::with_lines(Kind::Diff, title, document.into_lines(), None)
+        let mut lines = document.into_lines();
+        // 只在建立预览时染行底色；保留正文、文件头和行内差异强调。
+        for line in &mut lines {
+            if let Some(first) = line.spans.first() {
+                if !first.content.starts_with("+++") && !first.content.starts_with("---") {
+                    if let Some(sign) = first.content.chars().next() {
+                        line.style = line.style.patch(theme::Theme::diff_row(sign));
+                    }
+                }
+            }
+        }
+        Self::with_lines(Kind::Diff, title, lines, None)
     }
 
     pub(crate) fn diff_with_limits(
@@ -434,7 +457,7 @@ impl PreviewPanel {
             Kind::Blame => "逐行追溯",
         };
         // 保留焦点图标的独立色阶，不能 format! 成字符串后丢掉 Span 样式。
-        let mut title = theme::focus_title(label, focused);
+        let mut title = theme::focus_title(format!("{} {label}", self.kind.icon()), focused);
         title.spans.push(Span::styled(
             format!("· {} ", self.title),
             if focused {
@@ -494,7 +517,7 @@ impl PreviewPanel {
 
         let block = theme::block()
             .borders(Borders::ALL)
-            .title(format!(" {} （Esc 返回）", self.title))
+            .title(format!(" {} {} （Esc 返回）", self.kind.icon(), self.title))
             .title_bottom(if let Some(hint) = self.search_hint(bindings, context) {
                 Line::from(hint)
             } else if self.image.is_some() {

@@ -1,0 +1,410 @@
+//! 只处理当前可见帧的命中结果，所有业务动作回到原状态机。
+
+use super::*;
+use crate::tui::keymap::{Action, Context};
+use crossterm::event::{MouseButton, MouseEventKind};
+use tui_components::tree::TreeHitPart;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Target {
+    Tree,
+    Preview,
+    FocusTree,
+    Command(Action),
+    MouseToggle,
+    Close,
+    CommitFiles,
+    CommitEditor,
+    Modal,
+}
+
+#[derive(Default)]
+pub(super) struct MouseFrame {
+    context: Option<Context>,
+    area: Rect,
+    targets: Vec<(Rect, Target)>,
+    navigation_hints: Vec<(Rect, String)>,
+    pointer: Option<(u16, u16)>,
+    pub dialog: Option<Rect>,
+}
+
+impl MouseFrame {
+    pub fn begin(&mut self, context: Context, area: Rect) {
+        if self.area != area {
+            self.pointer = None;
+        }
+        self.context = Some(context);
+        self.area = area;
+        self.targets.clear();
+        self.navigation_hints.clear();
+        self.dialog = None;
+    }
+
+    pub fn navigation_hint(&mut self, area: Rect, label: String) {
+        self.navigation_hints.push((area, label));
+    }
+
+    pub fn add(&mut self, area: Rect, target: Target) {
+        let area = area.intersection(self.area);
+        if !area.is_empty() {
+            self.targets.push((area, target));
+        }
+    }
+
+    fn hit(&self, context: Context, x: u16, y: u16) -> Option<Target> {
+        if !self
+            .context
+            .is_some_and(|rendered| same_layer(rendered, context))
+        {
+            return None;
+        }
+        self.targets
+            .iter()
+            .rev()
+            .find_map(|(area, target)| area.contains((x, y).into()).then_some(*target))
+    }
+
+    #[cfg(test)]
+    pub fn target_rect(&self, target: Target) -> Option<Rect> {
+        self.targets
+            .iter()
+            .rev()
+            .find_map(|(area, candidate)| (*candidate == target).then_some(*area))
+    }
+}
+
+fn same_layer(rendered: Context, current: Context) -> bool {
+    rendered == current
+        || matches!(
+            (rendered, current),
+            (
+                Context::Browse | Context::Preview,
+                Context::Browse | Context::Preview
+            ) | (
+                Context::Log | Context::LogDetails,
+                Context::Log | Context::LogDetails
+            )
+        )
+}
+
+impl App {
+    pub fn invalidate_mouse_layout(&mut self) {
+        self.mouse.context = None;
+        self.drag = None;
+    }
+
+    pub(super) fn main_mouse_active(&self) -> bool {
+        self.mode == Mode::Browse
+            && !self.show_help
+            && !self.show_notice
+            && self.searching.is_none()
+            && !self.local_preview_searching()
+    }
+
+    pub(super) fn main_hit(&mut self, area: Rect, target: Target) {
+        if self.main_mouse_active() {
+            self.mouse.add(area, target);
+        }
+    }
+
+    /// 关闭按钮绘在边框上，Escape 的取消语义仍由各面板自己决定。
+    pub(super) fn mouse_close(&mut self, f: &mut Frame, area: Rect) {
+        if let Some(close) = theme::close_button(f, area) {
+            self.mouse.add(close, Target::Close);
+        }
+    }
+
+    pub(super) fn render_mouse_overlay(&mut self, f: &mut Frame, area: Rect) {
+        let Some(dialog) = self.mouse.dialog else {
+            // 工具入口悬停只显示说明，不改变焦点，也不把提示下方的文件变成点击目标。
+            if self.main_mouse_active() && self.mouse_on && self.drag.is_none() {
+                let hint = self.mouse.pointer.and_then(|point| {
+                    self.mouse
+                        .navigation_hints
+                        .iter()
+                        .find(|(rect, _)| rect.contains(point.into()))
+                        .cloned()
+                });
+                if let Some((row, label)) = hint {
+                    let width = theme::display_width(&label).min(area.width as usize) as u16;
+                    let x = row.x.min(area.right().saturating_sub(width));
+                    let y = row.bottom().min(area.bottom().saturating_sub(1));
+                    let hint_area = Rect::new(x, y, width, 1).intersection(area);
+                    theme::clear_popup(f, hint_area);
+                    f.render_widget(
+                        Paragraph::new(label).style(theme::Theme::keycap()),
+                        hint_area,
+                    );
+                    self.mouse.add(hint_area, Target::Modal);
+                }
+            }
+            return;
+        };
+        self.mouse.add(dialog, Target::Modal);
+        if !self.show_help && !self.show_notice {
+            if self.mode == Mode::Diff {
+                self.mouse.add(dialog, Target::Preview);
+            } else if self.mode == Mode::Commit {
+                if let Some(panel) = self.commit.as_ref() {
+                    let layout = panel.mouse_layout();
+                    self.mouse.add(layout.files, Target::CommitFiles);
+                    self.mouse.add(layout.editor, Target::CommitEditor);
+                    for &(rect, action) in &layout.commands {
+                        self.mouse.add(rect, Target::Command(action));
+                    }
+                }
+            }
+        }
+        self.mouse_close(f, dialog);
+    }
+
+    pub(super) fn handle_pointer(&mut self, event: MouseEvent) -> crate::domain::Result<()> {
+        let context = self.key_context();
+        if !self
+            .mouse
+            .context
+            .is_some_and(|rendered| same_layer(rendered, context))
+        {
+            self.drag = None;
+            return Ok(());
+        }
+        if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
+            self.drag = None;
+            return Ok(());
+        }
+        if matches!(
+            event.kind,
+            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left)
+        ) {
+            self.mouse.pointer = Some((event.column, event.row));
+            if let Some(bar) = self.drag {
+                self.drag_to(bar, event.column, event.row);
+            }
+            return Ok(());
+        }
+        let Some(target) = self.mouse.hit(context, event.column, event.row) else {
+            return Ok(());
+        };
+        if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+            self.keymap.cancel_pending();
+            self.drag = None;
+            match target {
+                Target::Tree => {
+                    self.preview_focused = false;
+                    if let Some(hit) = self.tree.hit_test(event.column, event.row) {
+                        let changed = self.tree.selected().is_none_or(|node| node.rel != hit.path);
+                        self.tree.select_path(&hit.path);
+                        if changed && hit.part != TreeHitPart::Expand {
+                            self.spawn_preview();
+                        }
+                        match hit.part {
+                            TreeHitPart::Row => {}
+                            TreeHitPart::Check => self.dispatch_action(Action::Select)?,
+                            TreeHitPart::Expand => self.dispatch_action(Action::Open)?,
+                        }
+                    }
+                }
+                Target::Preview => {
+                    if self.mode == Mode::Browse {
+                        self.preview_focused = self.preview.is_some();
+                    }
+                    self.drag = self.hit_bar(event.column, event.row);
+                }
+                Target::FocusTree => self.preview_focused = false,
+                Target::MouseToggle => self.toggle_mouse(),
+                Target::Command(action) => {
+                    if self.mode == Mode::Browse
+                        && !matches!(action, Action::Help | Action::Notice | Action::Mouse)
+                    {
+                        self.preview_focused = false;
+                    }
+                    self.dispatch_action(action)?;
+                }
+                Target::Close => {
+                    self.handle_key_inner(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))?
+                }
+                Target::CommitEditor => {
+                    if let Some(panel) = self.commit.as_mut() {
+                        panel.click_editor(event.column, event.row);
+                    }
+                }
+                Target::Modal if self.mode == Mode::Log && !self.show_help && !self.show_notice => {
+                    if let Some(panel) = self.logpanel.as_mut() {
+                        if !panel
+                            .mouse_columns()
+                            .iter()
+                            .any(|rect| rect.contains((event.column, event.row).into()))
+                        {
+                            return Ok(());
+                        }
+                        panel.mouse_focus(event.column, event.row, true);
+                    }
+                    self.spawn_log_detail();
+                }
+                Target::Modal
+                    if self.mode == Mode::Conflict && !self.show_help && !self.show_notice =>
+                {
+                    if let Some(panel) = self.conflict.as_mut() {
+                        panel.focus_at(event.column, event.row);
+                    }
+                }
+                Target::CommitFiles | Target::Modal => {}
+            }
+            return Ok(());
+        }
+        let delta = match event.kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            MouseEventKind::ScrollLeft => -3,
+            MouseEventKind::ScrollRight => 3,
+            _ => return Ok(()),
+        };
+        let horizontal = matches!(
+            event.kind,
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+        );
+        match target {
+            Target::Tree if !horizontal => {
+                let mut changed = false;
+                for _ in 0..3 {
+                    changed |= if delta > 0 {
+                        self.tree.move_down()
+                    } else {
+                        self.tree.move_up()
+                    };
+                }
+                if changed {
+                    self.spawn_preview();
+                }
+            }
+            Target::Preview => {
+                let panel = if self.mode == Mode::Diff {
+                    self.diff.as_mut()
+                } else {
+                    self.preview.as_mut()
+                };
+                if let Some(panel) = panel {
+                    if horizontal {
+                        if delta > 0 {
+                            panel.scroll_right(3);
+                        } else {
+                            panel.scroll_left(3);
+                        }
+                    } else if delta > 0 {
+                        panel.scroll_down(3);
+                    } else {
+                        panel.scroll_up(3);
+                    }
+                }
+            }
+            Target::CommitFiles if !horizontal => {
+                if let Some(panel) = self.commit.as_mut() {
+                    for _ in 0..3 {
+                        if delta > 0 {
+                            panel.scroll_down();
+                        } else {
+                            panel.scroll_up();
+                        }
+                    }
+                }
+            }
+            Target::CommitEditor if !horizontal => {
+                if let Some(panel) = self.commit.as_mut() {
+                    for _ in 0..3 {
+                        panel.textarea_mut().input(KeyEvent::new(
+                            if delta > 0 {
+                                KeyCode::Down
+                            } else {
+                                KeyCode::Up
+                            },
+                            KeyModifiers::NONE,
+                        ));
+                    }
+                }
+            }
+            Target::Modal if !horizontal => {
+                if self.mode == Mode::Log && !self.show_help && !self.show_notice {
+                    if let Some(panel) = self.logpanel.as_mut() {
+                        if !panel
+                            .mouse_columns()
+                            .iter()
+                            .any(|rect| rect.contains((event.column, event.row).into()))
+                        {
+                            return Ok(());
+                        }
+                        panel.mouse_focus(event.column, event.row, false);
+                    }
+                }
+                self.scroll_modal(delta, event.column, event.row)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn scroll_modal(&mut self, delta: i32, x: u16, y: u16) -> crate::domain::Result<()> {
+        if self.show_notice {
+            if let Some(panel) = self.notice_panel.as_mut() {
+                if delta > 0 {
+                    panel.scroll_down(3);
+                } else {
+                    panel.scroll_up(3);
+                }
+            }
+        } else if self.show_help {
+            self.help_panel.handle_key(KeyEvent::new(
+                if delta > 0 {
+                    KeyCode::PageDown
+                } else {
+                    KeyCode::PageUp
+                },
+                KeyModifiers::NONE,
+            ));
+        } else {
+            // 复合弹层只在真实阅读区接收滚轮，不能借道上下键改变旁边的列表或输入字段。
+            match self.mode {
+                Mode::Repo
+                    if !self
+                        .repo
+                        .as_ref()
+                        .is_some_and(|panel| panel.mouse_list().contains((x, y).into())) =>
+                {
+                    return Ok(())
+                }
+                Mode::Projects
+                    if !self
+                        .projects
+                        .as_ref()
+                        .is_some_and(|panel| panel.mouse_list().contains((x, y).into())) =>
+                {
+                    return Ok(())
+                }
+                Mode::Conflict => {
+                    let Some(panel) = self.conflict.as_mut() else {
+                        return Ok(());
+                    };
+                    let columns = panel.mouse_columns();
+                    if panel.scroll_at(x, y, if delta > 0 { 3 } else { -3 }) {
+                        return Ok(());
+                    }
+                    if !columns[0].contains((x, y).into()) {
+                        return Ok(());
+                    }
+                }
+                Mode::Log | Mode::Repo | Mode::Projects => {}
+                _ => return Ok(()),
+            }
+            for _ in 0..3 {
+                self.handle_key_inner(KeyEvent::new(
+                    if delta > 0 {
+                        KeyCode::Down
+                    } else {
+                        KeyCode::Up
+                    },
+                    KeyModifiers::NONE,
+                ))?;
+            }
+        }
+        Ok(())
+    }
+}

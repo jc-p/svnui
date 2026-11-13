@@ -223,8 +223,8 @@ pub struct UiConfig {
     pub theme: String,
     /// 启动时是否捕获鼠标。
     ///
-    /// 开了能拖滚动条，代价是**终端的文本选择复制失效** ——
-    /// diff 里复制路径是刚需，所以默认关。TUI 里按 `M` 可随时切换。
+    /// 默认启用点选、勾选和滚轮；关闭后可恢复终端原生文本拖选。
+    /// 文件树与预览中的 `M` 可切换，编辑框内普通字符仍作为正文。
     pub mouse: bool,
 
     /// 变更排序：`status`（按状态分组）/ `path`（按路径）/ `time`。
@@ -235,7 +235,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "catppuccin".to_string(),
-            mouse: false,
+            mouse: true,
             sort: "status".to_string(),
         }
     }
@@ -380,9 +380,9 @@ svn_path = ""
 # 修改后重新启动；NO_COLOR 环境变量优先。
 theme = "catppuccin"
 # 启动时是否捕获鼠标。
-# 开了能拖滚动条，代价是终端的文本选择复制失效 ——
-# diff 里复制路径是刚需，所以默认关。TUI 里按 M 可随时切换。
-mouse = false
+# 默认开启点选、勾选、滚轮；关闭后恢复终端拖选复制。
+# 文件树与预览中可用 M 切换；状态栏显示当前状态。
+mouse = true
 
 # 变更排序：status / path / time
 sort = "status"
@@ -552,7 +552,10 @@ mod tests {
         let c = Config::default();
         assert!(!c.llm.enabled, "LLM 默认必须关闭");
         assert!(!c.llm.send_diff, "diff 默认不能出网");
-        assert_eq!(c.ui.mouse, false, "鼠标默认关闭，否则复制失效");
+        assert!(
+            c.ui.mouse,
+            "新界面默认支持鼠标，显式 false 仍可恢复终端拖选"
+        );
         assert_eq!(c.log.page_size, 100);
         assert_eq!(c.ui.theme, "catppuccin");
     }

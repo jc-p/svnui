@@ -167,6 +167,36 @@ struct TreePresentation {
     style: TreeStyle,
     width: u16,
     show_guides: bool,
+    hit_columns: Vec<RowHitColumns>,
+}
+
+#[derive(Clone, Copy)]
+struct RowHitColumns {
+    arrow: usize,
+    checkbox: usize,
+    directory: bool,
+    checkable: bool,
+}
+
+#[derive(Clone)]
+struct RenderedTree {
+    content: Rect,
+    rows: Vec<(String, RowHitColumns)>,
+    revision: u64,
+}
+
+/// 命中区域与生成该行的缩进、目录压缩结果共享来源。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeHitPart {
+    Row,
+    Expand,
+    Check,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeHit {
+    pub path: String,
+    pub part: TreeHitPart,
 }
 
 pub struct Tree<D: EntryData> {
@@ -182,6 +212,7 @@ pub struct Tree<D: EntryData> {
     presentation: Option<TreePresentation>,
     checked: HashSet<String>,
     revision: u64,
+    rendered: Option<RenderedTree>,
 }
 
 impl<D: EntryData> Default for Tree<D> {
@@ -205,6 +236,7 @@ impl<D: EntryData> Tree<D> {
             search_loaded: false,
             search_incomplete: false,
             presentation: None,
+            rendered: None,
         }
     }
 
@@ -568,6 +600,7 @@ impl<D: EntryData> Tree<D> {
     }
 
     fn rebuild_visible(&mut self) {
+        self.rendered = None;
         self.presentation = None;
         self.visible.clear();
         self.compact_rows.clear();
@@ -920,7 +953,7 @@ impl<D: EntryData> Tree<D> {
         palette: TreeStyle,
         width: usize,
         show_guides: bool,
-    ) -> Vec<ListItem<'static>> {
+    ) -> (Vec<ListItem<'static>>, Vec<RowHitColumns>) {
         let counts = self.directory_counts();
         let rows: Vec<_> = self
             .visible
@@ -978,6 +1011,12 @@ impl<D: EntryData> Tree<D> {
                     + decoration.prefix.iter().map(Span::width).sum::<usize>()
                     + suffix.iter().map(Span::width).sum::<usize>();
                 let name = elide_label(&name, width.saturating_sub(fixed));
+                let hit_columns = RowHitColumns {
+                    arrow: SELECTION_MARKER.width() + indent.width(),
+                    checkbox: SELECTION_MARKER.width() + indent.width() + mark.width(),
+                    directory: node.is_dir,
+                    checkable: total > 0 || self.is_checkable(rel),
+                };
                 let mut spans = vec![
                     Span::styled(indent, palette.dim),
                     Span::styled(mark, palette.dim),
@@ -986,12 +1025,13 @@ impl<D: EntryData> Tree<D> {
                 spans.extend(decoration.prefix);
                 spans.push(Span::styled(name, decoration.label_style));
                 spans.extend(suffix);
-                ListItem::new(Line::from(spans))
+                (ListItem::new(Line::from(spans)), hit_columns)
             })
-            .collect()
+            .unzip()
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect, view: TreeView<'_>) {
+        self.rendered = None;
         let content_area = view.block.inner(area);
         let width = content_area.width;
         if self.presentation.as_ref().is_none_or(|cached| {
@@ -999,13 +1039,15 @@ impl<D: EntryData> Tree<D> {
                 || cached.width != width
                 || cached.show_guides != view.show_guides
         }) {
+            let (rows, hit_columns) = self.render_rows(
+                view.style,
+                usize::from(width).saturating_sub(SELECTION_MARKER.width()),
+                view.show_guides,
+            );
             self.presentation = Some(TreePresentation {
                 hidden_checked: self.hidden_checked_count(),
-                rows: self.render_rows(
-                    view.style,
-                    usize::from(width).saturating_sub(SELECTION_MARKER.width()),
-                    view.show_guides,
-                ),
+                rows,
+                hit_columns,
                 style: view.style,
                 width,
                 show_guides: view.show_guides,
@@ -1038,6 +1080,15 @@ impl<D: EntryData> Tree<D> {
         }
         *self.state.offset_mut() = offset;
         let end = (offset + height).min(presentation.rows.len());
+        self.rendered = Some(RenderedTree {
+            content: content_area,
+            rows: self.visible[offset..end]
+                .iter()
+                .cloned()
+                .zip(presentation.hit_columns[offset..end].iter().copied())
+                .collect(),
+            revision: self.revision,
+        });
         let items = presentation.rows[offset..end].iter().cloned();
         let mut viewport = ListState::default();
         viewport.select(selected.map(|index| index.saturating_sub(offset)));
@@ -1061,6 +1112,27 @@ impl<D: EntryData> Tree<D> {
 
     pub fn visible_paths(&self) -> &[String] {
         &self.visible
+    }
+
+    /// 只命中最近绘制的有效投影；状态失效后等待下一帧，不能用旧行号作用于新树。
+    pub fn hit_test(&self, x: u16, y: u16) -> Option<TreeHit> {
+        let rendered = self.rendered.as_ref()?;
+        if rendered.revision != self.revision || !rendered.content.contains((x, y).into()) {
+            return None;
+        }
+        let (path, columns) = rendered.rows.get(usize::from(y - rendered.content.y))?;
+        let x = usize::from(x - rendered.content.x);
+        let part = if columns.directory && (columns.arrow..columns.arrow + 2).contains(&x) {
+            TreeHitPart::Expand
+        } else if columns.checkable && (columns.checkbox..columns.checkbox + 3).contains(&x) {
+            TreeHitPart::Check
+        } else {
+            TreeHitPart::Row
+        };
+        Some(TreeHit {
+            path: path.clone(),
+            part,
+        })
     }
     pub fn node(&self, rel: &str) -> Option<&Node<D>> {
         self.nodes.get(rel)

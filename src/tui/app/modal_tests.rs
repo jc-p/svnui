@@ -228,16 +228,73 @@ fn modal_history_search_prompt_is_dimmed_outside_the_help_dialog() {
         text.contains("SEARCH_QUERY_MARK"),
         "帮助框外的搜索条应作为变暗的上下文保留"
     );
-    let query_x = (0..120)
-        .find(|&x| before[(x, 25)].symbol() == "S")
+    let query_y = (0..30)
+        .find(|&y| {
+            (0..120)
+                .map(|x| before[(x, y)].symbol())
+                .collect::<String>()
+                .contains("SEARCH_QUERY_MARK")
+        })
         .expect("基准搜索行必须包含查询正文");
-    let query = &after[(query_x, 25)];
+    let query_x = (0..120)
+        .find(|&x| before[(x, query_y)].symbol() == "S")
+        .expect("基准搜索行必须包含查询正文");
+    let query = &after[(query_x, query_y)];
     assert_eq!(query.symbol(), "S");
     assert!(
-        query.fg != before[(query_x, 25)].fg
+        query.fg != before[(query_x, query_y)].fg
             || query.modifier.contains(ratatui::style::Modifier::DIM),
         "搜索条应处于变暗的背景层"
     );
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；通知避让使用临时工作副本，不执行冲突解决"]
+fn notice_summary_preserves_active_dialog_and_details_remain_accessible() {
+    use crate::tui::panels::conflict::{ConflictItem, ConflictPanel};
+    for (width, height) in [(180, 42), (110, 30), (64, 30)] {
+        for mode in [Mode::Log, Mode::Conflict] {
+            let (_temp, mut app) = fixture();
+            if mode == Mode::Log {
+                app.logpanel = Some(log_panel());
+            } else {
+                let path = app.root.join("base-file.txt");
+                let mut panel = ConflictPanel::new(vec![ConflictItem {
+                    path: path.clone(),
+                    tree: false,
+                }]);
+                assert!(panel.set_versions(
+                    &path,
+                    "ours".into(),
+                    "theirs".into(),
+                    "working".into()
+                ));
+                app.conflict = Some(panel);
+            }
+            app.mode = mode;
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let base = capture(&mut app, &mut terminal);
+            let dialog = app.mouse.dialog.expect("当前弹框应登记实际范围");
+            app.notice = Some(Notice::info("SUMMARY_MUST_NOT_COVER_DIALOG"));
+            let actual = capture(&mut app, &mut terminal);
+            for y in dialog.y..dialog.bottom() {
+                for x in dialog.x..dialog.right() {
+                    assert_eq!(
+                        actual[(x, y)],
+                        base[(x, y)],
+                        "{mode:?} {width}×{height} 通知覆盖弹框：({x}, {y})"
+                    );
+                }
+            }
+            assert_eq!(
+                app.notice_panel.as_ref().unwrap().message(),
+                "SUMMARY_MUST_NOT_COVER_DIALOG"
+            );
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+                .unwrap();
+            assert!(app.show_notice, "摘要无法显示时也必须能打开通知全文");
+        }
+    }
 }
 
 #[test]
@@ -281,7 +338,10 @@ fn modal_topmost_help_dims_background_once_and_keeps_its_body_opaque() {
             }
         }
         let expected = reference
-            .draw(|frame| app.help_panel.render(frame, popup))
+            .draw(|frame| {
+                app.help_panel.render(frame, popup);
+                theme::close_button(frame, popup);
+            })
             .unwrap()
             .buffer
             .clone();
@@ -337,6 +397,7 @@ fn modal_backdrop_preserves_text_without_dimming_the_current_dialog() {
         .draw(|frame| {
             theme::clear(frame, frame.area());
             expected_panel.render(frame, dialog);
+            theme::close_button(frame, dialog);
         })
         .unwrap()
         .buffer
@@ -348,7 +409,7 @@ fn modal_backdrop_preserves_text_without_dimming_the_current_dialog() {
             let cell = &actual[(x, y)];
             if dialog.contains((x, y).into()) {
                 assert_eq!(cell, &expected[(x, y)], "弹框前景不应被遮罩改变：{x},{y}");
-            } else if y > 0 && y < area.height - 3 {
+            } else if y > 0 && y < area.height - 1 {
                 assert_eq!(
                     cell.symbol(),
                     baseline[(x, y)].symbol(),
@@ -410,4 +471,67 @@ fn modal_backdrop_preserves_the_current_history_detail_focus() {
     assert_eq!(app.mode, Mode::Log, "遮罩绘制和缩窗不能把详情焦点丢回列表");
     app.handle_key(key(KeyCode::Esc)).unwrap();
     assert_eq!(app.mode, Mode::Browse);
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；工作台草稿与自定义键位只使用临时本地仓库"]
+fn on_demand_commit_keeps_draft_and_uses_configured_keys() {
+    let (_temp, mut app) = fixture();
+    run("svn", &["add", "base-file.txt"], &app.root);
+    let svn = Svn::discover(&app.root, Duration::from_secs(5), false).unwrap();
+    app = App::new(svn).unwrap();
+    app.refresh_watch = None;
+    app.preview_worker.cancel();
+    app.notice = None;
+    app.notice_panel = None;
+    let draft = "manual draft\nsecond line";
+    app.commit_drafts.insert(app.svn.root.clone(), draft.into());
+    let raw: toml::Value = "\"browse.commit\" = [\"F2\"]\n\"browse.projects\" = [\"F6\"]"
+        .parse()
+        .unwrap();
+    let (keymap, errors) = super::super::keymap::KeyMap::from_config(Some(&raw));
+    assert!(errors.is_empty(), "{errors:?}");
+    app.keymap = keymap;
+    let text = screen(&mut app, 180, 36);
+    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(!compact.contains("说明预览·只读"));
+    assert!(!compact.contains("manualdraft"));
+    assert!(compact.contains("F2提交"));
+    assert!(compact.contains("草稿"));
+    assert!(app.commit.is_none(), "浏览界面不能隐式创建提交编辑器");
+    assert_eq!(
+        app.commit_drafts.get(&app.svn.root).map(String::as_str),
+        Some(draft)
+    );
+    assert_eq!(app.tree.checked_count(), 0, "绘制预览不能自动勾选文件");
+    app.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)).unwrap();
+    assert_eq!(app.mode, Mode::Commit);
+    assert_eq!(app.commit.as_ref().unwrap().message(), draft);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    screen(&mut app, 110, 24);
+    assert_eq!(
+        app.commit_drafts.get(&app.svn.root).map(String::as_str),
+        Some(draft)
+    );
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；窄屏单栏键盘切换只使用临时本地仓库"]
+fn workbench_compact_tab_switches_one_visible_pane_and_escape_returns_to_tree() {
+    let (_temp, mut app) = fixture();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let tree = screen(&mut app, 64, 22);
+    assert!(!tree.contains(PREVIEW_MARK));
+    assert!(!app.preview_visible);
+    app.handle_key(key(KeyCode::Tab)).unwrap();
+    let preview = screen(&mut app, 64, 22);
+    assert!(preview.contains(PREVIEW_MARK));
+    assert!(app.preview_visible && app.preview_focused);
+    app.handle_key(key(KeyCode::Esc)).unwrap();
+    let tree = screen(&mut app, 64, 22);
+    assert!(!tree.contains(PREVIEW_MARK));
+    assert_eq!(app.mode, Mode::Browse);
+    assert!(!app.preview_focused);
+    screen(&mut app, 180, 36);
+    assert!(app.preview_visible, "恢复宽屏后两栏都应可见");
 }

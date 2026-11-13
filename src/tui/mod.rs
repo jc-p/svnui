@@ -4,6 +4,7 @@
 //! 恢复终端状态（包括 panic）。
 
 pub mod app;
+mod icons;
 mod image_support;
 mod keymap;
 pub mod panels;
@@ -30,11 +31,7 @@ use crossterm::terminal::{
 // 后果：在提交框里 Cmd+V 粘贴 → 收到 Esc → 弹框被当成"取消"关掉，
 // 刚写的东西全丢。开了之后整段粘贴作为一个 Paste 事件投递。
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-// 鼠标滚轮。开着它，滚轮才能滚预览（触控板横滑也能横向滚）。
-//
-// ⚠️ 代价：终端不再处理鼠标，文本选中复制会失效。
-//    所以给了 M 键随时关掉，关掉后终端恢复正常选择行为。
-//    （iTerm2 / Apple Terminal 里按住 Option 拖拽可以临时绕过，不用切。）
+// 启用鼠标后由应用处理点选、滚轮与拖动；M 或状态栏关闭后恢复终端文本拖选。
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -144,11 +141,16 @@ fn apply_terminal_mode(mode: TerminalMode, enabled: bool) -> io::Result<()> {
         (TerminalMode::Alternate, false) => execute!(stdout, LeaveAlternateScreen),
         (TerminalMode::Paste, true) => execute!(stdout, EnableBracketedPaste),
         (TerminalMode::Paste, false) => execute!(stdout, DisableBracketedPaste),
-        (TerminalMode::Mouse, true) => execute!(stdout, EnableMouseCapture),
+        (TerminalMode::Mouse, true) => enable_pointer_events(&mut stdout),
         (TerminalMode::Mouse, false) => execute!(stdout, DisableMouseCapture),
         (TerminalMode::HiddenCursor, true) => execute!(stdout, crossterm::cursor::Hide),
         (TerminalMode::HiddenCursor, false) => execute!(stdout, crossterm::cursor::Show),
     }
+}
+
+/// 图标栏需要悬停说明，保留无按键移动与 SGR 坐标；事件循环有界排空移动事件。
+fn enable_pointer_events(output: &mut impl io::Write) -> io::Result<()> {
+    execute!(output, EnableMouseCapture)
 }
 
 /// 首次改变终端前建立保障；Terminal::new 失败时也能清理。
@@ -168,7 +170,7 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter(state: Arc<TerminalState>) -> io::Result<Self> {
         let modes = TerminalModes(state);
-        // 鼠标默认关闭以便选择复制，M 键开启后单独记录。
+        // 先建立终端恢复保障，App 构造后在第一帧前同步配置中的捕获状态。
         modes.0.enter_with(false, &mut apply_terminal_mode)?;
         let term = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         Ok(Self { term, modes })
@@ -386,7 +388,8 @@ fn run_session(svn: Svn, repo_url: Option<&str>, state: Arc<TerminalState>) -> R
                         app.handle_mouse(m);
                     }
                     Event::Resize(..) => {
-                        // 什么都不做：下一帧 draw 会自动用新尺寸
+                        // 队列中可能紧跟鼠标事件；下一帧绘制前不能使用旧坐标。
+                        app.invalidate_mouse_layout();
                     }
                     _ => {}
                 }
@@ -409,6 +412,18 @@ mod terminal_tests {
     use super::{TerminalMode::*, *};
 
     const ENTER: [TerminalMode; 5] = [Raw, Alternate, Paste, Mouse, HiddenCursor];
+
+    #[test]
+    fn mouse_capture_supports_hover_and_sgr_coordinates() {
+        let mut output = Vec::new();
+        enable_pointer_events(&mut output).unwrap();
+        let ansi = String::from_utf8(output).unwrap();
+        assert!(ansi.contains("\x1b[?1006h"), "保留 SGR 鼠标坐标协议");
+        assert!(
+            ansi.contains("\x1b[?1003h"),
+            "图标栏悬停需要无按键移动上报"
+        );
+    }
 
     #[test]
     fn every_initialization_failure_cleans_attempted_modes_in_reverse_order() {

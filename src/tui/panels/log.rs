@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use crate::domain::{LogEntry, LogPath};
-use crate::tui::theme;
+use crate::tui::{icons, theme};
 use crate::tui::keymap::{Context, KeyMap};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
@@ -58,6 +58,9 @@ pub struct LogPanel {
     detail_lines: Vec<Line<'static>>,
     detail_width: usize,
     detail_dirty: bool,
+    mouse_columns: [Rect; 2],
+    /// ListState 的偏移仍按提交计数，指针纵坐标按当前节点行数换算。
+    timeline_row_height: usize,
 }
 
 impl LogPanel {
@@ -93,6 +96,8 @@ impl LogPanel {
             detail_lines: Vec::new(),
             detail_width: 0,
             detail_dirty: true,
+            mouse_columns: [Rect::default(); 2],
+            timeline_row_height: 1,
         }
     }
 
@@ -401,6 +406,40 @@ impl LogPanel {
         self.detail_focused
     }
 
+    pub(crate) fn mouse_columns(&self) -> [Rect; 2] {
+        self.mouse_columns
+    }
+
+    /// 使用实际分栏识别指针位置；滚轮不能在详情区误切换历史版本。
+    pub(crate) fn mouse_focus(&mut self, x: u16, y: u16, select: bool) {
+        let columns = self.mouse_columns();
+        if columns[0].contains((x, y).into()) {
+            self.detail_focused = false;
+            let content = columns[0].inner(ratatui::layout::Margin::new(1, 1));
+            if select && content.contains((x, y).into()) {
+                let row = usize::from(y - content.y);
+                // 时间线只绘制完整节点，底部不足一个节点的余量不能命中下一提交。
+                if row / self.timeline_row_height
+                    >= content.height as usize / self.timeline_row_height
+                {
+                    return;
+                }
+                let index = self.state.offset() + row / self.timeline_row_height;
+                if index < self.visible.len() && self.state.selected() != Some(index) {
+                    self.state.select(Some(index));
+                    self.on_selection_changed();
+                }
+            }
+        } else if columns[1].contains((x, y).into()) && !self.detail_focused {
+            self.detail_focused = true;
+            self.ensure_detail();
+            if self.detail_cursor.is_none() {
+                self.detail_cursor = self.detail_paths_start;
+                self.reveal_detail_cursor();
+            }
+        }
+    }
+
     fn clamp_detail_scroll(&mut self) {
         self.detail_scroll = self.detail_scroll.min(
             self.detail_lines
@@ -433,10 +472,15 @@ impl LogPanel {
         self.detail_paths_start = None;
         if let Some((entry, date)) = selected {
             lines.push(Line::from(Span::styled(
-                format!(" {}    {}", date, entry.author),
+                format!(" 作者  {}", entry.author),
+                theme::Theme::author(),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(" 时间  {date}"),
                 theme::Theme::dim(),
             )));
             lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(" 提交说明", theme::Theme::props())));
             lines.extend(entry.msg.lines().map(|line| Line::from(format!(" {line}"))));
             lines.push(Line::from(""));
             match &self.detail {
@@ -553,167 +597,306 @@ impl LogPanel {
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear_popup(f, area);
         self.ensure_detail();
-        let context = if self.detail_focused { Context::LogDetails } else { Context::Log };
-        let label = |id: &str| bindings.label_in(id, context).split(" / ").next().unwrap_or("未绑定").to_string();
-
-        // 左栏固定 28 列：内容就是 "2026-05-12 pengjiecheng"，定宽，
-        // 用百分比的话终端一宽就多余、一窄又挤。
-        //   - 10 日期 + 1 空格 + 12 作者 = 23
-        //   - +2 边框 + 1 滚动条 + 2 余量 = 28
-        //
-        // 作者给 12 是因为常见账号名就是这么长（`pengjiecheng`），
-        // 之前 8 会截成 `pengjie...` —— 同一批人就分不清谁是谁了。
-        //
-        // 终端太窄时退回百分比：固定 28 列会把右栏挤没了，
-        // 宁可左栏跟着缩。
-        let left_w = if area.width >= 78 {
-            28
+        let context = if self.detail_focused {
+            Context::LogDetails
         } else {
-            (area.width / 3).max(16)
+            Context::Log
         };
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(left_w), Constraint::Min(20)])
+        let label = |id: &str| {
+            bindings
+                .label_in(id, context)
+                .split(" / ")
+                .next()
+                .unwrap_or("未绑定")
+                .to_string()
+        };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Min(0),
+                Constraint::Length(1),
+            ])
             .split(area);
 
-        // ── 左：提交列表
+        let scope = self.path.as_deref().unwrap_or("整个工作副本");
+        let search = self.filter.as_ref().or(self.server_search.as_ref());
+        let scope = match search {
+            Some(query) => format!(" {scope} · 搜索：{query}"),
+            None => format!(" {scope}"),
+        };
+        let mark = self
+            .mark
+            .map(|rev| format!(" · 基准 r{rev} · {} 对比 ", label("history.compare")))
+            .unwrap_or_default();
+        // 外层鼠标关闭按钮位于第一行右侧，长范围/搜索词不能占用其位置。
+        let header = Rect {
+            width: rows[0].width.saturating_sub(if area.width >= 8 && area.height >= 3 { 5 } else { 0 }),
+            ..rows[0]
+        };
+        let mark_width = theme::display_width(&mark);
+        let scope_width = (header.width as usize).saturating_sub(mark_width);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(theme::fit(&scope, scope_width), theme::Theme::dim()),
+                Span::styled(
+                    theme::fit(&mark, header.width as usize),
+                    theme::Theme::caution(),
+                ),
+            ])),
+            header,
+        );
+
+        // 详情与路径继续共用同一条阅读游标；窄屏用原有 Tab 在两栏间切换。
+        let single_pane = area.width < 72;
+        let cols = if single_pane {
+            if self.detail_focused {
+                [Rect::default(), rows[1]]
+            } else {
+                [rows[1], Rect::default()]
+            }
+        } else {
+            let left_width = if area.width >= 100 {
+                (area.width / 3).clamp(32, 48)
+            } else {
+                26
+            };
+            let split = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(left_width), Constraint::Min(0)])
+                .split(rows[1]);
+            [split[0], split[1]]
+        };
+        self.mouse_columns = cols;
+        self.timeline_row_height = if !single_pane && area.width >= 100 && rows[1].height >= 12 {
+            3
+        } else {
+            1
+        };
+
         let items: Vec<ListItem> = self
             .visible
             .iter()
-            .filter_map(|&i| self.entries.get(i).map(|entry| (entry, &self.display_dates[i])))
-            .map(|(e, date)| {
-                // 只显示 日期 + 提交人。
-                //
-                // message 已移到右上块完整显示 —— 列表里塞它也放不下几个字，
-                // 而右栏按上下分块后有整块空间，多行都能看完。
-                // 这里只剩两列定宽内容，所以左栏可以用**固定宽度**（见下）。
-                ListItem::new(Line::from(vec![
-                    // 日期用白色，不能用 dim()：
-                    // 高亮行是 bg(DarkGray)，dim 的前景色也是 DarkGray，
-                    // 深灰叠深灰 = 选中行上日期直接消失。
-                    Span::styled(
-                        date.get(..10).unwrap_or(date).to_string(),
-                        theme::Theme::body(),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        format!("{:<12}", truncate(&e.author, 12)),
-                        theme::Theme::author(),
-                    ),
-                ]))
-            })
+            .map(|&index| self.timeline_item(index, cols[0].width.saturating_sub(2) as usize))
             .collect();
-
-        let scope = self.path.as_deref().unwrap_or("整个工作副本");
-        let title = match (&self.filter, &self.server_search) {
-            (Some(f), _) => format!(" 提交历史（搜索：{}，{} 条）", f, self.visible.len()),
-            (None, Some(kw)) => {
-                format!(" 提交历史（搜索：{}，{} 条）", kw, self.entries.len())
-            }
-            (None, None) => format!(" 提交历史（{} 条）", self.entries.len()),
-        };
-        // 基准版本要看得见：不然按 D 时用户不知道自己在跟谁比。
-        let title = match self.mark {
-            Some(m) => format!("{title} · 基准 r{m}，按 {} 与当前版本对比", label("history.compare")),
-            None => title,
-        };
-        let revert_hint = if self.path.is_some() {
-            String::new()
-        } else {
-            format!(" | {} 回退到此版本", label("history.revert"))
-        };
-        // 路径和操作提示放在宽详情栏，避免被固定 28 列的列表截断。
-        let shortcuts = if self.detail_focused {
-            format!(" {} 文件 diff · {}/{} 选择/滚动 · {}/{} 翻页 · {}/{} 首尾 · {}/{} 横移 · {}/Esc 返回列表 ",
-                label("navigation.open"),
-                label("navigation.up"), label("navigation.down"), label("navigation.page_up"), label("navigation.page_down"),
-                label("navigation.home"), label("navigation.end"), label("navigation.left"), label("navigation.right"),
-                label("navigation.focus_next"))
-        } else {
-            format!(" {} 详情 | {}/{} 选版本 | {} 改动 | {} 基准 | {} 对比{revert_hint} | {} 刷新 | {} 搜索 | {} 更早 | Esc 返回 ",
-                label("navigation.focus_next"), label("navigation.up"), label("navigation.down"), label("navigation.open"),
-                label("history.mark"), label("history.compare"), label("refresh"), label("search"), label("history.more"))
-        };
-        let list_block = theme::block()
+        let mut list_block = theme::block()
             .borders(Borders::ALL)
-            .title(theme::focus_title(title, !self.detail_focused))
+            .title(theme::focus_title(
+                format!("{} 提交历史", icons::HISTORY),
+                !self.detail_focused,
+            ))
             .border_style(if self.detail_focused {
                 theme::Theme::border()
             } else {
                 theme::Theme::border_active()
             });
-
-        let list = List::new(items)
-            .block(list_block)
-            .highlight_style(theme::Theme::selected());
-
-        f.render_stateful_widget(list, cols[0], &mut self.state);
-
-        // 滚动条：不加的话长列表根本看不出有多少条
-        if self.visible.len() as u16 > cols[0].height.saturating_sub(2) {
-            let mut sb = ScrollbarState::new(self.visible.len())
+        if cols[0].width >= 28 {
+            list_block = list_block.title_top(
+                Line::from(Span::styled(
+                    format!(" {} 条 ", self.visible.len()),
+                    theme::Theme::dim(),
+                ))
+                .alignment(Alignment::Right),
+            );
+        }
+        let list_inner = list_block.inner(cols[0]);
+        f.render_stateful_widget(
+            List::new(items)
+                .block(list_block)
+                .highlight_style(theme::Theme::selected()),
+            cols[0],
+            &mut self.state,
+        );
+        if self.visible.len().saturating_mul(self.timeline_row_height) > list_inner.height as usize
+        {
+            let mut scrollbar = ScrollbarState::new(self.visible.len())
                 .position(self.state.selected().unwrap_or(0));
             f.render_stateful_widget(
                 theme::scrollbar(ScrollbarOrientation::VerticalRight),
                 cols[0],
-                &mut sb,
+                &mut scrollbar,
             );
         }
 
-        // ── 右：选中版本的详情
-        // 搜不到时明确提示，别让人以为界面坏了
-        if self.visible.is_empty() {
-            let block = theme::block()
-                .borders(Borders::ALL)
-                .title(theme::focus_title(
-                    format!("{scope} · 提交历史"),
-                    self.detail_focused,
-                ))
-                .title_bottom(Line::from(shortcuts).alignment(Alignment::Right))
-                .border_style(if self.detail_focused {
-                    theme::Theme::border_active()
-                } else {
-                    theme::Theme::border()
-                });
-            let inner = block.inner(cols[1]);
-            f.render_widget(block, cols[1]);
-            f.render_widget(
-                theme::empty_state("没有匹配的提交", &["按 / 换个关键词；按 R 刷新"]),
-                inner,
-            );
-            return;
-        }
-
-        // ── 右栏内容：本地信息立即渲染，联网部分作为补充
-        //
-        // 之前右栏只有"改动文件"，必须等 `svn log -r N -v` 回来才有内容，
-        // 移动光标时一路白屏 —— 大仓库上就是"卡"。
-        // 现在改成：author / 日期 / 完整 message 全部来自**本地已有数据**，
-        // 选中即出，零延迟；改动文件异步加载完再追加到下面。
-        let sel = self
-            .state
-            .selected()
-            .and_then(|i| self.visible.get(i))
-            .and_then(|&i| self.entries.get(i));
-
-        // 版本号移到标题：左列不显示了，但看详情时要能看到是哪个版本
-        let title = match sel {
-            Some(e) => format!(" {scope} · r{} · {} ", e.revision, truncate(&e.author, 12)),
-            None => format!(" {scope} · 详情 "),
-        };
+        let title = self
+            .selected_rev()
+            .map(|rev| format!(" r{rev} · 提交详情 "))
+            .unwrap_or_else(|| " 提交详情 ".into());
         let block = theme::block()
             .borders(Borders::ALL)
             .title(theme::focus_title(title, self.detail_focused))
-            .title_bottom(Line::from(shortcuts).alignment(Alignment::Right))
             .border_style(if self.detail_focused {
                 theme::Theme::border_active()
             } else {
                 theme::Theme::border()
             });
-
         let inner = block.inner(cols[1]);
         f.render_widget(block, cols[1]);
-        self.render_detail(f, inner);
+        if self.visible.is_empty() {
+            let hint = format!("{} 搜索 · {} 刷新", label("search"), label("refresh"));
+            let empty_area = if single_pane && !self.detail_focused {
+                list_inner
+            } else {
+                inner
+            };
+            f.render_widget(theme::empty_state("没有匹配的提交", &[&hint]), empty_area);
+        } else if cols[1].width > 0 && cols[1].height > 0 {
+            self.render_detail(f, inner);
+        }
+
+        let revert_hint = if self.path.is_none() {
+            format!(" | {} 回退到此版本", label("history.revert"))
+        } else {
+            String::new()
+        };
+        let full = if self.detail_focused {
+            format!(" {} 文件 diff · {}/{} 选择/滚动 · {}/{} 翻页 · {}/{} 首尾 · {}/{} 横移 · {}/Esc 返回列表 ",
+                label("navigation.open"), label("navigation.up"), label("navigation.down"),
+                label("navigation.page_up"), label("navigation.page_down"),
+                label("navigation.home"), label("navigation.end"),
+                label("navigation.left"), label("navigation.right"), label("navigation.focus_next"))
+        } else {
+            format!(" {} 详情 | {}/{} 选版本 | {} 改动 | {} 基准 | {} 对比{revert_hint} | {} 刷新 | {} 搜索 | {} 更早 | Esc 返回 ",
+                label("navigation.focus_next"), label("navigation.up"), label("navigation.down"),
+                label("navigation.open"), label("history.mark"), label("history.compare"),
+                label("refresh"), label("search"), label("history.more"))
+        };
+        let compact = if self.detail_focused {
+            format!(
+                " {} 文件 diff · {}/{} 横移 · Esc 返回列表 ",
+                label("navigation.open"),
+                label("navigation.left"),
+                label("navigation.right")
+            )
+        } else {
+            format!(
+                " {} 改动 · {} 详情 · {} 基准 · {} 对比 · Esc 返回 ",
+                label("navigation.open"),
+                label("navigation.focus_next"),
+                label("history.mark"),
+                label("history.compare")
+            )
+        };
+        let minimal = if self.detail_focused {
+            " Esc 返回列表 ".to_owned()
+        } else {
+            format!(" {} 详情 · Esc 返回 ", label("navigation.focus_next"))
+        };
+        let hints = [full, compact, minimal]
+            .into_iter()
+            .find(|hint| theme::display_width(hint) <= rows[2].width as usize)
+            .unwrap_or_default();
+        f.render_widget(Paragraph::new(hints).style(theme::Theme::dim()), rows[2]);
+    }
+
+    /// 可见节点只使用已有元数据；选中背景与基准标记表达不同状态。
+    fn timeline_item(&self, index: usize, width: usize) -> ListItem<'static> {
+        let entry = &self.entries[index];
+        let marked = self.mark == Some(entry.revision);
+        let selected = self.selected_rev() == Some(entry.revision);
+        let marker = if marked {
+            "◆"
+        } else if selected {
+            "●"
+        } else {
+            "○"
+        };
+        let marker_style = if marked {
+            theme::Theme::caution()
+        } else {
+            theme::Theme::hotkey()
+        };
+        let day = self.display_dates[index]
+            .get(..10)
+            .unwrap_or(&self.display_dates[index]);
+        if self.timeline_row_height == 3 {
+            let suffix = if marked { " · 基准" } else { "" };
+            let day = theme::fit(day, width.saturating_sub(5));
+            let author_width = width.saturating_sub(theme::display_width(&day) + 5);
+            return ListItem::new(vec![
+                Line::from(Span::styled(
+                    theme::fit(&format!("{marker} r{}{suffix}", entry.revision), width),
+                    marker_style,
+                )),
+                Line::from(vec![
+                    Span::styled("│ ", theme::Theme::dim()),
+                    Span::styled(
+                        theme::fit(&entry.author, author_width),
+                        theme::Theme::author(),
+                    ),
+                    Span::styled(format!(" · {day}"), theme::Theme::dim()),
+                ]),
+                Line::from(Span::styled(
+                    theme::fit(&format!("│ {}", entry.subject()), width),
+                    theme::Theme::body(),
+                )),
+            ]);
+        }
+        let revision = theme::fit(&format!("{marker} r{} ", entry.revision), width);
+        let remaining = width.saturating_sub(theme::display_width(&revision));
+        let mut spans = vec![Span::styled(revision, marker_style)];
+        if width >= 48 {
+            let day = theme::fit(day, 10);
+            let author_width = remaining
+                .saturating_sub(theme::display_width(&day) + 3)
+                .min(16);
+            spans.push(Span::styled(
+                theme::fit(&entry.author, author_width),
+                theme::Theme::author(),
+            ));
+            spans.push(Span::styled(format!(" · {day}"), theme::Theme::dim()));
+            let used: usize = spans.iter().map(Span::width).sum();
+            spans.push(Span::styled(
+                theme::fit(
+                    &format!(" · {}", entry.subject()),
+                    width.saturating_sub(used),
+                ),
+                theme::Theme::body(),
+            ));
+        } else {
+            spans.push(Span::styled(
+                theme::fit(&entry.author, remaining),
+                theme::Theme::author(),
+            ));
+        }
+        ListItem::new(Line::from(spans))
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn pointer_focus_keeps_detail_reading_separate_from_revision_selection() {
+        let entry = |revision| LogEntry {
+            revision,
+            author: "test".into(),
+            date: String::new(),
+            msg: "detail line\n".repeat(40),
+            paths: Vec::new(),
+        };
+        let mut panel = LogPanel::new(vec![entry(2), entry(1)]);
+        panel.set_detail(2, Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| panel.render(frame, frame.area()))
+            .unwrap();
+        let right = panel.mouse_columns[1];
+        panel.mouse_focus(right.x + 2, right.y + 2, false);
+        assert!(panel.detail_focused());
+        assert!(panel.handle_reading_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert_eq!(panel.selected_rev(), Some(2));
+        let left = panel.mouse_columns[0];
+        panel.mouse_focus(
+            left.x + 2,
+            left.y + 1 + panel.timeline_row_height as u16,
+            true,
+        );
+        assert!(!panel.detail_focused());
+        assert_eq!(panel.selected_rev(), Some(1));
+        assert_eq!(panel.need_detail(), Some(1));
     }
 }
 
@@ -792,17 +975,6 @@ fn format_log_timestamp(timestamp: OffsetDateTime) -> String {
         timestamp.second(),
         offset,
     )
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.to_string()
-    } else {
-        format!(
-            "{}…",
-            s.chars().take(n.saturating_sub(1)).collect::<String>()
-        )
-    }
 }
 
 #[cfg(test)]
@@ -1121,5 +1293,119 @@ mod tests {
         assert_eq!(panel.mark(), Some(12));
         assert!(!panel.toggle_mark(12), "同一个版本再按一次 = 取消");
         assert_eq!(panel.mark(), None);
+    }
+
+    #[test]
+    fn wide_timeline_shows_real_revisions_subjects_and_independent_mark_state() {
+        let mut first = entry(1234);
+        first.author = "很长的中文作者名称和后缀@example.test".into();
+        first.msg = "feat: 历史时间线\n完整第二行说明 END_OF_MESSAGE".into();
+        let author = first.author.clone();
+        let message = first.msg.clone();
+        let mut second = entry(1233);
+        second.msg = "fix: 返回位置".into();
+        let mut panel = LogPanel::new(vec![first, second]);
+        panel.toggle_mark(1233);
+        panel.set_detail(1234, vec![LogPath::new('M', "/trunk/真实改动.sql")]);
+        let buffer = draw(&mut panel, 180, 24);
+        let list = panel.mouse_columns()[0];
+        let timeline: String = (list.y..list.bottom())
+            .flat_map(|y| (list.x..list.right()).map(move |x| (x, y)))
+            .flat_map(|point| buffer[point].symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        for expected in [
+            "●r1234",
+            "◆r1233·基准",
+            "feat:历史时间线",
+            "fix:返回位置",
+            "2026-01-01",
+        ] {
+            assert!(
+                timeline.contains(expected),
+                "时间线中缺少 {expected}：{timeline}"
+            );
+        }
+        let detail = panel
+            .detail_lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(detail.contains(&author));
+        assert!(detail.contains("完整第二行说明 END_OF_MESSAGE"));
+        assert!(detail.contains("/trunk/真实改动.sql"));
+        assert_eq!(panel.entries[0].msg, message);
+        assert_eq!(panel.selected_rev(), Some(1234));
+        assert_eq!(panel.mark(), Some(1233));
+        assert!(text(&buffer).contains("基准r1233"));
+        let path = "很长的查询目录/".repeat(30);
+        panel.set_path(Some(path.clone()));
+        let buffer = draw(&mut panel, 180, 24);
+        assert!((175..180).all(|x| buffer[(x, 0)].symbol() == " "));
+        assert_eq!(panel.path.as_deref(), Some(path.as_str()));
+    }
+
+    #[test]
+    fn timeline_pointer_uses_nodes_after_scroll_and_ignores_unpainted_remainder() {
+        let mut panel = LogPanel::new((71..=100).rev().map(entry).collect());
+        let buffer = draw(&mut panel, 180, 20);
+        let list = panel.mouse_columns()[0];
+        let inner = list.inner(ratatui::layout::Margin::new(1, 1));
+        assert_eq!(panel.timeline_row_height, 3);
+        let remainder_y = inner.bottom() - 1;
+        assert_eq!(buffer[(inner.x, remainder_y)].symbol(), " ");
+        panel.mouse_focus(inner.x, remainder_y, true);
+        assert_eq!(panel.selected_rev(), Some(100));
+
+        panel.state.select(Some(20));
+        panel.on_selection_changed();
+        draw(&mut panel, 180, 20);
+        let offset = panel.state.offset();
+        assert!(offset > 0);
+        for line in 0..3 {
+            panel.mouse_focus(inner.x, inner.y + line, true);
+            assert_eq!(panel.state.selected(), Some(offset));
+            assert_eq!(panel.selected_rev(), Some(100 - offset as u64));
+        }
+    }
+
+    #[test]
+    fn narrow_history_uses_full_width_and_keeps_path_selection_when_switching_panes() {
+        let mut panel = long_history();
+        let list = text(&draw(&mut panel, 60, 18));
+        assert!(list.contains("r10"));
+        assert!(list.contains("Tab详情") && list.contains("Esc返回"));
+        assert_eq!(panel.mouse_columns()[0].width, 60);
+        assert_eq!(panel.mouse_columns()[1], Rect::default());
+        panel.handle_reading_key(key(KeyCode::Tab));
+        draw(&mut panel, 60, 18);
+        panel.handle_reading_key(key(KeyCode::Down));
+        let selected = panel.selected_path().unwrap().clone();
+        let position = (
+            panel.detail_cursor,
+            panel.detail_scroll,
+            panel.detail_h_scroll,
+        );
+        assert_eq!(panel.mouse_columns()[1].width, 60);
+        panel.handle_reading_key(key(KeyCode::Esc));
+        draw(&mut panel, 60, 18);
+        panel.handle_reading_key(key(KeyCode::Tab));
+        draw(&mut panel, 60, 18);
+        assert_eq!(panel.selected_path().unwrap().path, selected.path);
+        assert_eq!(
+            (
+                panel.detail_cursor,
+                panel.detail_scroll,
+                panel.detail_h_scroll
+            ),
+            position
+        );
+        assert_eq!(panel.selected_rev(), Some(10));
+        for width in [0, 1, 12, 30] {
+            for height in [0, 1, 3, 8] {
+                draw(&mut panel, width, height);
+            }
+        }
     }
 }

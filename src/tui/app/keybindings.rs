@@ -8,7 +8,7 @@ use ratatui::{
 };
 
 use super::{theme, App, HelpPanel, Mode};
-use crate::tui::keymap::{Context, Resolution};
+use crate::tui::keymap::{Action, Context, Resolution};
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
@@ -28,26 +28,9 @@ impl App {
                 | Context::PreviewSearch
         );
         match self.keymap.resolve(context, key, text_input) {
-            Resolution::Action(action) => match action.id() {
-                "global.help" => {
-                    if self.show_help {
-                        self.show_help = false;
-                    } else {
-                        self.show_notice = false;
-                        self.help_panel = HelpPanel::with_bindings(&self.keymap);
-                        self.show_help = true;
-                    }
-                    Ok(())
-                }
-                "global.notice" => {
-                    self.show_help = false;
-                    self.show_notice = !self.show_notice && self.notice_panel.is_some();
-                    Ok(())
-                }
-                _ => self.handle_key_inner(action.canonical_key(context)),
-            },
+            Resolution::Action(action) => self.dispatch_action(action),
             // 旧分支中部分单键只检查 Char，不检查 Alt/Ctrl；未绑定的修饰变体
-            // 不能借道成为删除/撤销。已解析动作不受此限制，文本编辑保留原快捷键。
+            // 不能借道成为删除/撤销。文本编辑保留原快捷键。
             Resolution::Pass
                 if !text_input
                     && matches!(key.code, KeyCode::Char(_))
@@ -59,6 +42,34 @@ impl App {
             }
             Resolution::Pass => self.handle_key_inner(key),
             Resolution::Pending | Resolution::Consumed => Ok(()),
+        }
+    }
+
+    /// 鼠标与按键在解析之后共用动作入口，不把鼠标重新解释成用户自定义按键。
+    pub(super) fn dispatch_action(&mut self, action: Action) -> crate::domain::Result<()> {
+        let context = self.key_context();
+        self.keymap.cancel_pending();
+        match action.id() {
+            "global.help" => {
+                if self.show_help {
+                    self.show_help = false;
+                } else {
+                    self.show_notice = false;
+                    self.help_panel = HelpPanel::with_bindings(&self.keymap);
+                    self.show_help = true;
+                }
+                Ok(())
+            }
+            "global.notice" => {
+                self.show_help = false;
+                self.show_notice = !self.show_notice && self.notice_panel.is_some();
+                Ok(())
+            }
+            "browse.mouse" => {
+                self.toggle_mouse();
+                Ok(())
+            }
+            _ => self.handle_key_inner(action.canonical_key(context)),
         }
     }
 
@@ -334,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要 svn + svnadmin；底栏与历史焦点提示必须显示普通动作改绑后的实际键"]
+    #[ignore = "需要 svn + svnadmin；局部操作与历史焦点提示必须显示改绑后的实际键"]
     fn keymap_route_custom_plain_action_hints_match_the_active_bindings() {
         use ratatui::{backend::TestBackend, Terminal};
         let (_temp, mut app) = app();
@@ -355,8 +366,12 @@ mod tests {
         };
         let text = draw(&mut app);
         assert!(text.contains("Alt+c提交"));
+        // 刷新提示属于空匹配文件面板；普通文件只显示当前项的局部操作。
+        app.tree.set_filter(Some("__no_match_for_keymap_test__".into()));
+        let text = draw(&mut app);
         assert!(text.contains("Ctrl+xz刷新"));
         assert!(!text.contains("C提交") && !text.contains("R刷新"));
+        app.tree.set_filter(None);
         app.logpanel = Some(crate::tui::panels::log::LogPanel::new(vec![
             crate::domain::LogEntry {
                 revision: 3,

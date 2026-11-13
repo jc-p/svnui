@@ -34,7 +34,19 @@ use tui_textarea::TextArea;
 
 use super::commit_gen::{self, Change};
 
-use crate::tui::{keymap::KeyMap, theme};
+use crate::tui::{
+    icons,
+    keymap::{Action, KeyMap},
+    theme,
+};
+
+#[derive(Default)]
+pub(crate) struct CommitMouseLayout {
+    pub panel: Rect,
+    pub files: Rect,
+    pub editor: Rect,
+    pub commands: Vec<(Rect, Action)>,
+}
 
 /// 提交面板。
 ///
@@ -57,6 +69,7 @@ pub struct CommitPanel {
     gen: Option<(usize, String)>,
     /// 底部提示（绿色，非错误）。生成反馈走这里，红色留给真错误。
     notice: Option<String>,
+    mouse: CommitMouseLayout,
 }
 
 impl CommitPanel {
@@ -67,9 +80,10 @@ impl CommitPanel {
         textarea.set_block(
             theme::block()
                 .borders(Borders::ALL)
-                .title(" 提交信息 "),
+                .title(format!(" {} 提交信息 ", icons::COMMIT)),
         );
         textarea.set_placeholder_text("写点什么说明这次改动（操作按键见底栏）");
+        Self::style_editor(&mut textarea);
 
         // 恢复草稿：按 Enter 前按过 Esc 的话，内容不该丢。
         // 只有真的有非空白内容才填 —— 空串会让 placeholder 消失，
@@ -94,6 +108,7 @@ impl CommitPanel {
             gen: None,
             notice: None,
             scroll: 0,
+            mouse: CommitMouseLayout::default(),
         }
     }
 
@@ -211,9 +226,10 @@ impl CommitPanel {
         ta.set_block(
             theme::block()
                 .borders(Borders::ALL)
-                .title(" 提交信息 "),
+                .title(format!(" {} 提交信息 ", icons::COMMIT)),
         );
         ta.set_placeholder_text("写点什么说明这次改动（操作按键见底栏）");
+        Self::style_editor(&mut ta);
         for (i, line) in text.lines().enumerate() {
             if i > 0 {
                 ta.insert_newline();
@@ -221,6 +237,13 @@ impl CommitPanel {
             ta.insert_str(line);
         }
         ta
+    }
+
+    fn style_editor(editor: &mut TextArea<'static>) {
+        editor.set_style(theme::Theme::inset());
+        editor.set_cursor_line_style(theme::Theme::inset());
+        editor.set_cursor_style(theme::Theme::selected());
+        editor.set_placeholder_style(theme::Theme::dim());
     }
 
     pub fn scroll_down(&mut self) {
@@ -231,19 +254,69 @@ impl CommitPanel {
         self.scroll = self.scroll.saturating_sub(1);
     }
 
+    pub(crate) fn mouse_layout(&self) -> &CommitMouseLayout {
+        &self.mouse
+    }
+
+    pub(crate) fn click_editor(&mut self, x: u16, y: u16) {
+        let area = self.mouse.editor;
+        if !area.contains((x, y).into()) {
+            return;
+        }
+        // 使用锁定版本 0.13.2 的渲染命中 API，统一处理滚动、Tab 与中文宽字符。
+        let Some(position) = self
+            .textarea
+            .cursor_at_position(ratatui::layout::Position::new(x, y))
+        else {
+            return;
+        };
+        self.textarea.move_cursor(tui_textarea::CursorMove::Jump(
+            position.0.min(u16::MAX as usize) as u16,
+            position.1.min(u16::MAX as usize) as u16,
+        ));
+    }
+
+    fn command_button(&mut self, f: &mut Frame, area: Rect, label: &str, action: Action) {
+        let width = theme::display_width(label).min(area.width as usize) as u16;
+        let area = Rect::new(area.x, area.y, width, area.height);
+        if area.is_empty() {
+            return;
+        }
+        f.render_widget(Paragraph::new(label).style(theme::Theme::keycap()), area);
+        self.mouse.commands.push((area, action));
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         self.render_with_bindings(f, area, &KeyMap::default());
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
-        let pop = theme::centered(area, 70, 70, 40, 10);
+        let pop = editor_rect(area);
+        self.mouse = CommitMouseLayout {
+            panel: pop,
+            ..CommitMouseLayout::default()
+        };
         theme::clear_popup(f, pop);
+        if pop.height < 12 {
+            f.render_widget(
+                Paragraph::new("提交编辑需要至少 12 行\n扩大窗口后继续，Esc 返回并保留草稿")
+                    .style(theme::Theme::caution())
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(
+                        theme::block()
+                            .borders(Borders::ALL)
+                            .title(format!(" {} 提交 ", icons::COMMIT)),
+                    ),
+                pop,
+            );
+            return;
+        }
 
         let n = self.files.len();
         let block = theme::block()
             .borders(Borders::ALL)
             .title(Line::from(Span::styled(
-                format!(" 提交（{} 个文件） ", n),
+                format!(" {} 提交（{} 个文件） ", icons::COMMIT, n),
                 theme::Theme::title(),
             )))
             .border_style(theme::Theme::border_active());
@@ -251,22 +324,30 @@ impl CommitPanel {
         let inner = block.inner(pop);
         f.render_widget(block, pop);
 
+        let file_height = n
+            .saturating_add(2)
+            .min(usize::from((inner.height / 3).clamp(3, 8))) as u16;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4), // 文件清单
-                Constraint::Min(4),    // 提交信息
-                Constraint::Length(1), // 提示/按键
+                Constraint::Length(file_height), // 核对清单让位于多行说明
+                Constraint::Min(4),              // 提交信息
+                Constraint::Length(3),           // 提示/按键/草稿规则
             ])
             .split(inner);
 
         // ── 文件清单（只读）──
         // 只显示前几行 + "还有 N 个"，完整范围在文件树上看。
         // 列一长串会挤掉提交信息的空间，而那才是这里的主角。
+        let list_height = chunks[0].height.saturating_sub(2) as usize;
+        self.scroll = self
+            .scroll
+            .min(self.files.len().saturating_sub(list_height));
         let shown: Vec<ListItem> = self
             .files
             .iter()
-            .take(chunks[0].height as usize)
+            .skip(self.scroll)
+            .take(list_height)
             .map(|s| {
                 ListItem::new(Line::from(Span::styled(
                     format!("  {}", s),
@@ -274,48 +355,170 @@ impl CommitPanel {
                 )))
             })
             .collect();
-        let rest = self.files.len().saturating_sub(chunks[0].height as usize);
-        let mut list = List::new(shown);
-        if rest > 0 {
-            // 提示还有更多，避免用户以为只提交这几条
-            list = list.block(
-                theme::block()
-                    .borders(Borders::TOP)
-                    .title(Span::styled(
-                        format!(" 还有 {} 个… ", rest),
-                        theme::Theme::dim(),
-                    )),
-            );
-        }
+        let rest = self.files.len().saturating_sub(self.scroll + list_height);
+        let list = List::new(shown).block(
+            theme::block()
+                .borders(Borders::TOP | Borders::BOTTOM)
+                .title(format!(" 核对文件 · {n} 项 "))
+                .title_bottom(Span::styled(
+                    if rest > 0 {
+                        format!(" 还有 {rest} 项 · Esc 返回文件树核对 ")
+                    } else {
+                        " 仅提交这份清单中的文件 ".to_owned()
+                    },
+                    theme::Theme::dim(),
+                )),
+        );
         f.render_widget(list, chunks[0]);
+        self.mouse.files = chunks[0];
 
         // ── 提交信息 ──
         f.render_widget(&self.textarea, chunks[1]);
+        self.mouse.editor = chunks[1].inner(ratatui::layout::Margin::new(1, 1));
 
-        // ── 底部：提示优先，否则按键说明 ──
-        let line = match &self.hint {
-            Some(h) => Line::from(Span::styled(
-                format!(" {}", h),
-                theme::Theme::danger(),
-            )),
-            None => match &self.notice {
-                Some(n) => Line::from(Span::styled(
-                    format!(" {}", n),
-                    theme::Theme::success(),
-                )),
-                None => {
-                    let short = |action| bindings.label_in(action, crate::tui::keymap::Context::Commit).split(" / ").next().unwrap_or("未绑定").to_owned();
-                    let prefix = format!("{} 提交 · {} 生成 · {} 本人历史",
-                        short("commit.submit"), short("commit.generate"), short("personal.open"));
-                    let escape = " · Esc 返回·保留草稿";
-                    let width = (chunks[2].width as usize).saturating_sub(theme::display_width(escape) + 1);
-                    Line::from(vec![
-                        Span::styled(format!(" {}", theme::fit(&prefix, width)), theme::Theme::title()),
-                        Span::styled(escape, theme::Theme::dim()),
-                    ])
-                },
-            },
+        // 动作和反馈分行：错误或生成回执不能把可点击的提交入口挤掉。
+        let short = |action| {
+            bindings
+                .label_in(action, crate::tui::keymap::Context::Commit)
+                .split(" / ")
+                .next()
+                .unwrap_or("未绑定")
+                .to_owned()
         };
-        f.render_widget(Paragraph::new(line), chunks[2]);
+        let submit = format!(" {} 提交 ", short("commit.submit"));
+        let generate = format!(" {} 生成 ", short("commit.generate"));
+        let row = Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1);
+        let submit_width = theme::display_width(&submit).min(row.width as usize) as u16;
+        self.command_button(
+            f,
+            Rect::new(row.x, row.y, submit_width, 1),
+            &submit,
+            Action::CommitSubmit,
+        );
+        let start = submit_width.saturating_add(1).min(row.width);
+        self.command_button(
+            f,
+            Rect::new(row.x + start, row.y, row.width - start, 1),
+            &generate,
+            Action::CommitGenerate,
+        );
+        if chunks[2].height >= 2 {
+            let label = format!(" {} 本人说明 ", short("personal.open"));
+            let width = theme::display_width(&label).min(row.width as usize) as u16;
+            self.command_button(
+                f,
+                Rect::new(row.x, row.y + 1, width, 1),
+                &label,
+                Action::PersonalOpen,
+            );
+            f.render_widget(
+                Paragraph::new(" · Enter 换行").style(theme::Theme::dim()),
+                Rect::new(row.x + width, row.y + 1, row.width - width, 1),
+            );
+        }
+        if chunks[2].height >= 3 {
+            let rect = Rect::new(row.x, row.y + 2, row.width, 1);
+            if let Some(hint) = &self.hint {
+                f.render_widget(
+                    Paragraph::new(hint.as_str()).style(theme::Theme::danger()),
+                    rect,
+                );
+            } else if let Some(notice) = &self.notice {
+                f.render_widget(
+                    Paragraph::new(notice.as_str()).style(theme::Theme::success()),
+                    rect,
+                );
+            } else {
+                self.command_button(f, rect, " Esc 返回 · 草稿保留 ", Action::Close);
+            }
+        }
+    }
+}
+
+/// 中等宽度用右侧抽屉保留文件树；小窗口给编辑器整屏，大窗口用宽弹层。
+fn editor_rect(area: Rect) -> Rect {
+    if area.width < 80 || area.height < 18 {
+        area
+    } else if area.width < 160 {
+        Rect::new(
+            area.right() - 46,
+            area.y + 2,
+            46,
+            area.height.saturating_sub(3),
+        )
+    } else {
+        theme::centered(area, 64, 86, 60, 12)
+    }
+}
+
+/// 通知放到编辑器左侧的底部空隙，避免遮住核对清单或正在输入的说明。
+/// 全屏编辑没有可用空隙时保留通知全文入口，暂不叠加短回执。
+pub(crate) fn toast_area(area: Rect) -> Option<Rect> {
+    let editor = editor_rect(area);
+    let width = editor.x.saturating_sub(area.x);
+    if width < 16 {
+        return None;
+    }
+    let height = 5.min(area.height);
+    Some(Rect::new(
+        area.x,
+        area.bottom().saturating_sub(height + 4).max(area.y),
+        width,
+        height,
+    ))
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn commit_feedback_never_covers_the_editor() {
+        for width in [24, 64, 79, 80, 110, 159, 160, 180] {
+            for height in [7, 17, 18, 34] {
+                let area = Rect::new(3, 4, width, height);
+                let editor = editor_rect(area);
+                assert_eq!(editor.intersection(area), editor);
+                if let Some(toast) = toast_area(area) {
+                    assert_eq!(toast.intersection(area), toast);
+                    assert!(toast.intersection(editor).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_review_scrolls_without_changing_the_editor_or_submit_scope() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let files: Vec<_> = (0..40).map(|index| format!("file_{index:02}.rs")).collect();
+        let mut panel = CommitPanel::new(files.clone(), Some("manual draft".into()), Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let before = terminal
+            .draw(|frame| panel.render(frame, frame.area()))
+            .unwrap()
+            .buffer
+            .clone();
+        assert!(before
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+            .contains("file_00.rs"));
+        for _ in 0..8 {
+            panel.scroll_down();
+        }
+        let after = terminal
+            .draw(|frame| panel.render(frame, frame.area()))
+            .unwrap();
+        let text = after
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(!text.contains("file_00.rs"));
+        assert!(text.contains("file_08.rs"));
+        assert_eq!(panel.message(), "manual draft");
+        assert_eq!(panel.files, files);
     }
 }

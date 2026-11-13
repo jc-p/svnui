@@ -645,7 +645,7 @@ const DEFINITIONS: &[Definition] = &[
         "browse.mouse",
         "其他",
         "切换鼠标捕获",
-        &[Browse],
+        &[Browse, Preview],
         ["M"]
     ),
     define!(

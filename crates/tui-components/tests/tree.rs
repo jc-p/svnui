@@ -9,7 +9,10 @@ use ratatui::{
     widgets::{Block, Borders},
     Terminal,
 };
-use tui_components::tree::{ChildEntry, Entry, EntryData, Tree, TreeMode, TreeStyle, TreeView};
+use tui_components::tree::{
+    ChildEntry, Entry, EntryData, Tree, TreeHitPart, TreeMode, TreeStyle, TreeView,
+};
+use ratatui::layout::Rect;
 
 #[derive(Clone, Default)]
 struct Selection(bool);
@@ -34,6 +37,110 @@ fn child(name: &str, is_dir: bool) -> ChildEntry<()> {
         is_dir,
         data: (),
     }
+}
+
+fn paint_hits(tree: &mut Tree<Selection>, area: Rect) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(64, 16)).unwrap();
+    terminal
+        .draw(|frame| {
+            tree.render(
+                frame,
+                area,
+                TreeView {
+                    block: Block::default().borders(Borders::ALL),
+                    ..TreeView::default()
+                },
+            )
+        })
+        .unwrap()
+        .buffer
+        .clone()
+}
+
+#[test]
+fn pointer_hits_follow_drawn_glyphs_and_compressed_unicode_paths() {
+    let mut tree = Tree::new();
+    tree.build_from_entries(
+        &[
+            entry("资料/工程/甲.rs", true),
+            entry("资料/工程/乙.rs", true),
+            entry("z.txt", false),
+        ],
+        Path::new("/demo"),
+    );
+    let area = Rect::new(3, 2, 42, 10);
+    let buffer = paint_hits(&mut tree, area);
+    let row = area.y + 1;
+    let arrow = (area.x..area.right())
+        .find(|&x| matches!(buffer[(x, row)].symbol(), "▾" | "▸"))
+        .unwrap();
+    let check = (area.x..area.right())
+        .find(|&x| buffer[(x, row)].symbol() == "[")
+        .unwrap();
+    let hit = tree.hit_test(arrow, row).unwrap();
+    assert_eq!(hit.path, "资料/工程");
+    assert_eq!(hit.part, TreeHitPart::Expand);
+    assert_eq!(
+        tree.hit_test(check + 1, row).unwrap().part,
+        TreeHitPart::Check
+    );
+    assert_eq!(
+        tree.hit_test(area.right() - 2, row).unwrap().part,
+        TreeHitPart::Row
+    );
+    assert!(tree.hit_test(area.x, area.y).is_none(), "边框不能命中节点");
+    assert!(
+        tree.hit_test(area.x + 4, area.bottom() - 2).is_none(),
+        "空白行不能命中最后一个节点"
+    );
+}
+
+#[test]
+fn pointer_hits_use_the_rendered_viewport_and_reject_stale_projections() {
+    let mut tree = Tree::new();
+    let entries: Vec<_> = (0..40)
+        .map(|index| entry(&format!("file_{index:02}.rs"), true))
+        .collect();
+    tree.build_from_entries(&entries, Path::new("/demo"));
+    tree.select_path("file_30.rs");
+    let area = Rect::new(2, 1, 40, 7);
+    paint_hits(&mut tree, area);
+    let shown = tree.visible_paths()[tree.viewport_offset()].clone();
+    assert_eq!(tree.hit_test(20, 2).unwrap().path, shown);
+    tree.set_viewport_offset(0);
+    assert_eq!(
+        tree.hit_test(20, 2).unwrap().path,
+        shown,
+        "尚未重绘时仍对应屏幕上的那一行"
+    );
+    tree.set_filter(Some("file_03".into()));
+    assert!(
+        tree.hit_test(20, 2).is_none(),
+        "过滤后不能让旧行号命中新文件"
+    );
+    paint_hits(&mut tree, Rect::new(2, 1, 18, 7));
+    assert_eq!(tree.hit_test(12, 2).unwrap().path, "file_03.rs");
+    assert!(tree.hit_test(30, 2).is_none(), "缩窗后不能命中旧面板范围");
+}
+
+#[test]
+fn changing_checkmarks_keeps_pending_pointer_targets_but_collapsing_invalidates_them() {
+    let mut tree = Tree::new();
+    tree.build_from_entries(
+        &[entry("src/a.rs", true), entry("src/b.rs", true)],
+        Path::new("/demo"),
+    );
+    paint_hits(&mut tree, Rect::new(0, 0, 40, 10));
+    let before = tree.hit_test(20, 1).unwrap();
+    tree.select_path(&before.path);
+    tree.toggle_check();
+    assert_eq!(
+        tree.hit_test(20, 1).unwrap(),
+        before,
+        "连续点击不能因为勾选样式缓存失效而丢失"
+    );
+    tree.toggle();
+    assert!(tree.hit_test(20, 2).is_none(), "折叠后不得命中旧子节点");
 }
 
 #[test]

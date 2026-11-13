@@ -28,7 +28,7 @@ use ratatui::{
 };
 
 use crate::svn::parser::DirEntry;
-use crate::tui::theme;
+use crate::tui::{icons, theme};
 
 /// 缓存的目录层数上限。
 ///
@@ -76,6 +76,7 @@ pub struct RepoPanel {
     cursors: Vec<usize>,
     entries: Vec<DirEntry>,
     state: ListState,
+    mouse_list: Rect,
     /// url -> 条目。退回上级时直接用，不重复联网。
     ///
     /// 大仓库里"进错目录又退回来"很常见，不缓存的话每次都等一次往返。
@@ -115,6 +116,7 @@ impl RepoPanel {
             cursors: Vec::new(),
             entries: Vec::new(),
             state: ListState::default(),
+            mouse_list: Rect::default(),
             cache: HashMap::new(),
             cache_order: Vec::new(),
             loading: true,
@@ -485,6 +487,10 @@ impl RepoPanel {
 
     // ------------------------------------------------------------ 渲染
 
+    pub(crate) fn mouse_list(&self) -> Rect {
+        self.mouse_list
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
     }
@@ -550,19 +556,23 @@ impl RepoPanel {
     }
 
     fn render_list(&mut self, f: &mut Frame, area: Rect) {
+        self.mouse_list = area;
         let items: Vec<ListItem> = self
             .entries
             .iter()
             .map(|e| {
                 let (mark, style) = if e.is_dir {
-                    ("▸ ", theme::Theme::dir())
+                    (icons::FOLDER, theme::Theme::dir())
                 } else {
-                    ("  ", theme::Theme::text())
+                    (icons::file(&e.name), theme::Theme::text())
                 };
                 let name = if e.is_dir { format!("{}/", e.name) } else { e.name.clone() };
 
                 let mut spans = vec![
-                    Span::styled(mark, theme::Theme::dim()),
+                    Span::styled(
+                        format!("{mark} "),
+                        if e.is_dir { theme::Theme::dir() } else { theme::Theme::info() },
+                    ),
                     Span::styled(name, style),
                 ];
 
@@ -585,9 +595,9 @@ impl RepoPanel {
             .collect();
 
         let title = if self.loading {
-            " 仓库（读取中…） ".to_string()
+            format!(" {} 仓库（读取中…） ", icons::REPOSITORY)
         } else {
-            format!(" 仓库 {} 项 ", self.entries.len())
+            format!(" {} 仓库 {} 项 ", icons::REPOSITORY, self.entries.len())
         };
 
         let block = theme::block()

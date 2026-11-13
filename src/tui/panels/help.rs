@@ -465,7 +465,11 @@ mod tests {
         let mut history = CommitHistoryPanel::new("reader".into());
         let text =
             render(&mut |frame| history.render_with_bindings(frame, frame.area(), &bindings));
-        assert!(text.contains("Ctrl+x1修改作者"));
+        assert!(text.contains("SVN用户名") && text.contains("Enter查看历史"));
+        history.query();
+        let text =
+            render(&mut |frame| history.render_with_bindings(frame, frame.area(), &bindings));
+        assert!(text.contains("Ctrl+x1修改用户名"));
         assert!(!text.contains("F2修改"));
         let mut commit = CommitPanel::new(vec!["file.rs".into()], None, Vec::new());
         let text = render(&mut |frame| commit.render_with_bindings(frame, frame.area(), &bindings));

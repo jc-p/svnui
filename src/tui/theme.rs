@@ -476,25 +476,101 @@ mod modal_mask_tests {
 pub fn block<'a>() -> Block<'a> {
     Block::default()
         .border_type(BorderType::Rounded)
-        .style(Theme::base())
+        .style(Theme::panel())
         .border_style(Theme::border())
         .title_style(Theme::title())
 }
 
 pub struct Theme;
 
+/// 统一弹层关闭控件；只绘制和返回命中矩形，取消语义由宿主决定。
+pub(crate) fn close_button(f: &mut Frame, area: Rect) -> Option<Rect> {
+    if area.width < 8 || area.height < 3 {
+        return None;
+    }
+    let close = Rect::new(area.right() - 5, area.y, 3, 1);
+    f.render_widget(Paragraph::new(" × ").style(Theme::keycap()), close);
+    Some(close)
+}
+
 impl Theme {
     pub fn base() -> Style {
-        palette().style_base()
+        if palette().id() == "tokyo-night" {
+            palette().style_base().bg(Color::Rgb(0x10, 0x11, 0x1a))
+        } else {
+            palette().style_base()
+        }
+    }
+
+    /// 面板、下沉区与画布分层；终端配色和无色模式保留用户自己的背景。
+    pub fn panel() -> Style {
+        if palette().id() == "tokyo-night" {
+            palette().style_base().bg(Color::Rgb(0x1e, 0x20, 0x30))
+        } else {
+            palette().style_base()
+        }
+    }
+
+    pub fn inset() -> Style {
+        if palette().id() == "tokyo-night" {
+            palette().style_base().bg(Color::Rgb(0x15, 0x16, 0x1f))
+        } else {
+            Self::panel()
+        }
+    }
+
+    pub fn keycap() -> Style {
+        if matches!(palette().id(), "no-color" | "terminal") {
+            Self::hotkey()
+        } else {
+            Self::hotkey().bg(palette().surface())
+        }
+    }
+
+    /// 徽章保留状态字母；无色时不填背景，仍可区分新增、删除和冲突。
+    pub fn badge(sign: char) -> Style {
+        let style = for_sign(sign).add_modifier(Modifier::BOLD);
+        if palette().id() != "tokyo-night" {
+            return style;
+        }
+        let bg = match sign {
+            'A' => Color::Rgb(0x1b, 0x2c, 0x2a),
+            'D' => Color::Rgb(0x2a, 0x1b, 0x27),
+            '?' | 'C' | 'T' | '!' => Color::Rgb(0x2e, 0x27, 0x18),
+            'M' | 'R' => Color::Rgb(0x1d, 0x27, 0x40),
+            _ => return style,
+        };
+        style.bg(bg)
+    }
+
+    pub fn diff_row(sign: char) -> Style {
+        if palette().id() != "tokyo-night" {
+            return Style::default();
+        }
+        let background = match sign {
+            '+' => Color::Rgb(0x1b, 0x2c, 0x2a),
+            '-' => Color::Rgb(0x2a, 0x1b, 0x27),
+            '@' => Color::Rgb(0x24, 0x28, 0x3b),
+            _ => return Style::default(),
+        };
+        Style::default().bg(background)
     }
     pub fn unversioned() -> Style {
-        Self::dim()
+        if palette().id() == "tokyo-night" {
+            Self::caution()
+        } else {
+            Self::dim()
+        }
     }
     pub fn added() -> Style {
         Style::default().fg(palette().diff_added())
     }
     pub fn modified() -> Style {
-        Self::caution()
+        if palette().id() == "tokyo-night" {
+            Style::default().fg(Color::Rgb(0x7a, 0xa2, 0xf7))
+        } else {
+            Self::caution()
+        }
     }
     pub fn deleted() -> Style {
         Style::default().fg(palette().diff_removed())
@@ -551,7 +627,11 @@ impl Theme {
         palette().style_bright()
     }
     pub fn border() -> Style {
-        palette().style_border()
+        if palette().id() == "tokyo-night" {
+            Style::default().fg(Color::Rgb(0x3b, 0x42, 0x61))
+        } else {
+            palette().style_border()
+        }
     }
     pub fn border_active() -> Style {
         palette().style_accent().add_modifier(Modifier::BOLD)
@@ -602,7 +682,11 @@ impl Theme {
     }
 
     pub fn status_bar() -> Style {
-        Self::on_accent(palette().accent())
+        if palette().id() == "tokyo-night" {
+            Self::text().bg(Color::Rgb(0x24, 0x28, 0x3b))
+        } else {
+            Self::panel()
+        }
     }
     pub fn input() -> Style {
         palette().input_styles().text
@@ -655,6 +739,9 @@ fn contrast(a: Color, b: Color) -> Option<f64> {
 }
 
 fn readable_secondary(t: &dyn KitTheme) -> Color {
+    if t.id() == "tokyo-night" {
+        return Color::Rgb(0xa9, 0xb1, 0xd6);
+    }
     let dim = t.text_dim();
     let (Color::Rgb(r, g, b), Color::Rgb(tr, tg, tb)) = (dim, t.text()) else {
         return dim;
@@ -1038,6 +1125,7 @@ mod adaptation_tests {
                         && Line::from(frame.buffer.content[i - 1].symbol()).width() > 1;
                     !continuation
                         && Some(c.bg) != Theme::base().bg
+                        && Some(c.bg) != Theme::panel().bg
                         && Some(c.bg) != Theme::selected().bg
                 })
                 .take(6)
@@ -1060,7 +1148,7 @@ mod adaptation_tests {
                 .collect();
             assert!(text.contains("svnui"));
             assert!(text.contains("当前"));
-            assert!(text.contains("●项目"));
+            assert!(text.contains(&format!("●{}项目", crate::tui::icons::PROJECTS)));
             assert!(text.contains("◆"));
             if expected == "no-color" {
                 assert!(frame

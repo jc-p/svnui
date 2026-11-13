@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::tui::{keymap::KeyMap, theme};
+use crate::tui::{icons, keymap::KeyMap, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -52,6 +52,15 @@ impl Level {
             Self::Success => "成功",
             Self::Warning => "警告",
             Self::Error => "错误",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Info => icons::INFO,
+            Self::Success => icons::SUCCESS,
+            Self::Warning => icons::WARNING,
+            Self::Error => icons::ERROR,
         }
     }
 
@@ -152,6 +161,7 @@ pub struct NoticePanel {
     viewport: usize,
     feedback: Option<(Level, String)>,
     content_width: u16,
+    mouse_area: Option<Rect>,
 }
 
 impl NoticePanel {
@@ -179,11 +189,15 @@ impl NoticePanel {
             viewport: 0,
             feedback: None,
             content_width,
+            mouse_area: None,
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+    pub(crate) fn mouse_area(&self) -> Option<Rect> {
+        self.mouse_area
     }
 
     pub fn feedback(&mut self, level: Level, message: String) {
@@ -244,7 +258,7 @@ impl NoticePanel {
         // 完整的普通回执已经说明了结果；仅严重提示和长摘要需要等级标题。
         if truncated || matches!(self.level, Level::Warning | Level::Error) {
             block = block.title(Span::styled(
-                format!(" {} ", self.level.label()),
+                format!(" {} {} ", self.level.icon(), self.level.label()),
                 self.level.style(),
             ));
         }
@@ -284,6 +298,7 @@ impl NoticePanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
+        self.mouse_area = None;
         // 短消息详情也按内容收紧；长错误最多占窗口约三分之二，留出仓库上下文。
         let max_width = ((u32::from(area.width) * 2 / 3) as u16).clamp(40, 96);
         let width = (self.content_width + 4).clamp(40, max_width);
@@ -300,6 +315,7 @@ impl NoticePanel {
             .saturating_add(2 + feedback_height as usize)
             .min(bounds.height as usize) as u16;
         let pop = Rect::new(bounds.x, bounds.y, bounds.width, height);
+        self.mouse_area = Some(pop);
         let mut body = padded_body(Rect::new(
             pop.x + 1,
             pop.y + 1,
@@ -331,7 +347,7 @@ impl NoticePanel {
         let mut block = theme::block()
             .borders(Borders::ALL)
             .title(Span::styled(
-                format!(" {} · 详情 ", self.level.label()),
+                format!(" {} {} · 详情 ", self.level.icon(), self.level.label()),
                 self.level.style(),
             ))
             .title_bottom(
@@ -384,6 +400,35 @@ impl NoticePanel {
 }
 
 /// 避开顶栏与主体边框；极窄、极矮窗口按实际空间缩小，支持非零原点。
+/// 摘要只放在当前弹框之外；空间不足时保留全文入口，不覆盖正在操作的内容。
+pub(crate) fn toast_area(area: Rect, dialog: Option<Rect>) -> Option<Rect> {
+    let Some(dialog) = dialog
+        .map(|dialog| dialog.intersection(area))
+        .filter(|dialog| !dialog.is_empty())
+    else {
+        return Some(area);
+    };
+    // 优先使用上方空隙，保留右上角习惯；其次右、左、下方，所有候选均与弹框分离。
+    [
+        Rect::new(area.x, area.y, area.width, dialog.y.saturating_sub(area.y)),
+        Rect::new(
+            dialog.right(),
+            area.y,
+            area.right().saturating_sub(dialog.right()),
+            area.height,
+        ),
+        Rect::new(area.x, area.y, dialog.x.saturating_sub(area.x), area.height),
+        Rect::new(
+            area.x,
+            dialog.bottom(),
+            area.width,
+            area.bottom().saturating_sub(dialog.bottom()),
+        ),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.width >= 18 && candidate.height >= 3)
+}
+
 fn corner_area(area: Rect, width: u16, height: u16) -> Rect {
     let margin = u16::from(area.width >= 12);
     let top = if area.height >= 8 { 2 } else { 0 };
@@ -451,6 +496,61 @@ mod tests {
             assert_eq!(rows.concat(), message.replace('\n', ""));
             assert!(rows.iter().any(String::is_empty));
         }
+    }
+
+    #[test]
+    fn toast_area_stays_outside_dialogs_and_within_nonzero_viewports() {
+        for origin in [0, 3] {
+            for width in [24, 40, 64, 110, 180] {
+                for height in [7, 12, 18, 30, 42] {
+                    let area = Rect::new(origin, origin, width, height);
+                    assert_eq!(toast_area(area, None), Some(area));
+                    assert_eq!(toast_area(area, Some(area)), None);
+                    for dialog in [
+                        theme::centered(area, 86, 84, 30, 8),
+                        Rect::new(area.x + 1, area.y + 3, width / 2, height / 2),
+                        Rect::new(area.right(), area.bottom(), 10, 10),
+                    ] {
+                        if let Some(free) = toast_area(area, Some(dialog)) {
+                            assert_eq!(free.intersection(area), free);
+                            assert!(free.intersection(dialog).is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toast_in_free_top_band_preserves_the_complete_dialog() {
+        let area = Rect::new(0, 0, 180, 42);
+        let dialog = Rect::new(10, 3, 160, 36);
+        let free = toast_area(area, Some(dialog)).unwrap();
+        assert_eq!(free, Rect::new(0, 0, 180, 3));
+        let mut terminal = Terminal::new(TestBackend::new(180, 42)).unwrap();
+        let mut panel = NoticePanel::with_level("TOAST_VISIBLE".into(), Level::Info);
+        let frame = terminal
+            .draw(|f| {
+                for y in dialog.y..dialog.bottom() {
+                    for x in dialog.x..dialog.right() {
+                        f.buffer_mut()[(x, y)].set_symbol("D");
+                    }
+                }
+                panel.render_toast(f, free, "Ctrl+n");
+            })
+            .unwrap();
+        for y in dialog.y..dialog.bottom() {
+            for x in dialog.x..dialog.right() {
+                assert_eq!(frame.buffer[(x, y)].symbol(), "D");
+            }
+        }
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("TOAST_VISIBLE"));
     }
 
     #[test]

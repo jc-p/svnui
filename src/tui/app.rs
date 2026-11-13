@@ -16,7 +16,8 @@
 //! └────────────────────────────────────────────┘
 //! ```
 //!
-//! 左栏是文件树（状态标记直接画在文件名上），右栏跟随光标实时预览 diff。
+//! 文件树与 diff 共用原有焦点与键位。160 列起增加侧栏和只读提交摘要；
+//! 80–159 列保留文件树与预览；更窄时用 Tab 在两页之间切换。
 //!
 //! ## 为什么所有 svn 调用都走后台线程
 //!
@@ -30,8 +31,12 @@ mod workflow;
 mod background;
 mod preview;
 mod keybindings;
+mod shell;
+mod mouse;
 #[cfg(test)]
 mod modal_tests;
+#[cfg(test)]
+mod mouse_tests;
 
 use background::{background_error, spawn_background};
 
@@ -213,7 +218,7 @@ enum BgDone {
     /// 历史 diff：(查询代次, 版本号, 单项路径或当前查询范围, 结果)。
     RevDiff(u64, u64, Option<String>, crate::domain::Result<String>),
     /// 冲突三路内容加载完成。
-    ConflictContent(crate::domain::Result<String>),
+    ConflictContent(u64, PathBuf, crate::domain::Result<crate::svn::client::ConflictVersions>),
     /// `svn blame` 结果（展示名, 输出）。
     Blame(String, crate::domain::Result<String>),
     /// `svn info` 结果（工作副本信息，只读展示）。
@@ -237,6 +242,8 @@ pub struct App {
     preview: Option<PreviewPanel>,
     /// 最近一帧是否展示内嵌预览，避免缩窗后命中旧滚动条坐标。
     preview_visible: bool,
+    /// 窄屏复用整块正文，Tab 可在文件树和预览之间切页。
+    compact_preview: bool,
     /// 内嵌预览取得键盘焦点时，导航键不再移动文件树。
     preview_focused: bool,
     image_picker: ImageSupport,
@@ -252,6 +259,8 @@ pub struct App {
     workflow_preparing: bool,
     confirm: Option<ConfirmPanel>,
     conflict: Option<ConflictPanel>,
+    /// 文件切换、关闭重开后的旧三路读取结果不能覆盖当前面板。
+    conflict_generation: u64,
     /// 远端仓库浏览面板（`V` 打开）。
     repo: Option<RepoPanel>,
     /// 项目切换面板（`Ctrl+P` 打开）。
@@ -294,6 +303,7 @@ pub struct App {
     mouse_pending: Option<bool>,
     /// 正在拖拽的滚动条（按下左键命中后记住，拖动时跟随，松开清空）。
     drag: Option<DragBar>,
+    mouse: mouse::MouseFrame,
 
     /// 搜索状态。
     searching: Option<SearchFor>,
@@ -381,6 +391,7 @@ impl App {
             diff: None,
             preview: None,
             preview_visible: false,
+            compact_preview: false,
             preview_focused: false,
             image_picker,
             logpanel: None,
@@ -392,6 +403,7 @@ impl App {
             workflow_preparing: false,
             confirm: None,
             conflict: None,
+            conflict_generation: 0,
             repo: None,
             projects: None,
             standalone_repo: repo_url.is_some(),
@@ -401,12 +413,11 @@ impl App {
             log_error: None,
             show_help: false,
             help_panel: HelpPanel::with_bindings(&keymap),
-            // 默认关闭：开启后终端不再处理鼠标，选中文本复制会失效，
-            // 而且鼠标移动会持续产生事件、把键盘事件挤到队列后面（表现为"敲键没反应"）。
-            // 需要拖拽滚动条时按 M 打开。
+            // 终端守卫先建立恢复保障，再在第一帧前同步配置中的鼠标初值。
             mouse_on: cfg.ui.mouse,
-            mouse_pending: None,
+            mouse_pending: cfg.ui.mouse.then_some(true),
             drag: None,
+            mouse: mouse::MouseFrame::default(),
             searching: None,
             query: String::new(),
             preview_session: None,
@@ -959,11 +970,12 @@ impl App {
     /// 切换鼠标滚轮接管。
     fn toggle_mouse(&mut self) {
         self.mouse_on = !self.mouse_on;
+        self.drag = None;
         self.mouse_pending = Some(self.mouse_on);
         self.notice = Some(Notice::new(if self.mouse_on {
-            "鼠标：已开启（可拖拽滚动条；要选中文本复制按 M 关闭，或按住 Option 拖选）"
+            "鼠标已开启：点击、勾选、滚轮与滚动条拖拽可用；状态栏可关闭捕获后复制文本"
         } else {
-            "鼠标：已关闭（可以正常选中文本复制了；滚动条拖拽也不可用）"
+            "鼠标已关闭：可使用终端拖选复制；返回文件树或预览后用鼠标快捷键重新开启"
         }));
     }
 
@@ -981,66 +993,13 @@ impl App {
         self.busy.is_some()
     }
 
-    /// 鼠标事件处理：预览只拖拽滚动条，完整提示打开时支持滚轮。
-    ///
-    /// 不做滚轮是刻意的 —— 滚轮一动就滚，很容易在看 diff 时误触把位置冲掉，
-    /// 而拖拽是"明确指着滚动条拖"的主动动作，不会误触。
-    /// 需要滚轮的话按 M 打开（连带影响见 `toggle_mouse`）。
-    ///
-    /// 点击选中树节点不做：要维护坐标→节点的命中测试，
-    /// 树在滚动/折叠后换算容易错位，收益不抵风险。
-    pub fn handle_mouse(&mut self, ev: MouseEvent) {
-        if !matches!(ev.kind, crossterm::event::MouseEventKind::Moved) {
-            self.keymap.cancel_pending();
-        }
-        use crossterm::event::{MouseButton, MouseEventKind};
-        if self.show_notice {
-            self.drag = None;
-            if let Some(panel) = self.notice_panel.as_mut() {
-                match ev.kind {
-                    MouseEventKind::ScrollDown => panel.scroll_down(3),
-                    MouseEventKind::ScrollUp => panel.scroll_up(3),
-                    _ => {}
-                }
-            }
+    /// 鼠标事件只命中当前可见帧；错误沿用通知入口，不静默丢弃。
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        if !self.mouse_on {
             return;
         }
-        if self.show_help {
-            self.drag = None;
-            match ev.kind {
-                MouseEventKind::ScrollDown => {
-                    self.help_panel.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-                }
-                MouseEventKind::ScrollUp => {
-                    self.help_panel.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-                }
-                _ => {}
-            }
-            return;
-        }
-        // 只在这两种模式下响应。
-        // 提交框 / 确认框 / 冲突面板里滚预览是错的行为
-        // （用户在看的是那块面板，不是背后的预览）。
-        if !matches!(self.mode, Mode::Browse | Mode::Diff) {
-            // 顺手清掉拖拽：例如拖到一半按 Esc 退了全屏，
-            // 残留状态会让之后的鼠标移动继续滚一块已经不可见的面板。
-            self.drag = None;
-            return;
-        }
-        match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.drag = self.hit_bar(ev.column, ev.row);
-            }
-            // Drag 是按下后的移动；Moved 是未按键的移动。
-            // 两个都接：macOS 上按住左键拖动，iTerm2 报的是 Moved 而不是 Drag。
-            // 只在 drag 非 None 时处理，所以 Moved 不会造成误滚。
-            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
-                if let Some(bar) = self.drag {
-                    self.drag_to(bar, ev.column, ev.row);
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => self.drag = None,
-            _ => {}
+        if let Err(error) = self.handle_pointer(event) {
+            self.notice = Some(Notice::new(format!("鼠标操作失败：{error}")));
         }
     }
 
@@ -1048,8 +1007,12 @@ impl App {
     ///
     /// 全屏 diff 优先：它盖在右栏预览上面，用户看得见的是它。
     fn hit_bar(&self, x: u16, y: u16) -> Option<DragBar> {
-        if let Some(p) = self.diff.as_ref() {
-            return p.hit_bar(x, y).map(DragBar::Diff);
+        if self.mode == Mode::Diff {
+            return self
+                .diff
+                .as_ref()
+                .and_then(|panel| panel.hit_bar(x, y))
+                .map(DragBar::Diff);
         }
         if self.preview_visible {
             if let Some(p) = self.preview.as_ref() {
@@ -1470,12 +1433,17 @@ impl App {
                     self.busy = None;
                     self.notify_error("读取仓库信息失败", &e);
                 }
-                BgDone::ConflictContent(res) => {
-                    if let Some(p) = self.conflict.as_mut() {
-                        p.set_content(match res {
-                            Ok(content) => content,
-                            Err(error) => format!("读取冲突内容失败：{error}"),
-                        });
+                BgDone::ConflictContent(generation, path, res) => {
+                    if generation != self.conflict_generation { continue; }
+                    if let Some(panel) = self.conflict.as_mut().filter(|panel| {
+                        panel.selected().is_some_and(|item| item.path == path)
+                    }) {
+                        match res {
+                            Ok(versions) => {
+                                panel.set_versions(&path, versions.mine, versions.theirs, versions.working);
+                            }
+                            Err(error) => panel.set_content(format!("读取冲突内容失败：{error}")),
+                        }
                     }
                 }
 
@@ -1774,7 +1742,7 @@ impl App {
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             if self.preview_focused {
                 self.preview_focused = false;
-            } else if self.preview_visible && self.preview.is_some() {
+            } else if (self.preview_visible || self.compact_preview) && self.preview.is_some() {
                 self.preview_focused = true;
                 self.notice = None;
             } else {
@@ -3430,7 +3398,11 @@ impl App {
                         // 第 7 列的 `C`：树冲突。三路对比对它没意义，
                         // 面板据此换一套界面。
                         tree: e.tree_conflict,
-                        path: e.path.into_std_path_buf(),
+                        path: {
+                            let path = e.path.into_std_path_buf();
+                            // status 返回相对路径；--cwd 从其他目录启动时也要读取正确的三份文件。
+                            if path.is_absolute() { path } else { svn.root.join(path) }
+                        },
                     })
                     .collect::<Vec<_>>()
             });
@@ -3446,17 +3418,14 @@ impl App {
         let Some(path) = panel.selected().map(|it| it.path.clone()) else {
             return;
         };
-        let side = panel.side();
-
+        self.conflict_generation = self.conflict_generation.wrapping_add(1);
+        let generation = self.conflict_generation;
         let svn = self.svn.clone();
         let tx = self.tx.clone();
-        spawn_background(tx.clone(), BgDone::ConflictContent(Err(background_error())), move || {
-            let res = svn.conflict_versions(&path).map(|v| match side {
-                Side::Mine => v.mine,
-                Side::Theirs => v.theirs,
-                Side::Working => v.working,
-            });
-            let _ = tx.send(BgDone::ConflictContent(res));
+        let panic = BgDone::ConflictContent(generation, path.clone(), Err(background_error()));
+        spawn_background(tx.clone(), panic, move || {
+            let res = svn.conflict_versions(&path);
+            let _ = tx.send(BgDone::ConflictContent(generation, path, res));
         });
     }
 
@@ -3803,31 +3772,37 @@ impl App {
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         f.render_widget(ratatui::widgets::Block::default().style(theme::Theme::base()), area);
         self.sync_notice();
+        self.mouse.begin(self.key_context(), area);
         // 矮到一定程度时任何布局都会把某一块压成 0 行，画出半个界面
         // 比明说"窗口太小"更让人困惑（表现为"按了没反应"）。
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             render_too_small(f, area);
             return;
         }
-        let (_, keys) = self.footer_hint();
-        let keys = self.bound_hint(keys);
-        // 底栏固定一行内容：按键放不下就收进 ? 面板，不再靠增高底栏
-        // 吃掉主体 —— 主体才是这个界面存在的理由。
-        let (footer_row, footer_truncated) = fit_hints(&keys, area.width.saturating_sub(4) as usize);
-        let footer_height = 3;
+        // 正常窗口让操作提示归属各面板；极矮窗口保留原紧凑键盘退路。
+        let normal = area.height >= 12;
+        let footer_height = if normal { 0 } else { 3 };
+        let status_height = u16::from(normal);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(3),
                 Constraint::Length(footer_height),
+                Constraint::Length(status_height),
             ])
             .split(area);
-
         self.render_top(f, chunks[0]);
-        // 弹层激活时抑制图片协议；文字底板仍保留，稍后只降低其对比度。
+        if status_height > 0 {
+            self.render_status(f, chunks[3]);
+        }
         self.render_body(f, chunks[1]);
-        self.render_bottom(f, chunks[2], vec![footer_row], footer_truncated);
+        if footer_height > 0 {
+            let (_, keys) = self.footer_hint();
+            let keys = self.bound_hint(keys);
+            let (row, truncated) = fit_hints(&keys, area.width.saturating_sub(4) as usize);
+            self.render_bottom(f, chunks[2], vec![row], truncated);
+        }
         let top_overlay = self.show_help || (self.show_notice && self.notice_panel.is_some());
         if self.mode != Mode::Browse && !top_overlay {
             // 最上层弹框统一处理背景，避免帮助/通知让底板重复变暗。
@@ -3835,24 +3810,33 @@ impl App {
         }
 
         if let (Mode::Commit, Some(panel)) = (self.mode, self.commit.as_mut()) {
-            panel.render_with_bindings(f, theme::centered(area, 80, 85, 30, 8), &self.keymap);
+            panel.render_with_bindings(f, area, &self.keymap);
+            self.mouse.dialog = Some(panel.mouse_layout().panel);
         }
         if let (Mode::Diff, Some(panel)) = (self.mode, self.diff.as_mut()) {
             if panel.kind() != PreviewKind::Image
-                || (!self.show_help && !self.show_notice && self.notice.is_none()) {
-                panel.render_with_bindings(f, theme::centered(area, 92, 92, 30, 8), &self.keymap, super::keymap::Context::Diff);
+                || (!self.show_help && !self.show_notice && self.notice.is_none())
+            {
+                let rect = theme::centered(area, 92, 92, 30, 8);
+                panel.render_with_bindings(f, rect, &self.keymap, super::keymap::Context::Diff);
+                self.mouse.dialog = Some(rect);
             }
         }
         if let (Mode::Log, Some(panel)) = (self.mode, self.logpanel.as_mut()) {
-            panel.render_with_bindings(f, theme::centered(area, 92, 88, 30, 8), &self.keymap);
+            let rect = theme::centered(area, 92, 88, 30, 8);
+            panel.render_with_bindings(f, rect, &self.keymap);
+            self.mouse.dialog = Some(rect);
         }
         if let (Mode::Projects, Some(panel)) = (self.mode, self.projects.as_mut()) {
-            panel.render_with_bindings(f, theme::centered(area, 84, 76, 40, 10), &self.keymap);
+            let rect = theme::centered(area, 84, 76, 40, 10);
+            panel.render_with_bindings(f, rect, &self.keymap);
+            self.mouse.dialog = Some(rect);
         }
 
         // 日志：加载中 / 失败 / 正常，三种状态都要有明确画面
         if self.mode == Mode::Log && self.logpanel.is_none() {
             let rect = theme::centered(area, 60, 40, 30, 8);
+            self.mouse.dialog = Some(rect);
             theme::clear_popup(f, rect);
 
             // 失败优先于"加载中"：错误已经有了，别再转圈
@@ -3895,14 +3879,17 @@ impl App {
 
         if let (Mode::Confirm, Some(panel)) = (self.mode, self.confirm.as_mut()) {
             panel.render(f, area);
+            self.mouse.dialog = panel.mouse_area();
         }
         // 冲突面板自己按 area 算居中，不套 centered_rect
         if let (Mode::Conflict, Some(panel)) = (self.mode, self.conflict.as_mut()) {
             let root = self.root.clone();
             panel.render(f, area, &root);
+            self.mouse.dialog = panel.mouse_area();
         }
         if self.mode == Mode::Conflict && self.conflict.is_none() {
             let rect = theme::centered(area, 60, 25, 30, 8);
+            self.mouse.dialog = Some(rect);
             theme::clear_popup(f, rect);
             loading::Loading::new("扫描冲突", self.busy_ms())
                 .detail(Some("正在检查工作副本的冲突标记"))
@@ -3913,22 +3900,31 @@ impl App {
             // 16 行是硬下限：外框 2 + 4 个字段 ×3 + 凭证 1 + 提示 1。
             // 终端太矮时按百分比算出的高度会把字段压没（内容区归零，
             // 表现为"输入了却看不见"，极容易误判成键盘坏了）。
-            panel.render_with_bindings(f, centered_rect_min(70, 55, 16, area), &self.keymap);
+            let rect = centered_rect_min(70, 55, 16, area);
+            panel.render_with_bindings(f, rect, &self.keymap);
+            self.mouse.dialog = Some(rect);
         }
 
         if self.mode == Mode::Workflow {
             if let Some(panel) = self.workflow.as_ref() {
-                panel.render_with_bindings(f, centered_rect_min(90, 75, 18, area), &self.keymap);
+                let rect = centered_rect_min(90, 75, 18, area);
+                panel.render_with_bindings(f, rect, &self.keymap);
+                self.mouse.dialog = Some(rect);
             }
         }
 
         // 仓库浏览：整屏浮层（要显示层级和详情，弹出框尺寸不够）
         if self.mode == Mode::Repo {
             match self.repo.as_mut() {
-                Some(p) => p.render_with_bindings(f, theme::centered(area, 92, 90, 30, 8), &self.keymap),
+                Some(p) => {
+                    let rect = theme::centered(area, 92, 90, 30, 8);
+                    p.render_with_bindings(f, rect, &self.keymap);
+                    self.mouse.dialog = Some(rect);
+                }
                 None => {
                     // panel 还没建好（理论上不会），至少别黑屏
                     let rect = theme::centered(area, 60, 25, 30, 8);
+                    self.mouse.dialog = Some(rect);
                     theme::clear_popup(f, rect);
                     loading::Loading::new("连接仓库", self.busy_ms())
                         .detail(Some("正在读取远端目录"))
@@ -3939,12 +3935,14 @@ impl App {
 
         if self.mode == Mode::CommitHistory {
             if let Some(panel) = self.commit_history.as_mut() {
-                panel.render_with_bindings(f, theme::centered(area, 92, 88, 30, 10), &self.keymap);
+                let rect = theme::centered(area, 92, 88, 30, 10);
+                panel.render_with_bindings(f, rect, &self.keymap);
+                self.mouse.dialog = Some(rect);
             }
         }
         // 搜索条属于当前页面，必须在页面之后绘制，避免历史面板把输入框盖住。
         if let Some(target) = self.searching {
-            let y = chunks[2].y.saturating_sub(2);
+            let y = chunks[3].y.saturating_sub(2);
             let rect = Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
             let label = match target {
                 SearchFor::Tree => "搜索文件",
@@ -3970,31 +3968,39 @@ impl App {
                 help_area.height = 18;
             }
             self.help_panel.render(f, help_area);
+            self.mouse.dialog = Some(help_area);
         }
         if self.show_notice {
             if let Some(panel) = self.notice_panel.as_mut() {
                 theme::modal_mask(f, area);
                 panel.render_with_bindings(f, area, &self.keymap);
+                self.mouse.dialog = panel.mouse_area();
             }
         } else if !self.show_help {
             let context = self.key_context();
+            let toast_area = if self.mode == Mode::Commit {
+                super::panels::commit::toast_area(area)
+            } else {
+                super::panels::notice::toast_area(area, self.mouse.dialog)
+            };
             if let Some(panel) = self.notice_panel.as_mut() {
                 let key = self.keymap.label_in("global.notice", context);
-                panel.render_toast(f, area, &key);
+                if let Some(toast_area) = toast_area {
+                    panel.render_toast(f, toast_area, &key);
+                }
             }
         }
         self.render_key_sequence(f, area);
+        self.render_mouse_overlay(f, area);
     }
 
-    /// 顶栏：一行三段，各自截断。
-    ///
-    /// 之前是两行、用 `Paragraph` 直接拼 `Span`：既不 wrap 也不 truncate，
-    /// 窄窗口下右侧内容被 buffer 静默裁掉 —— 而最右边放的正是仓库标题
-    /// （分支@版本号），最重要的上下文最先消失。
-    ///
-    /// 现在按重要性分配宽度：左段（仓库标识）永不压缩，中段（状态计数）
-    /// 先让位，右段（任务/刷新态）其次。
+    /// 项目与工具固定在顶栏两端；剩余区域按仓库标识、任务态、计数的优先级压缩。
     fn render_top(&mut self, f: &mut Frame, area: Rect) {
+        f.render_widget(
+            ratatui::widgets::Block::default().style(theme::Theme::panel()),
+            area,
+        );
+        let area = self.render_workbench_tools(f, area);
         let title = Span::styled(
             format!(" {} ", tail_of(&self.title, 40)),
             theme::Theme::title(),
@@ -4119,19 +4125,32 @@ impl App {
     }
 
     fn render_body(&mut self, f: &mut Frame, area: Rect) {
-        let (tree_area, preview_area) = body_regions(area);
-        self.preview_visible = preview_area.is_some();
+        // 分栏间隙与面板同底色，避免露出深色画布形成贯穿工作台的黑条。
+        f.render_widget(ratatui::widgets::Block::default().style(theme::Theme::panel()), area);
+        let workbench = shell::Workbench::new(area);
+        let (tree_area, preview_area) = (workbench.tree, workbench.preview);
+        self.compact_preview = workbench.compact;
         // 缩窗隐藏预览或刷新后没有选中项时，不能把焦点留在不可操作的面板。
-        if !self.preview_visible || self.preview.is_none() {
+        if preview_area.is_none() || self.preview.is_none() {
             self.preview_focused = false;
         }
-        self.tree.render(f, tree_area, !self.preview_focused);
+        self.preview_visible =
+            preview_area.is_some() && (!workbench.compact || self.preview_focused);
+        if !workbench.compact || !self.preview_focused {
+            self.tree.render_with_bindings(f, tree_area, !self.preview_focused, &self.keymap);
+            self.main_hit(tree_area, mouse::Target::Tree);
+        }
+        if !self.preview_visible {
+            self.drag = None;
+            return;
+        }
         let Some(preview_area) = preview_area else {
             if matches!(self.drag, Some(DragBar::Preview(_))) {
                 self.drag = None;
             }
             return;
         };
+        self.main_hit(preview_area, mouse::Target::Preview);
 
         match self.preview.as_mut() {
             Some(p) if p.kind() != PreviewKind::Image
@@ -4153,6 +4172,14 @@ impl App {
                     preview_area,
                 );
             }
+        }
+        if workbench.compact {
+            // 单栏阅读时提供局部返回按钮，移除全局导航后鼠标仍可返回文件树。
+            let label = " 返回文件 ";
+            let width = theme::display_width(label).min(preview_area.width.saturating_sub(2) as usize) as u16;
+            let back = Rect::new(preview_area.right() - 1 - width, preview_area.y, width, 1);
+            f.render_widget(Paragraph::new(label).style(theme::Theme::keycap()), back);
+            self.main_hit(back, mouse::Target::FocusTree);
         }
     }
 
@@ -4296,7 +4323,7 @@ impl App {
 fn body_regions(area: Rect) -> (Rect, Option<Rect>) {
     // 左右分栏：文件树固定 40 列（再宽也只是让路径少截几个字），
     // 剩下的全给预览 —— 预览才是越宽越有用的那一块。
-    if area.width >= 88 && area.height >= 8 {
+    if area.width >= 80 && area.height >= 8 {
         let left = (area.width * 45 / 100).clamp(28, 40);
         let regions = Layout::default()
             .direction(Direction::Horizontal)
@@ -4764,10 +4791,10 @@ mod layout_tests {
         assert_eq!(tree.y, preview.y);
         assert_eq!(tree.right(), preview.x);
         assert!(tree.width >= 40);
-        let (tree, preview) = body_regions(Rect::new(5, 3, 80, 16));
+        let (tree, preview) = body_regions(Rect::new(5, 3, 79, 16));
         let preview = preview.unwrap();
-        assert_eq!(tree.width, 80);
-        assert_eq!(preview.width, 80);
+        assert_eq!(tree.width, 79);
+        assert_eq!(preview.width, 79);
         assert_eq!(tree.bottom(), preview.y);
         for area in [Rect::new(0, 0, 140, 5), Rect::new(0, 0, 30, 20)] {
             assert_eq!(body_regions(area), (area, None));
@@ -6251,16 +6278,17 @@ mod refresh_tests {
                 .flat_map(|c| c.symbol().chars())
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            assert!(text.contains("自动刷新"), "{width}×{height} 缺少刷新状态");
             assert!(text.contains("new.txt"), "{width}×{height} 必须能看到文件");
             if width >= 40 {
-                assert!(text.contains("a添加当前"));
-                assert!(text.contains("?帮助"));
+                assert!(text.contains("自动刷新"), "{width}×{height} 缺少刷新状态");
+                assert!(text.contains("a添加"));
+                let help = app.mouse.target_rect(mouse::Target::Command(crate::tui::keymap::Action::Help))
+                    .expect("顶栏必须保留帮助工具入口");
+                assert_eq!(help.y, 0);
                 assert!(text.contains("q退出"));
             }
-            // 单行底栏在窄窗裁剪中间项；空间足够时才要求显示批量添加。
+            // 常用操作归入当前项提示；顶栏空间足够时继续展示未纳管计数。
             if width >= 80 {
-                assert!(text.contains("A批量添加"));
                 // 顶栏也按宽度裁剪；窄窗优先保留项目名和刷新状态。
                 assert!(text.contains("未纳管1"));
             }
@@ -6367,8 +6395,9 @@ mod refresh_tests {
         let mut narrow =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 20)).unwrap();
         draw(&mut app, &mut narrow);
-        assert!(!app.preview_focused);
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        assert!(app.preview_focused, "窄屏单栏应保留当前预览页与阅读位置");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
         assert!(!app.preview_focused);
         draw(&mut app, &mut terminal);
         app.preview = None;

@@ -58,9 +58,9 @@ svn_path = ""
 # 修改后重新启动；NO_COLOR 环境变量优先。
 theme = "catppuccin"
 # 启动时是否捕获鼠标。
-# 开了能拖滚动条，代价是终端的文本选择复制失效 ——
-# diff 里复制路径是刚需，所以默认关。TUI 里按 M 可随时切换。
-mouse = false
+# 默认开启点选、勾选、滚轮；关闭后恢复终端拖选复制。
+# 文件树与预览中可用 M 切换；状态栏显示当前状态。
+mouse = true
 
 # 变更排序：status / path / time
 sort = "status"

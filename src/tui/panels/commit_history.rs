@@ -1,6 +1,6 @@
 //! 从 SVN 读取本人曾经使用的提交说明；回填只是编辑草稿，不执行提交。
 
-use crate::tui::keymap::KeyMap;
+use crate::tui::{keymap::KeyMap, panels::notice::Level};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -17,6 +17,7 @@ pub enum Action {
     Close,
     Load { author: String, before: Option<u64> },
     Insert { revision: u64, message: String },
+    Copy { revision: u64, message: String },
 }
 
 pub struct CommitHistoryPanel {
@@ -30,6 +31,7 @@ pub struct CommitHistoryPanel {
     scanned: usize,
     loading: bool,
     error: Option<String>,
+    feedback: Option<(Level, String)>,
     scroll: usize,
     viewport: usize,
     rows: usize,
@@ -48,6 +50,7 @@ impl CommitHistoryPanel {
             scanned: 0,
             loading: false,
             error: None,
+            feedback: None,
             scroll: 0,
             viewport: 0,
             rows: 0,
@@ -58,6 +61,7 @@ impl CommitHistoryPanel {
         self.editing
     }
 
+    /// 主面板入口只复制说明，不修改提交草稿。
     pub fn read_only(author: String) -> Self {
         let mut panel = Self::new(author);
         panel.allow_insert = false;
@@ -66,6 +70,11 @@ impl CommitHistoryPanel {
 
     pub fn is_loading(&self) -> bool {
         self.loading
+    }
+
+    pub fn feedback(&mut self, level: Level, message: String) {
+        // 剪贴板反馈独立于查询状态，不能把仍在读取的分页误标为结束。
+        self.feedback = Some((level, message));
     }
 
     pub fn insert_author(&mut self, text: &str) {
@@ -78,7 +87,7 @@ impl CommitHistoryPanel {
     pub fn query(&mut self) -> Action {
         let author = self.author.trim().to_string();
         if author.is_empty() {
-            self.error = Some("请填写 SVN 登录用户名；按作者精确匹配，不使用电脑用户名猜测".into());
+            self.error = Some("请输入你的 SVN 用户名，再按 Enter 查看历史说明".into());
             return Action::None;
         }
         self.author = author.clone();
@@ -86,6 +95,7 @@ impl CommitHistoryPanel {
         self.editing = false;
         self.loading = true;
         self.error = None;
+        self.feedback = None;
         self.entries.clear();
         self.selection.select(None);
         self.next_before = None;
@@ -161,7 +171,10 @@ impl CommitHistoryPanel {
         let max = self.rows.saturating_sub(self.viewport);
         match key.code {
             KeyCode::Char('q') => return Action::Close,
-            KeyCode::F(2) => self.editing = true,
+            KeyCode::F(2) => {
+                self.editing = true;
+                self.feedback = None;
+            }
             KeyCode::Char('r' | 'R') if !self.loading => return self.query(),
             KeyCode::Char('n' | 'N') if !self.loading => {
                 if let Some(before) = self.next_before {
@@ -172,11 +185,18 @@ impl CommitHistoryPanel {
                     };
                 }
             }
-            KeyCode::Enter if self.allow_insert => {
+            KeyCode::Enter => {
                 if let Some(entry) = self.selected().filter(|entry| !entry.msg.trim().is_empty()) {
-                    return Action::Insert {
-                        revision: entry.revision,
-                        message: entry.msg.clone(),
+                    return if self.allow_insert {
+                        Action::Insert {
+                            revision: entry.revision,
+                            message: entry.msg.clone(),
+                        }
+                    } else {
+                        Action::Copy {
+                            revision: entry.revision,
+                            message: entry.msg.clone(),
+                        }
                     };
                 }
             }
@@ -189,11 +209,13 @@ impl CommitHistoryPanel {
                     .min(self.entries.len() - 1);
                 self.selection.select(Some(next));
                 self.scroll = 0;
+                self.feedback = None;
             }
             KeyCode::Up | KeyCode::Char('k') if !self.entries.is_empty() => {
                 let next = self.selection.selected().unwrap_or(0).saturating_sub(1);
                 self.selection.select(Some(next));
                 self.scroll = 0;
+                self.feedback = None;
             }
             KeyCode::Char('J') => self.scroll = self.scroll.saturating_add(1).min(max),
             KeyCode::Char('K') => self.scroll = self.scroll.saturating_sub(1),
@@ -212,153 +234,218 @@ impl CommitHistoryPanel {
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear_popup(f, area);
+        let action = if self.allow_insert {
+            "插入说明"
+        } else {
+            "复制说明"
+        };
         let block = theme::block()
             .borders(Borders::ALL)
-            .title(" 本人提交说明 · 来自 SVN ")
+            .title(format!(" 本人提交历史 · 选择并{action} "))
             .border_style(theme::Theme::border_active());
         let inner = block.inner(area);
         f.render_widget(block, area);
+        let status = self
+            .feedback
+            .clone()
+            .or_else(|| {
+                self.error
+                    .as_ref()
+                    .map(|error| (Level::Error, error.clone()))
+            })
+            .or_else(|| {
+                self.loading
+                    .then(|| (Level::Info, "正在读取你的提交历史…".into()))
+            });
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(if self.editing { 3 } else { 1 }),
                 Constraint::Min(1),
-                Constraint::Length(2),
+                Constraint::Length(1 + u16::from(status.is_some())),
             ])
             .split(inner);
-        let author = theme::block()
-            .borders(Borders::ALL)
-            .title(if self.editing {
-                " SVN 用户名 · Enter 查询 ".to_owned()
-            } else {
-                format!(" SVN 用户名 · {} 修改 ", bindings.label("personal.edit_author"))
-            })
-            .border_style(if self.editing {
-                theme::Theme::border_active()
-            } else {
-                theme::Theme::border()
-            });
-        let author_body = author.inner(chunks[0]);
-        f.render_widget(author, chunks[0]);
-        let value = if self.editing {
-            format!("{}▏", self.author)
-        } else {
-            self.author.clone()
+        let primary = |id: &str| {
+            bindings
+                .label(id)
+                .split(" / ")
+                .next()
+                .unwrap_or("未绑定")
+                .to_owned()
         };
-        f.render_widget(
-            Paragraph::new(theme::fit(&value, author_body.width as usize)),
-            author_body,
-        );
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
-            .split(chunks[1]);
-        let title = format!(" 已提交 · {} 条 ", self.entries.len());
-        let items: Vec<ListItem> = self
-            .entries
-            .iter()
-            .map(|entry| {
-                ListItem::new(vec![
-                    Line::from(Span::styled(
+        if self.editing {
+            let author = theme::block()
+                .borders(Borders::ALL)
+                .title(" SVN 用户名 ")
+                .border_style(theme::Theme::border_active());
+            let body = author.inner(chunks[0]);
+            f.render_widget(author, chunks[0]);
+            f.render_widget(
+                Paragraph::new(theme::fit(
+                    &format!("{}▏", self.author),
+                    body.width as usize,
+                )),
+                body,
+            );
+        } else {
+            f.render_widget(
+                Paragraph::new(theme::fit(
+                    &format!(
+                        " 用户名：{} · {} 修改用户名",
+                        self.applied_author,
+                        primary("personal.edit_author")
+                    ),
+                    chunks[0].width as usize,
+                ))
+                .style(theme::Theme::dim()),
+                chunks[0],
+            );
+        }
+
+        if self.editing && self.entries.is_empty() {
+            let instruction = format!(
+                "输入你的 SVN 用户名，查看你在当前项目提交过的说明。\n\n历史会以列表显示，选择一条后按 Enter {action}。"
+            );
+            let lines = super::notice::wrap_text(&instruction, chunks[1].width);
+            f.render_widget(
+                Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>()),
+                chunks[1],
+            );
+        } else {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(chunks[1]);
+            let title = if self.loading && self.entries.is_empty() {
+                " 历史说明 · 读取中 ".to_owned()
+            } else if cols[0].width < 20 {
+                format!(" {} 条 ", self.entries.len())
+            } else {
+                format!(" 历史说明 · {} 条 ", self.entries.len())
+            };
+            let items: Vec<ListItem> = self
+                .entries
+                .iter()
+                .map(|entry| {
+                    ListItem::new(vec![
+                        Line::from(Span::styled(
+                            format!(
+                                "r{} · {}",
+                                entry.revision,
+                                entry.date.get(..10).unwrap_or(&entry.date)
+                            ),
+                            theme::Theme::dim(),
+                        )),
+                        Line::from(theme::fit(
+                            entry.subject(),
+                            cols[0].width.saturating_sub(4) as usize,
+                        )),
+                    ])
+                })
+                .collect();
+            f.render_stateful_widget(
+                List::new(items)
+                    .block(theme::block().borders(Borders::ALL).title(title))
+                    .highlight_style(theme::Theme::selected())
+                    .highlight_symbol("› "),
+                cols[0],
+                &mut self.selection,
+            );
+            let detail = theme::block().borders(Borders::ALL).title(" 完整说明 ");
+            let body = detail.inner(cols[1]);
+            f.render_widget(detail, cols[1]);
+            let message = self
+                .selected()
+                .map(|entry| entry.msg.clone())
+                .unwrap_or_else(|| {
+                    if self.loading {
+                        "正在读取你的提交说明…".into()
+                    } else if let Some(error) = &self.error {
                         format!(
-                            "r{} · {}",
-                            entry.revision,
-                            entry.date.get(..10).unwrap_or(&entry.date)
-                        ),
-                        theme::Theme::dim(),
-                    )),
-                    Line::from(theme::fit(
-                        entry.msg.lines().next().unwrap_or("（空说明）"),
-                        cols[0].width.saturating_sub(4) as usize,
-                    )),
-                ])
-            })
-            .collect();
-        f.render_stateful_widget(
-            List::new(items)
-                .block(theme::block().borders(Borders::ALL).title(title))
-                .highlight_style(theme::Theme::selected())
-                .highlight_symbol("› "),
-            cols[0],
-            &mut self.selection,
-        );
-        let detail = theme::block().borders(Borders::ALL).title(" 完整说明 ");
-        let body = detail.inner(cols[1]);
-        f.render_widget(detail, cols[1]);
-        let message = self
-            .selected()
-            .map(|entry| entry.msg.clone())
-            .unwrap_or_else(|| {
-                if self.loading {
-                    "正在从 SVN 读取本人已提交的说明…".into()
-                } else if self.editing {
-                    "填写 SVN 用户名后查询当前项目的本人提交说明。\n只展示作者精确匹配的记录。"
-                        .into()
-                } else if self.next_before.is_some() {
-                    format!("本批次未匹配到本人记录，按 {} 继续查找更早记录。", bindings.label("personal.more"))
-                } else {
-                    "没有匹配的本人提交说明。请检查 SVN 用户名，也可能没有当前路径的历史读取权限。"
-                        .into()
-                }
-            });
-        let rows = super::notice::wrap_text(&message, body.width);
-        self.viewport = body.height as usize;
-        self.rows = rows.len();
-        self.scroll = self.scroll.min(self.rows.saturating_sub(self.viewport));
-        let lines: Vec<Line> = rows
-            .into_iter()
-            .skip(self.scroll)
-            .take(self.viewport)
-            .map(Line::from)
-            .collect();
-        f.render_widget(Paragraph::new(lines), body);
+                            "读取失败：{error}\n按 {} 重试，或按 {} 修改用户名。",
+                            primary("personal.refresh"),
+                            primary("personal.edit_author")
+                        )
+                    } else if self.next_before.is_some() {
+                        format!(
+                            "这批记录中没有你的提交说明。\n按 {} 查看更早的记录。",
+                            primary("personal.more")
+                        )
+                    } else {
+                        "当前项目中没有找到你的提交说明。\n请检查用户名是否与 SVN 提交记录一致。"
+                            .into()
+                    }
+                });
+            let rows = super::notice::wrap_text(&message, body.width);
+            self.viewport = body.height as usize;
+            self.rows = rows.len();
+            self.scroll = self.scroll.min(self.rows.saturating_sub(self.viewport));
+            let lines = rows
+                .into_iter()
+                .skip(self.scroll)
+                .take(self.viewport)
+                .map(Line::from)
+                .collect::<Vec<_>>();
+            f.render_widget(Paragraph::new(lines), body);
+        }
+
+        // 只展示一套操作提示；错误、读取和复制反馈另占一行，不能遮住主要动作。
         let back = if self.allow_insert {
             "提交框"
         } else {
             "主面板"
         };
-        let status = self.error.clone().unwrap_or_else(|| {
-            if self.loading {
-                format!("读取中… · Esc 返回{back}，草稿保持不变")
-            } else if self.editing {
-                format!("填写 SVN 用户名 · Enter 查询 · Esc 返回{back}")
-            } else {
-                format!(
-                    "检查 {} 条候选 · {} · {}",
-                    self.scanned,
-                    if self.next_before.is_some() {
-                        format!("{} 查找更早", bindings.label("personal.more"))
-                    } else {
-                        "已到末尾".to_owned()
-                    },
-                    if self.allow_insert {
-                        "Enter 插入光标位置"
-                    } else {
-                        "只读查看"
-                    }
-                )
-            }
-        });
-        let keys = if self.editing {
-            format!("Enter 查询 · {} 修改作者", bindings.label("personal.edit_author"))
+        let escape = if chunks[2].width >= 60 {
+            format!(" · Esc 返回{back}")
         } else {
-            format!("{} / {} 选择 · {} / {} 阅读 · {} 修改作者",
-                bindings.label("navigation.up").split(" / ").next().unwrap_or("未绑定"),
-                bindings.label("navigation.down").split(" / ").next().unwrap_or("未绑定"),
-                bindings.label("navigation.page_up").split(" / ").next().unwrap_or("未绑定"),
-                bindings.label("navigation.page_down").split(" / ").next().unwrap_or("未绑定"),
-                bindings.label("personal.edit_author"))
+            " · Esc 返回".to_owned()
         };
-        let escape = format!(" · Esc 返回{back}");
         let key_width = (chunks[2].width as usize).saturating_sub(theme::display_width(&escape));
-        let keys = format!("{}{}", theme::fit(&keys, key_width), escape);
-        f.render_widget(
-            Paragraph::new(vec![
-                Line::from(theme::fit(&status, chunks[2].width as usize)),
-                Line::from(theme::fit(&keys, chunks[2].width as usize)),
-            ]),
-            chunks[2],
-        );
+        let candidates = if self.editing {
+            vec!["Enter 查看历史".to_owned()]
+        } else {
+            let more = self
+                .next_before
+                .map(|_| format!(" · {} 更早", primary("personal.more")))
+                .unwrap_or_default();
+            let verb = if self.allow_insert {
+                "插入"
+            } else {
+                "复制"
+            };
+            vec![
+                format!(
+                    "Enter {verb}全文 · {}/{} 选择 · {}/{} 阅读{more} · {} 修改用户名",
+                    primary("navigation.up"),
+                    primary("navigation.down"),
+                    primary("navigation.page_up"),
+                    primary("navigation.page_down"),
+                    primary("personal.edit_author")
+                ),
+                format!(
+                    "Enter {verb} · {}/{} 选择",
+                    primary("navigation.up"),
+                    primary("navigation.down")
+                ),
+                format!("Enter {verb}"),
+            ]
+        };
+        let keys = candidates
+            .into_iter()
+            .find(|hint| theme::display_width(hint) <= key_width)
+            .unwrap_or_default();
+        let mut footer = Vec::new();
+        if let Some((level, message)) = status {
+            footer.push(Line::from(Span::styled(
+                theme::fit(&message, chunks[2].width as usize),
+                level.style(),
+            )));
+        }
+        footer.push(Line::from(theme::fit(
+            &format!("{keys}{escape}"),
+            chunks[2].width as usize,
+        )));
+        f.render_widget(Paragraph::new(footer), chunks[2]);
     }
 }
 
@@ -484,5 +571,87 @@ mod tests {
                 "{width}×{height} 必须能看到本人说明末尾"
             );
         }
+    }
+
+    #[test]
+    fn main_panel_copies_the_complete_selected_message_and_skips_empty_messages() {
+        let mut panel = CommitHistoryPanel::read_only("alice".into());
+        panel.query();
+        let original = "  完整说明\n\n第二行含中文与空格  \n";
+        panel.loaded(
+            AuthorLogPage {
+                entries: vec![entry("alice", original, 2), entry("alice", " \n", 1)],
+                next_before: Some(1),
+                scanned: 2,
+            },
+            false,
+        );
+        match panel.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            Action::Copy { revision, message } => {
+                assert_eq!(revision, 2);
+                assert_eq!(message, original);
+            }
+            _ => panic!("主面板 Enter 应复制选中的完整说明"),
+        }
+        // 复制反馈不能打断仍在读取的分页。
+        panel.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE));
+        panel.feedback(Level::Success, "已复制".into());
+        assert!(panel.is_loading());
+        panel.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(panel.feedback.is_none());
+        assert!(matches!(
+            panel.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn personal_history_prioritizes_the_list_and_copy_hint_after_query() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let screen = |panel: &mut CommitHistoryPanel, width| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+            terminal
+                .draw(|frame| panel.render(frame, frame.area()))
+                .unwrap()
+                .buffer
+                .content
+                .iter()
+                .flat_map(|cell| cell.symbol().chars())
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        };
+        let mut panel = CommitHistoryPanel::read_only(String::new());
+        let setup = screen(&mut panel, 100);
+        assert!(setup.contains("SVN用户名") && setup.contains("Enter查看历史"));
+        assert!(!setup.contains("0条"), "尚未查询不能显示成空历史");
+        panel.insert_author("alice");
+        panel.query();
+        panel.loaded(
+            AuthorLogPage {
+                entries: vec![entry("alice", "我的提交说明", 7)],
+                next_before: None,
+                scanned: 1,
+            },
+            false,
+        );
+        for width in [30, 80, 140] {
+            let text = screen(&mut panel, width);
+            assert!(text.contains("Enter复制"));
+            assert!(text.contains("Esc返回"));
+            assert!(text.contains("1条"));
+            for obsolete in ["Enter查询", "只读查看", "检查1条候选"] {
+                assert!(!text.contains(obsolete), "不应再显示 {obsolete}");
+            }
+            assert!(panel.viewport >= 10, "查询后正文应得到释放的输入区高度");
+        }
+        panel.feedback(Level::Error, "复制失败，可按 Enter 重试".into());
+        let failed = screen(&mut panel, 100);
+        assert!(failed.contains("复制失败") && failed.contains("Enter复制"));
+        assert_eq!(panel.selected().unwrap().revision, 7);
+        panel.failed("更早记录读取失败".into());
+        panel.feedback(Level::Success, "已复制完整说明".into());
+        assert!(screen(&mut panel, 100).contains("已复制完整说明"));
+        panel.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(panel.feedback.is_none(), "修改用户名后不能沿用上次复制反馈");
     }
 }

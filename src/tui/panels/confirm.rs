@@ -21,7 +21,7 @@ use ratatui::{
 };
 
 use crate::policy::{danger_of, Danger, Op};
-use crate::tui::theme;
+use crate::tui::{icons, theme};
 
 /// 确认框里的可切换开关。
 ///
@@ -146,6 +146,7 @@ pub struct ConfirmPanel {
     focus: Option<Focus>,
     /// 条目可裁剪时才存在。不存在 = 老行为：整份清单一起执行。
     picks: Option<Picks>,
+    mouse_area: Option<Rect>,
 }
 
 impl ConfirmPanel {
@@ -169,6 +170,7 @@ impl ConfirmPanel {
             field: None,
             focus: None,
             picks: None,
+            mouse_area: None,
         }
     }
 
@@ -439,6 +441,10 @@ impl ConfirmPanel {
         ])
     }
 
+    pub(crate) fn mouse_area(&self) -> Option<Rect> {
+        self.mouse_area
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         let adding = matches!(self.action, ConfirmAction::Add(_));
         let reverting = matches!(self.action, ConfirmAction::Revert(_));
@@ -450,6 +456,7 @@ impl ConfirmPanel {
             theme::centered(area, 70, 80, 30, 8)
         };
         theme::clear_popup(f, pop);
+        self.mouse_area = Some(pop);
 
         let accent = self.accent();
         // 危险级写进标题：`svn rm` 关掉「保留本地文件」时这里从「中危」变「高危·不可撤销」。
@@ -457,7 +464,7 @@ impl ConfirmPanel {
             .borders(Borders::ALL)
             .title(Line::from(vec![
                 Span::styled(
-                    format!(" {} ", self.title),
+                    format!(" {} {} ", icons::WARNING, self.title),
                     Style::default().fg(accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(

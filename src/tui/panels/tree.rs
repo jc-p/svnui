@@ -11,7 +11,7 @@ use std::{
 
 use ratatui::{
     text::{Line, Span},
-    widgets::{Borders, ScrollbarOrientation},
+    widgets::{Borders, Padding, Paragraph, ScrollbarOrientation},
     Frame,
 };
 use tui_components::tree::TreeMode as ComponentMode;
@@ -20,7 +20,11 @@ use tui_components::tree::{
 };
 
 use super::Item;
-use crate::tui::theme;
+use crate::tui::{
+    icons,
+    keymap::{Context, KeyMap},
+    theme,
+};
 
 pub type Node = tui_components::tree::Node<SvnData>;
 
@@ -44,6 +48,8 @@ impl From<TreeMode> for ComponentMode {
 pub struct SvnData {
     pub sign: char,
     pub xy: String,
+    /// 加载条目时缓存，避免每帧为每个文件重复解析扩展名。
+    pub icon: &'static str,
 }
 
 impl Default for SvnData {
@@ -51,6 +57,7 @@ impl Default for SvnData {
         Self {
             sign: ' ',
             xy: String::new(),
+            icon: icons::FILE,
         }
     }
 }
@@ -74,11 +81,11 @@ impl EntryData for SvnData {
                 worst
             },
             xy: self.xy.clone(),
+            icon: self.icon,
         }
     }
 
     fn decoration(&self, is_dir: bool) -> RowDecoration {
-        let style = theme::for_sign(self.sign);
         let suffix = if !is_dir
             && self
                 .xy
@@ -93,8 +100,21 @@ impl EntryData for SvnData {
             Vec::new()
         };
         RowDecoration {
-            label_style: style,
-            prefix: vec![Span::styled(format!("{} ", self.sign), style)],
+            label_style: theme::Theme::text(),
+            prefix: vec![
+                // 徽章只强调状态字母，分隔空格沿用行底色；保留列宽和鼠标命中位置。
+                Span::styled(self.sign.to_string(), theme::Theme::badge(self.sign)),
+                Span::raw(" "),
+                Span::styled(
+                    format!("{} ", if is_dir { icons::FOLDER } else { self.icon }),
+                    if is_dir {
+                        theme::Theme::dir()
+                    } else {
+                        // 文件类型属于辅助信息，避免与勾选、SVN 状态争夺强调色。
+                        theme::Theme::dim()
+                    },
+                ),
+            ],
             suffix,
         }
     }
@@ -199,16 +219,60 @@ impl TreePanel {
             .collect()
     }
 
-    fn title(&self, width: u16) -> &'static str {
-        match (self.mode(), width < 44) {
-            (TreeMode::Changed, true) => " 改动 · T切换 ",
-            (TreeMode::All, true) => " 全部文件 · T切换 ",
-            (TreeMode::Changed, false) => " [改动] / 全部文件 · T切换 ",
-            (TreeMode::All, false) => " 改动 / [全部文件] · T切换 ",
-        }
+    fn title(&self) -> String {
+        let mode = match self.mode() {
+            TreeMode::Changed => "改动",
+            TreeMode::All => "全部",
+        };
+        format!("{} 文件 · {mode}", icons::FOLDER)
     }
 
     pub fn render(&mut self, f: &mut Frame, area: ratatui::layout::Rect, focused: bool) {
+        self.render_with_bindings(f, area, focused, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(
+        &mut self,
+        f: &mut Frame,
+        area: ratatui::layout::Rect,
+        focused: bool,
+        bindings: &KeyMap,
+    ) {
+        let key = |action| {
+            bindings
+                .label_in(action, Context::Browse)
+                .split(" / ")
+                .next()
+                .unwrap_or("未绑定")
+                .to_owned()
+        };
+        let local_hint = match self.selected() {
+            Some(node) if node.sign == '?' => format!(
+                "{} 添加  {} 预览  {} 提交",
+                key("browse.add"),
+                key("navigation.open"),
+                key("browse.commit")
+            ),
+            Some(node) if node.is_dir => format!(
+                "{} 批选  {} {}  {} 提交",
+                key("browse.select"),
+                key("navigation.open"),
+                if node.expanded { "折叠" } else { "展开" },
+                key("browse.commit")
+            ),
+            Some(node) if is_committable_sign(node.sign) => format!(
+                "{} 勾选  {} 预览  {} 提交",
+                key("browse.select"),
+                key("navigation.open"),
+                key("browse.commit")
+            ),
+            Some(_) => format!("{} 预览  {} 切换视图", key("navigation.open"), key("browse.toggle_files")),
+            None => format!(
+                "{} 切换文件视图  {} 刷新",
+                key("browse.toggle_files"),
+                key("refresh")
+            ),
+        };
         let hidden = self.inner.hidden_checked_count();
         let position = self.inner.selected_index().map_or(0, |index| index + 1);
         let mut selection = format!(
@@ -236,15 +300,26 @@ impl TreePanel {
         } else {
             "目录为空，按 R 重新扫描"
         };
-        let block = theme::block()
+        let panel_hint = area.height >= 6;
+        let mut block = theme::block()
             .borders(Borders::ALL)
-            .title(theme::focus_title(self.title(area.width), focused))
-            .title_bottom(Line::from(selection))
+            .title(theme::focus_title(self.title(), focused))
+            .title_bottom(Line::from(selection.clone()))
+            .padding(Padding::new(0, 0, 0, u16::from(panel_hint)))
             .border_style(if focused {
                 theme::Theme::border_active()
             } else {
                 theme::Theme::border()
             });
+        let toggle = format!(" {} 切换 ", key("browse.toggle_files"));
+        if theme::display_width(&selection) + theme::display_width(&toggle)
+            <= area.width.saturating_sub(2) as usize
+        {
+            block = block.title_bottom(
+                Line::from(Span::styled(toggle, theme::Theme::dim()))
+                    .alignment(ratatui::layout::Alignment::Right),
+            );
+        }
         let style = TreeStyle {
             dim: theme::Theme::dim(),
             checked: theme::Theme::checked(),
@@ -267,6 +342,19 @@ impl TreePanel {
                 },
             },
         );
+        if panel_hint {
+            let rect = ratatui::layout::Rect::new(
+                area.x + 1,
+                area.bottom() - 2,
+                area.width.saturating_sub(2),
+                1,
+            );
+            f.render_widget(
+                Paragraph::new(theme::fit(&local_hint, rect.width as usize))
+                    .style(theme::Theme::dim()),
+                rect,
+            );
+        }
     }
 }
 
@@ -279,6 +367,7 @@ fn entries(items: &[Item]) -> Vec<Entry<SvnData>> {
             data: SvnData {
                 sign: item.sign,
                 xy: item.xy.clone(),
+                icon: icons::file(&item.rel),
             },
         })
         .collect()
@@ -294,9 +383,12 @@ fn read_children(path: &Path) -> io::Result<Vec<ChildEntry<SvnData>>> {
                 return None;
             }
             Some(ChildEntry {
+                data: SvnData {
+                    icon: icons::file(&name),
+                    ..SvnData::default()
+                },
                 name,
                 is_dir: entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false),
-                data: SvnData::default(),
             })
         })
         .collect())
@@ -321,6 +413,51 @@ mod refresh_state_tests {
     use std::path::Path;
 
     #[test]
+    fn nerd_icons_preserve_status_paths_and_selection_in_both_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(tmp.path().join("说明.MD"), "# 说明\n").unwrap();
+        std::fs::create_dir(tmp.path().join("src")).unwrap();
+        let mut changes = vec![item("main.rs", 'M'), item("说明.MD", '?')];
+        for change in &mut changes {
+            change.abs = tmp.path().join(&change.rel);
+        }
+        for mode in [TreeMode::Changed, TreeMode::All] {
+            let mut tree = TreePanel::new();
+            tree.switch_mode(mode, &changes, tmp.path());
+            assert!(tree.select_path("main.rs"));
+            assert_eq!(tree.toggle_check(), Some(true));
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 10)).unwrap();
+            let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
+            let rows: Vec<String> = frame
+                .buffer
+                .content
+                .chunks(38)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect();
+            let rust_row = rows.iter().find(|row| row.contains("main.rs")).unwrap();
+            assert!(rust_row.contains(icons::file("main.rs")));
+            assert!(rust_row.contains("[x]"));
+            assert!(rust_row.contains('M'));
+            // TestBackend 的宽字符续列是空白，按文字查找时忽略这些占位列。
+            let markdown_row = rows
+                .iter()
+                .find(|row| row.replace(' ', "").contains("说明.MD"))
+                .unwrap();
+            assert!(markdown_row.contains(icons::file("说明.MD")));
+            assert!(markdown_row.contains('?'));
+            if mode == TreeMode::All {
+                assert!(rows
+                    .iter()
+                    .any(|row| row.contains("src/") && row.contains(icons::FOLDER)));
+            }
+            assert_eq!(tree.selected().unwrap().rel, "main.rs");
+            assert_eq!(tree.checked_abs(), vec![tmp.path().join("main.rs")]);
+        }
+    }
+
+    #[test]
     fn narrow_tree_keeps_mode_position_and_selection_visible() {
         let mut tree = TreePanel::new();
         tree.build_from_items(&[item("a.txt", 'M'), item("b.txt", 'M')], Path::new("/wc"));
@@ -337,7 +474,7 @@ mod refresh_state_tests {
                     .filter(|ch| !ch.is_whitespace())
                     .collect()
             };
-            assert!(row_text(0).contains("改动·T切换"));
+            assert!(row_text(0).contains("文件·改动"));
             assert!(row_text(0).contains(if focused { '●' } else { '○' }));
             assert!(row_text(7).contains("1/2·选0"));
             assert!(row_text(1).contains("›"));
@@ -402,7 +539,7 @@ mod refresh_state_tests {
         tree.set_checked("file_199.txt", true);
         let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
         let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("[x] M file_199.txt"));
+        assert!(text.contains(&format!("[x] M {} file_199.txt", icons::file("file_199.txt"))));
         assert!(!text.contains("file_000.txt"));
         assert!(tree.viewport_offset() > 0);
 
@@ -410,7 +547,7 @@ mod refresh_state_tests {
         select(&mut tree, "file_000.txt");
         let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
         let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("[ ] M file_000.txt"));
+        assert!(text.contains(&format!("[ ] M {} file_000.txt", icons::file("file_000.txt"))));
         assert_eq!(tree.viewport_offset(), 0);
     }
 
@@ -653,7 +790,7 @@ mod refresh_state_tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 10)).unwrap();
         let frame = terminal.draw(|f| tree.render(f, f.area(), true)).unwrap();
         let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("[-] M db/mysql/omc/  1/2"));
+        assert!(text.contains(&format!("[-] M {} db/mysql/omc/  1/2", icons::FOLDER)));
         select(&mut tree, "db/mysql/omc");
         assert_eq!(tree.toggle_check(), Some(true));
         assert_eq!(tree.checked_count(), 2);
