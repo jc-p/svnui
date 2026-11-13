@@ -1,6 +1,6 @@
 # Q&A
 
-适用于 svnui 0.9.2；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
+适用于 svnui 0.9.3；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
 本文集中记录实际遇到的问题；发布与源码步骤另见 [PUBLISH.md](../PUBLISH.md)，配色选项见 [主题配置](theme.md)。
 
 [下载与安装](#manual-install) · [认证与证书](#authentication) · [AI 提交信息](#ai-commit) · [外观与输入](#appearance) ·
@@ -21,33 +21,33 @@
 
 ### Q：不用在线安装脚本，怎样手动安装？
 
-以 Apple Silicon 的 0.9.2 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.9.2/svnui-0.9.2-aarch64-apple-darwin.tar.gz)
-和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.9.2/SHA256SUMS) 下载到 `~/Downloads`。
+以 Apple Silicon 的 0.9.3 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/0.9.3/svnui-0.9.3-aarch64-apple-darwin.tar.gz)
+和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/0.9.3/SHA256SUMS) 下载到 `~/Downloads`。
 
 先校验实际下载的那一个包，预期显示文件名与 `OK`：
 
 ```bash
 cd "$HOME/Downloads"
-awk '$2 == "svnui-0.9.2-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
+awk '$2 == "svnui-0.9.3-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
 ```
 
 只在校验通过后安装；Intel 用户将文件名中的 `aarch64` 换成 `x86_64`：
 
 ```bash
 mkdir -p "$HOME/.local/bin"
-tar -xzf svnui-0.9.2-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
+tar -xzf svnui-0.9.3-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
 chmod 755 "$HOME/.local/bin/svnui"
 "$HOME/.local/bin/svnui" --version
 ```
 
-预期版本为 `svnui 0.9.2`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
+预期版本为 `svnui 0.9.3`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
 不要把 `shasum -c SHA256SUMS` 对“未下载的另一架构包”的缺失提示误认为当前包损坏。
 
 ### Q：GitHub 下载失败，或者下载回来的是 HTML？
 
 优先使用 [README 的 GitCode 国内安装入口](../README.md#下载与安装)，脚本、校验清单和安装包均从国内地址取得，
 不要求下载者登录或提供 Token。不指定版本时，脚本通过 GitCode 官方 API 查询最新正式版；
-需要固定版本时可传 `--version 0.9.2`。查询或校验失败会停止安装，保留已有程序。
+需要固定版本时可传 `--version 0.9.3`。查询或校验失败会停止安装，保留已有程序。
 
 也可使用 GitHub 原始 Release 附件。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
 本项目安装脚本已包含这两项，并检查 SHA256、压缩包内容和二进制版本。
@@ -82,7 +82,7 @@ brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
 brew info jc-p/svnui/svnui
 ```
 
-预期 `brew info` 显示 0.9.2，并使用 GitCode 下载地址。然后升级：
+预期 `brew info` 显示 0.9.3，并使用 GitCode 下载地址。然后升级：
 
 ```bash
 HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade jc-p/svnui/svnui
@@ -376,9 +376,9 @@ diff 中按 `Esc` 返回原来的提交与文件选择，可以继续查看下�
 
 0.9.2 起，文本预览和 diff 自动优先按 UTF-8 解码，非 UTF-8 行兼容 GBK/GB18030；同一文件夹内混用这些编码时按行处理。显示转换不改写原文件或提交字节。
 
-升级后仍乱码时，先执行 `type -a svnui`、`svnui --version`，预期优先使用的程序版本为 `0.9.2`；若指向其他安装路径，按[程序路径检查](#old-version)处理。
+升级后仍乱码时，先执行 `type -a svnui`、`svnui --version`，预期优先使用的程序版本为 `0.9.3`；若指向其他安装路径，按[程序路径检查](#old-version)处理。
 退出已经打开的旧 TUI，再运行 `svnui tui`。只修改源码或完成编译不会自动替换已安装的程序，旧窗口也不会自动加载新二进制。
-若确认使用 0.9.2 并重开后仍有乱码，记录实际文件编码与历史修订号，再针对该样本排查；不要直接转码覆盖原 SQL。
+若确认使用 0.9.3 并重开后仍有乱码，记录实际文件编码与历史修订号，再针对该样本排查；不要直接转码覆盖原 SQL。
 
 ### Q：配置了主题，为什么界面还是没有颜色？
 
