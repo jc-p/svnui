@@ -6579,6 +6579,12 @@ mod refresh_tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
             .unwrap();
         assert_eq!(app.confirm.as_ref().unwrap().picked_count(), Some((2, 2)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert_eq!(app.confirm.as_ref().unwrap().picked_count(), Some((0, 2)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert_eq!(app.confirm.as_ref().unwrap().picked_count(), Some((2, 2)));
         app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
             .unwrap();
         wait_for_scan(&mut app);

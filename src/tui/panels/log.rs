@@ -16,10 +16,13 @@ use ratatui::{
 use crate::domain::{LogEntry, LogPath};
 use crate::tui::theme;
 use crate::tui::keymap::{Context, KeyMap};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 pub struct LogPanel {
     /// 完整列表（不过滤）。
     entries: Vec<LogEntry>,
+    /// 与 entries 同步缓存，避免每次重绘都解析时间、查询系统时区。
+    display_dates: Vec<String>,
     /// 过滤后可见的**下标**。搜索时用它，避免 clone 整个 Vec。
     visible: Vec<usize>,
     /// 本地过滤词（小写）。设置它会**真的过滤** visible。
@@ -64,8 +67,13 @@ impl LogPanel {
             state.select(Some(0));
         }
         let visible = (0..entries.len()).collect();
+        let display_dates = entries
+            .iter()
+            .map(|entry| format_log_date(&entry.date))
+            .collect();
         Self {
             entries,
+            display_dates,
             visible,
             filter: None,
             server_search: None,
@@ -125,6 +133,7 @@ impl LogPanel {
             self.entries.iter().map(|e| e.revision).collect();
         for e in more {
             if !have.contains(&e.revision) {
+                self.display_dates.push(format_log_date(&e.date));
                 self.entries.push(e);
             }
         }
@@ -419,16 +428,12 @@ impl LogPanel {
             .state
             .selected()
             .and_then(|i| self.visible.get(i))
-            .and_then(|&i| self.entries.get(i));
+            .and_then(|&i| self.entries.get(i).map(|entry| (entry, &self.display_dates[i])));
         let mut lines = Vec::new();
         self.detail_paths_start = None;
-        if let Some(entry) = selected {
+        if let Some((entry, date)) = selected {
             lines.push(Line::from(Span::styled(
-                format!(
-                    " {}    {}",
-                    entry.date.get(..16).unwrap_or(&entry.date),
-                    entry.author
-                ),
+                format!(" {}    {}", date, entry.author),
                 theme::Theme::dim(),
             )));
             lines.push(Line::from(""));
@@ -575,8 +580,8 @@ impl LogPanel {
         let items: Vec<ListItem> = self
             .visible
             .iter()
-            .filter_map(|&i| self.entries.get(i))
-            .map(|e| {
+            .filter_map(|&i| self.entries.get(i).map(|entry| (entry, &self.display_dates[i])))
+            .map(|(e, date)| {
                 // 只显示 日期 + 提交人。
                 //
                 // message 已移到右上块完整显示 —— 列表里塞它也放不下几个字，
@@ -587,7 +592,7 @@ impl LogPanel {
                     // 高亮行是 bg(DarkGray)，dim 的前景色也是 DarkGray，
                     // 深灰叠深灰 = 选中行上日期直接消失。
                     Span::styled(
-                        e.date.get(..10).unwrap_or(&e.date).to_string(),
+                        date.get(..10).unwrap_or(date).to_string(),
                         theme::Theme::body(),
                     ),
                     Span::raw(" "),
@@ -760,6 +765,35 @@ fn colorize_path(l: &str) -> Line<'static> {
     Line::from(Span::styled(l.to_string(), style))
 }
 
+fn format_log_date(raw: &str) -> String {
+    if raw.is_empty() {
+        return "未知时间".into();
+    }
+    let Ok(timestamp) = OffsetDateTime::parse(raw, &Rfc3339) else {
+        // 兼容旧数据的纯日期；异常输入保留原文，避免伪造时间。
+        return raw.to_string();
+    };
+    // 无法取得本地时区时保留原时区，显示偏移量以免把 UTC 误认成本地时间。
+    let local = UtcOffset::local_offset_at(timestamp)
+        .ok()
+        .and_then(|offset| timestamp.checked_to_offset(offset))
+        .unwrap_or(timestamp);
+    format_log_timestamp(local)
+}
+
+fn format_log_timestamp(timestamp: OffsetDateTime) -> String {
+    let offset = timestamp.offset().to_string();
+    let offset = offset.strip_suffix(":00").unwrap_or(&offset);
+    format!(
+        "{} {:02}:{:02}:{:02} {}",
+        timestamp.date(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second(),
+        offset,
+    )
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -796,6 +830,54 @@ mod tests {
             .flat_map(|cell| cell.symbol().chars())
             .filter(|ch| !ch.is_whitespace())
             .collect()
+    }
+
+    #[test]
+    fn log_timestamp_displays_local_time_and_handles_date_rollover() {
+        let offset = UtcOffset::from_hms(8, 0, 0).unwrap();
+        for (raw, expected) in [
+            ("2026-11-12T09:29:42.123456Z", "2026-11-12 17:29:42 +08:00"),
+            ("2026-12-31T20:29:42Z", "2027-01-01 04:29:42 +08:00"),
+            ("2026-11-12T09:29:42-05:00", "2026-11-12 22:29:42 +08:00"),
+        ] {
+            let timestamp = OffsetDateTime::parse(raw, &Rfc3339)
+                .unwrap()
+                .to_offset(offset);
+            assert_eq!(format_log_timestamp(timestamp), expected);
+        }
+        let timestamp = OffsetDateTime::parse("2026-11-12T09:29:42-03:30", &Rfc3339).unwrap();
+        assert_eq!(format_log_timestamp(timestamp), "2026-11-12 09:29:42 -03:30");
+    }
+
+    #[test]
+    fn log_date_preserves_legacy_and_invalid_values() {
+        for raw in ["2026-11-12", "无效时间", "2026-99-99T09:29:42Z"] {
+            assert_eq!(format_log_date(raw), raw);
+        }
+        assert_eq!(format_log_date(""), "未知时间");
+    }
+
+    #[test]
+    fn log_dates_render_and_stay_aligned_after_loading_more() {
+        let mut first = entry(10);
+        first.date = "2026-11-12T09:29:42.123456Z".into();
+        let mut panel = LogPanel::new(vec![first.clone()]);
+        let date = panel.display_dates[0].clone();
+        let rendered = draw(&mut panel, 120, 18);
+        let rendered: String = rendered.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains(&date));
+        assert!(!rendered.contains("T09:29"));
+        let mut second = entry(9);
+        second.date = "2026-12-31T20:29:42Z".into();
+        panel.extend(vec![first, second]);
+        assert_eq!(panel.display_dates.len(), 2);
+        panel.state.select(Some(1));
+        panel.detail_dirty = true;
+        let date = panel.display_dates[1].clone();
+        let rendered = draw(&mut panel, 120, 18);
+        let rendered: String = rendered.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains(&date));
+        assert_eq!(panel.entries[0].date, "2026-11-12T09:29:42.123456Z");
     }
 
     fn long_history() -> LogPanel {

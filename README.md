@@ -115,7 +115,7 @@ git clone https://gitcode.com/pjc/svnui.git
 cd svnui
 cargo build --release --locked
 mkdir -p "$HOME/.local/bin"
-./install-local.sh --no-build --bin-dir "$HOME/.local/bin"
+./install-local.sh --no-build
 ```
 
 这会构建 `main` 的当前源码；复现特定发布版本时，在构建前先 `git checkout 0.9.2`。
@@ -125,11 +125,11 @@ mkdir -p "$HOME/.local/bin"
 
 ```bash
 mkdir -p "$HOME/.local/bin"
-./install-local.sh --bin-dir "$HOME/.local/bin"
+./install-local.sh
 ```
 
 `install-local.sh` 离线构建当前源码，校验安装结果与 PATH；它与下载预编译包的 `install.sh` 用途不同。
-依赖未缓存时先执行 `cargo fetch --locked`。省略 `--bin-dir` 时安装到 `/usr/local/bin`，可能需要 sudo。
+依赖未缓存时先执行 `cargo fetch --locked`。默认安装到 `~/.local/bin`，与正式版下载脚本保持一致；需要其他目录时使用 `--bin-dir DIR`。
 更新完成后退出旧界面，重新运行 `svnui tui`。
 
 ## 快速上手

@@ -16,13 +16,22 @@ static ACTIVE: OnceLock<ThemeState> = OnceLock::new();
 struct ThemeState {
     palette: Box<dyn KitTheme>,
     dim: Style,
+    cursor_rows: [Style; 2],
 }
 
 impl ThemeState {
     fn new(palette: Box<dyn KitTheme>) -> Self {
         // 次要信息也必须在背景和选中底色上可读；对比度计算只做一次。
         let dim = Style::default().fg(readable_secondary(palette.as_ref()));
-        Self { palette, dim }
+        let cursor_rows = [
+            cursor_row_style(palette.as_ref(), dim.fg, false),
+            cursor_row_style(palette.as_ref(), dim.fg, true),
+        ];
+        Self {
+            palette,
+            dim,
+            cursor_rows,
+        }
     }
 }
 
@@ -562,6 +571,11 @@ impl Theme {
         }
     }
 
+    /// 通用树与阅读器定位行共用选中层级，颜色在主题初始化时计算。
+    pub fn cursor_row(focused: bool) -> Style {
+        state().cursor_rows[usize::from(focused)]
+    }
+
     pub fn checked() -> Style {
         Self::success().add_modifier(Modifier::BOLD)
     }
@@ -656,6 +670,38 @@ fn readable_secondary(t: &dyn KitTheme) -> Color {
         }
     }
     t.text()
+}
+
+/// 只轻染主题背景，保留 SVN 前景色；不足以保证普通/次要文字对比度时退回原背景。
+fn cursor_row_style(theme: &dyn KitTheme, secondary: Option<Color>, focused: bool) -> Style {
+    let mut style = Style::default().remove_modifier(Modifier::REVERSED);
+    if focused {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if theme.id() == "no-color" {
+        return if focused {
+            style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            style
+        };
+    }
+    let background = match (theme.background(), theme.style_accent().fg) {
+        (Color::Rgb(r, g, b), Some(Color::Rgb(ar, ag, ab))) => {
+            let [r, g, b] = blend_rgb([r, g, b], [ar, ag, ab], if focused { 36 } else { 14 });
+            let candidate = Color::Rgb(r, g, b);
+            if [Some(theme.text()), secondary]
+                .into_iter()
+                .flatten()
+                .any(|fg| contrast(fg, candidate).is_some_and(|ratio| ratio < 4.5))
+            {
+                theme.background()
+            } else {
+                candidate
+            }
+        }
+        _ => theme.surface(),
+    };
+    style.bg(background)
 }
 
 /// 统一的滚动条。
@@ -878,6 +924,28 @@ mod adaptation_tests {
         }
         assert_eq!(contrast_text(Color::Rgb(240, 230, 210)), Color::Black);
         assert_eq!(contrast_text(Color::Rgb(20, 30, 40)), Color::White);
+    }
+
+    #[test]
+    fn cursor_rows_keep_text_colors_readable_without_reverse_or_forced_color() {
+        for theme in ratatui_themekit::BUILTIN_THEMES {
+            let secondary = readable_secondary(theme);
+            for focused in [false, true] {
+                let style = cursor_row_style(theme, Some(secondary), focused);
+                assert!(style.fg.is_none(), "{} 不应覆盖 SVN 前景色", theme.id());
+                assert!(!style.add_modifier.contains(Modifier::REVERSED));
+                if theme.id() == "no-color" {
+                    assert!(style.bg.is_none());
+                    assert_eq!(style.add_modifier.contains(Modifier::UNDERLINED), focused);
+                } else if let Some(bg) = style.bg {
+                    for foreground in [theme.text(), secondary] {
+                        if let Some(ratio) = contrast(foreground, bg) {
+                            assert!(ratio >= 4.5, "{} 选中态对比度不足：{ratio}", theme.id());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

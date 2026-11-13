@@ -565,7 +565,7 @@ const DEFINITIONS: &[Definition] = &[
         "browse.select_all",
         "提交",
         "全选当前筛选范围内改动，含折叠项",
-        &[Browse],
+        &[Browse, Context::Confirm],
         ["ctrl+a"]
     ),
     define!(
@@ -581,7 +581,7 @@ const DEFINITIONS: &[Definition] = &[
         "browse.clear_selection",
         "提交",
         "清空提交勾选",
-        &[Browse],
+        &[Browse, Context::Confirm],
         ["ctrl+r"]
     ),
     define!(
