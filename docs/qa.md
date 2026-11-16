@@ -3,8 +3,79 @@
 适用于 svnui 1.0.1；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
 本文集中记录实际遇到的问题；发布与源码步骤另见 [PUBLISH.md](../PUBLISH.md)，配色选项见 [主题配置](theme.md)。
 
-[下载与安装](#manual-install) · [认证与证书](#authentication) · [AI 提交信息](#ai-commit) · [外观与输入](#appearance) ·
+[首次接入](#first-run) · [下载与安装](#manual-install) · [认证与证书](#authentication) · [AI 提交信息](#ai-commit) · [外观与输入](#appearance) ·
 [文件树与撤销](#selection) · [构建与发布](#publishing) · [其他排查](#other-troubleshooting)
+
+<a id="first-run"></a>
+## 首次接入与初始化
+
+### Q：刚装好 svnui，应该先信任证书、登录，还是初始化？
+
+已有 SVN 工作副本时直接进入该目录；还没有副本时，按下面的顺序完成首次接入。示例的仓库地址、用户名和本地目录都要替换成自己的值，URL 使用管理员提供的**有权限的项目路径**。
+
+**1. 检查工具。**
+
+```bash
+svn --version --quiet
+svnui --version
+```
+
+两条命令应分别显示版本。找不到 `svn` 时先处理[SVN 安装与路径](#svn-install)，不要继续排查证书。
+
+**2. 在普通终端完成认证与证书确认，再验证非交互访问。**
+
+```bash
+svn info "https://svn.example.com/repo/trunk/project/" --username yourname
+svn info --non-interactive "https://svn.example.com/repo/trunk/project/" --username yourname
+```
+
+第一条允许交互输入密码和核对证书；第二条应无需提示就成功返回路径信息；可读取信息不代表拥有提交权限，写权限仍由服务器授权。报证书错误时转到[证书信任](#svn-certificate)，报密码或权限错误时转到[认证与授权](#authentication)。**这一步未通过，先停在这里，不反复检出或初始化。**
+
+**3. 检出到新的本地目录。** 已有可用工作副本时跳过检出，只需进入副本并检查根目录。
+
+```bash
+svn checkout --non-interactive "https://svn.example.com/repo/trunk/project/" ./my-project --username yourname
+cd ./my-project
+svn info --show-item wc-root
+```
+
+预期检出完成，最后一条显示工作副本根目录。`my-project` 使用新的目录名，不把仓库直接检出到存放其他文件的目录。若第 2 步采用了单次证书放行，后续检出也需要同样的信任设置，见[放行开关的作用范围](#svn-trust-scope)。
+
+**4. 需要自定义配置时初始化，再打开界面。**
+
+```bash
+svnui config --init
+svnui config --path
+svnui probe
+svnui tui
+```
+
+`--init` 只补建缺失的配置，已有文件不覆盖；`--path` 显示配置路径，文件缺失时也会尝试补建。`probe` 应识别出 SVN 程序和工作副本根，随后进入文件树。普通查看与提交可使用默认配置，接入 Codex 是另一项可选配置，不是 SVN 登录的前置条件。前面若需要单次 `--trust-cert`，启动 TUI 时也按[信任开关](#svn-trust-scope)携带该参数，或先完成 CA／持久设置；初始化不会继承上一条命令的开关。
+
+### Q：`svnui config --init` 报“不在工作副本”，初始化顺序错了吗？
+
+svnui **1.0.1 的 `config` 子命令仍要求工作副本环境**，包括 `--init` 和 `--path`。它创建的是 svnui 配置，不会替你检出仓库、创建 `.svn` 或信任服务器。程序启动时可能已经自动补建配置，所以会连续看到“已生成配置文件”和“不在 SVN 工作副本”。前一句表示文件已创建，后一句表示当前目录不满足子命令的运行条件，不是让你重复初始化。先完成上面的检出，再在副本内运行；也可以显式指定已有副本：
+
+```bash
+svnui --cwd "/path/to/my-project" config --init
+svnui --cwd "/path/to/my-project" config --path
+```
+
+也可以直接运行 `svnui tui` 进入项目选择或检出界面；配置子命令的目录限制不等于 TUI 无法启动。首次认证与证书确认仍先在普通终端完成。
+
+还没有副本、又需要单次放行内网证书时，先使用[带 URL 的登录与检出命令](#svn-trust-scope)，不必先初始化 svnui 配置。不要手工创建 `.svn`，也不要运行 `svnadmin create` 来“初始化客户端”；后者创建的是服务端仓库。
+
+### Q：代码目录已经有了，为什么仍然不是 SVN 工作副本？
+
+先在该目录运行 `svn info`。能显示工作副本信息才继续；普通下载、解压或 Git 克隆得到的目录不因此变成 SVN 工作副本。无法确定目录来源时，保留原文件，另选新目录检出，不直接覆盖现有内容。检出中断留下的目录也先用 `svn info` 检查，不通过就回到首次接入步骤定位原始错误。
+
+### Q：svnui 配置、SVN 认证和 Codex 登录是一回事吗？
+
+- `svnui config --init`：创建界面、预览与可选 AI 等配置；路径以 `svnui config --path` 为准。
+- SVN 客户端配置与认证：通常位于 `~/.subversion/`，决定 SVN 服务器连接、证书和凭据缓存；密码也可能由系统钥匙串等服务保存。
+- `codex login`：只关系到可选的 Codex CLI，不会登录 SVN 仓库。
+
+配置文件按 `SVNUI_CONFIG` → `$XDG_CONFIG_HOME/svnui/config.toml` → `~/.config/svnui/config.toml` 定位。修改已有 `[svn]`、`[ui]`、`[llm]` 段，不重复追加同名段；`--init --force` 会覆盖已有配置，不用于修复认证或证书。普通配置解析失败可能回退默认值，编辑后用 `svnui config` 核对文件中的设置，不能把“没有报错”当成配置已生效。
 
 <a id="manual-install"></a>
 ## 下载与安装
@@ -140,6 +211,7 @@ mkdir -p "$HOME/.local/bin"
 
 `install-local.sh` 构建当前源码；`install.sh` 下载已发布的二进制。无需覆盖由 root 管理的旧文件。
 
+<a id="svn-install"></a>
 ### Q：为什么运行 SVN 功能时提示没有 svn？
 
 svnui 是界面和命令封装，SVN 操作仍调用本机 `svn`。检查并安装：
@@ -164,72 +236,140 @@ svnui probe
 
 ### Q：命令行 svn 能登录，TUI 为什么还提示认证失败？
 
-svnui 的 SVN 调用带 `--non-interactive`，不能在界面里回答用户名、密码或证书确认。
-先在普通终端完成认证，再进入 TUI。URL 要使用自己有权限的项目路径：
+svnui 的 SVN 调用带 `--non-interactive`，无法在界面里回答证书确认或临时弹出的密码提示。先用同一操作系统用户，在普通终端完成首次交互认证，再检查下面这条是否成功：
 
 ```bash
-svn info "https://svn.example.com/repo/trunk/project/" --username yourname
+svn info --non-interactive "https://svn.example.com/repo/trunk/project/" --username yourname
 ```
 
-按 SVN 提示输入密码并选择是否缓存；成功时应显示该路径的信息。不要把真实密码写进命令或截图。
-能否保存取决于本机 SVN 的缓存策略与凭据存储；若下次仍要求密码，先检查 SVN 配置及系统钥匙串是否可用。
-
-已有可用缓存时，可验证 svnui 的非交互调用：
+成功后可验证 svnui 的调用：
 
 ```bash
 svnui login "https://svn.example.com/repo/trunk/project/" -u yourname
 ```
 
-`svnui login` 不会弹出密码输入框。省略 URL 时仅适用于当前工作副本；未检出时要传完整 URL。
-检出面板的用户名、密码留空时，SVN 会尝试使用已有缓存，不代表匿名访问。
+原生 SVN 没有单独的 `svn login` 命令；首次 `svn info` 等需要认证的操作会询问凭据。`svnui login` 是对非交互验证的封装，**不会弹出密码输入框**。省略 URL 时只适用于已有工作副本；未检出时传完整项目 URL。不要把真实密码写进命令、截图或共享配置。
 
-### Q：凭据存在哪里？密码改了怎么恢复？
+检出面板的用户名、密码留空时，SVN 会尝试已有缓存，不代表匿名访问。交互命令只选了证书的临时接受时，下一次非交互调用仍可能失败，见下节。
 
-SVN 的认证元数据通常在 `~/.subversion/auth/`，例如 `svn.simple/`；密码也可能交给系统钥匙串。
-缓存按服务器声明的认证域（realm）匹配，同一认证域可能服务多个仓库。
-先用上面的 `svn info ... --username ...` 重新认证，再验证 svnui；不要打印或分享缓存文件内容。
+<a id="svn-certificate"></a>
+### Q：首次出现“证书不受信任”，应该怎么选？
 
-不要为单个仓库的问题直接运行 `svnui login --logout`：它会清理所有仓库的本地认证缓存。
-如果怀疑缓存损坏，应先确认受影响的认证域，再针对该条记录处理。
+在普通终端运行 `svn info "项目 URL" --username yourname`，查看它显示的主机名、签发者、有效期和指纹，向管理员核对服务器地址与证书身份。**无法核对或证书意外变化时先拒绝并停在这里**，不要仅凭“是内网地址”就接受。
 
-### Q：自建或内网服务器报 SSL 证书校验失败怎么办？
+确认可信后，以当前 SVN 提示实际提供的选项为准：
 
-先确认访问的是正确服务器；优先修复服务器证书或配置受信任的内部 CA。
-原生 SVN 可交互确认的证书问题，TUI 不一定能处理，部分 `other` 类型失败也不能永久接受。
-确认服务器可信且确需放行时，可单次执行：
+- `(R)eject`：拒绝连接。
+- `accept (t)emporarily`：仅供这次调用接受；随后启动的 svnui 是另一个进程，不能据此认为已经长期信任。
+- `accept (p)ermanently`：当前客户端允许且缓存可写时，保存该证书的信任记录，后续调用可复用；不等于在整个操作系统里安装了 CA。
 
-```bash
-svnui --trust-cert update
-# 或启动 TUI
-svnui --trust-cert tui
+接受后再运行上一节的 `svn info --non-interactive ...`。它也能成功，才继续检出或进入 TUI。浏览器或其他 SVN 图形客户端能访问，不足以证明当前命令行 SVN 使用的证书与凭据存储也已配置。
+
+### Q：为什么只有 `R` 和 `t`，没有 `p`？选了 `t` 后每次还问？
+
+部分客户端版本或证书失败类型不提供永久接受，例如某些被归类为 `other` 的失败；缓存被禁用或不可用时也不能假定选择会持久保存。**提示中没有 `p` 就不尝试硬选，也不反复执行 `config --init`。**
+
+优先让管理员修复证书链、主机名或有效期，或按下一节配置内部 CA。经核验且确需临时访问时，可以使用[svnui 的单次放行](#svn-trust-scope)；它不会把一次 `t` 变成永久接受。
+
+### Q：内部 CA、自签名、域名不匹配、过期证书，要一样处理吗？
+
+先看完整错误，不把所有情况都当成“缺少信任”：
+
+| 失败类型 | 含义 | 优先处理 |
+|---|---|---|
+| `unknown-ca` | 当前 SVN 不认识签发 CA | 让管理员提供可信的 CA 证书，配置到当前 SVN 客户端 |
+| `cn-mismatch` | URL 主机名与证书不符 | 使用证书覆盖的正确域名，或修正服务端证书 |
+| `expired` | 证书已过期 | 请管理员更新证书，不把长期放行当作续期 |
+| `not-yet-valid` | 证书尚未生效 | 检查本机时间、时区和证书生效时间 |
+| `other` | 其他未单独分类的校验错误 | 保留完整错误链，让管理员核对证书及客户端兼容情况 |
+
+一个连接可能同时命中多项。网上的旧 `--trust-server-cert` 在当前 SVN 中等价于只放行 `unknown-ca`，不能据此处理域名不匹配或 `other`。如果当前客户端报 `invalid option`，先用 `svn help -v info` 检查支持项，并通过 `svnui probe` 核对实际调用的 SVN 路径与版本；不要把参数不兼容当成密码错误。
+
+长期使用内部 CA 时，向管理员取得经过核验的 PEM 格式 CA 文件，再合并修改当前 SVN 的 `~/.subversion/servers`，例如只对一个主机设置：
+
+```ini
+[groups]
+company-svn = svn.example.com
+
+[company-svn]
+ssl-authority-files = /absolute/path/company-ca.pem
 ```
 
-也可在当前 shell 设置 `export SVNUI_TRUST_CERT=1`，或在配置已有 `[svn]` 段中设置 `trust_cert = true`。
-旧名 `SVNR_TRUST_CERT` 仍兼容。写入 shell 配置后，需重开终端才会影响新进程。
-只检查开关是否开启可运行 `printenv SVNUI_TRUST_CERT`，不要输出所有环境变量。
+主机名和 CA 路径替换为真实值；保留已有分组，不用整段示例覆盖原文件。修改的是 **SVN 的 `servers` 文件，不是 svnui 的 TOML**。不要下载来路不明的 CA；配置后回到 `svn info --non-interactive ...` 验证。Windows 的 SVN 配置目录通常是 `%APPDATA%\Subversion`，实际以当前客户端与 `--config-dir` 设置为准。
 
-该开关会放行 `unknown-ca,cn-mismatch,expired,not-yet-valid,other` 等证书失败，
-范围比单纯信任内部 CA 更广；只在确认过的服务器上使用，不要把它当成通用网络修复。
+<a id="svn-trust-scope"></a>
+### Q：`--trust-cert` 怎么用？它会永久信任、保存密码吗？
+
+`--trust-cert` 是对本次 svnui 进程的证书校验放行，不是账户登录，也不保证持久保存证书或密码。确认服务器身份后，按实际阶段单独使用下面对应的命令：
+
+```bash
+svnui --trust-cert login "https://svn.example.com/repo/trunk/project/" -u yourname
+svnui --trust-cert checkout "https://svn.example.com/repo/trunk/project/" ./my-project --username yourname
+svnui --trust-cert --cwd "/path/to/my-project" tui
+```
+
+登录这一条仍需要可用凭据；先在普通终端认证。检出使用新目录；已有副本时只运行最后一条。进入一个进程前使用了开关，不会自动给之后的新进程打开。
+
+它会放行 `unknown-ca,cn-mismatch,expired,not-yet-valid,other`，范围比信任某个内部 CA 更广，且**不是按单个仓库或主机限定**。不要把它作为所有 HTTPS 错误的默认答案。
+
+仅给一次启动设置环境变量，也可写成：
+
+```bash
+SVNUI_TRUST_CERT=1 svnui tui
+```
+
+需要保留 svnui 级设置时，在实际配置文件已有 `[svn]` 段里修改下面的字段，再重启 TUI：
+
+```toml
+[svn]
+trust_cert = true
+```
+
+这会影响使用该配置启动的后续 SVN 调用，包括切换到其他工作副本；它不是 CA 文件配置，也不是永久接受某张证书。关闭时移除启动参数，将该字段改回 `false`，并在当前 shell 清除新旧两个环境变量：
+
+```bash
+unset SVNUI_TRUST_CERT SVNR_TRUST_CERT
+```
+
+旧名 `SVNR_TRUST_CERT` 仍兼容，两者任一启用都可能继续放行。只检查这两个值可用 `printenv SVNUI_TRUST_CERT SVNR_TRUST_CERT`；不要输出全部环境变量。`svnui config` 显示文件配置值，不能单凭它排除命令行或环境变量的影响；改完后启动新进程验证。
+
+### Q：登录成功却下次还要密码，或密码修改后一直失败？
+
+先用普通终端重新运行 `svn info "项目 URL" --username yourname`，按提示输入新密码，再用 `--non-interactive` 验证。一次成功不能保证凭据确实已缓存，能否保存取决于当前 SVN 构建、缓存策略和系统凭据存储。
+
+依次核对：
+
+- **用户与程序是否一致**：不要用 `sudo svn ...` 作为普通用户 svnui 的登录前置；用 `command -v svn` 与 `svnui probe` 核对程序路径。自定义过 `[svn].svn_path` 或 `SVNR_SVN` 时尤其要核对。
+- **配置目录是否一致**：原生命令若使用了其他 `--config-dir`，不应假定 svnui 能复用那一份缓存。SVN 的认证元数据通常在 `~/.subversion/auth/`，密码还可能存入 macOS 钥匙串等服务；图形客户端可能使用另一套存储。
+- **是否允许缓存**：`--no-auth-cache` 只验证当前调用，不保存新凭据；SVN 的 `store-auth-creds`、`store-passwords` 策略也可能禁止保存。只检查相关配置项及凭据存储状态，不公开认证缓存文件内容，也不为免提示而强制开启明文密码保存。
+- **是否换了地址或认证域**：主机、端口或服务器声明的认证域（realm）不同，已有记录可能不适用；同一 realm 也可能服务多个仓库。
+
+可在本机用 `svnui auth` 查看缓存条目的摘要（SVN 1.9+），但缓存存在不等于服务器仍接受它；输出也不要原样公开。`svnui --no-cache` 处理的是状态缓存，不会重新登录或清空 SVN 认证。不要为单个仓库直接运行 `svnui login --logout`，它会删除所有仓库的本地认证缓存目录，其中也可能包含证书信任记录；先确定受影响的记录，再由本人或管理员处理。
+
+### Q：`svn+ssh://` 的主机信任、HTTPS 客户端证书，也用 `--trust-cert` 吗？
+
+- **`svn+ssh://` 的首次主机密钥确认**属于 SSH。先在普通终端用同一个 URL 执行 `svn info`，按管理员提供的主机密钥指纹核验，并配置可供后续调用使用的 SSH 认证。出现 `REMOTE HOST IDENTIFICATION HAS CHANGED` 时先核验变更原因，不直接清空 `known_hosts` 或关闭 SSH 主机密钥检查；`--trust-cert` 不处理这类问题。
+- **HTTPS 要求个人客户端证书或私钥口令**属于双向认证。服务端 CA 被信任不代表已提供客户端身份；向管理员取得正确的客户端证书及配置要求，再用原生 SVN 验证，不用放行服务端证书来代替它。
+- **macOS“无法打开”或 Homebrew tap 信任提示**属于安装入口，回到[下载与安装](#manual-install)处理，与 SVN 服务器证书分开。
 
 ### Q：E170013、E175013 等错误应该先看哪个？
 
-SVN 的错误常把外层连接失败放前面、具体原因放后面。保留完整错误链，按最具体的一条判断：
+SVN 常把外层连接失败放前面、具体原因放后面。保留完整错误链，按最具体的一条判断：
 
-| 错误码 | 排查方向 | 下一步 |
+| 错误码或提示 | 排查方向 | 下一步 |
 |---|---|---|
-| `E170013` | 无法访问仓库，可能包裹其他错误 | 继续看后面的证书、权限或网络错误 |
-| `E175013` | 路径访问被禁止 | 核对 URL、账号及子树授权 |
-| `E230001` | 证书验证失败 | 检查证书和 CA，确认可信后再考虑 `--trust-cert` |
-| `E170001` / `E215004` | 认证失败或非交互调用缺少可用凭据 | 用原生 SVN 重新认证并验证缓存 |
-| `E155007` | 当前路径不是工作副本 | 进入正确副本，或在支持 URL 的命令中传完整地址 |
-| `E000111` | 连接被拒绝 | 核对服务、端口及 SVN 代理配置，不先删凭据 |
+| `E170013` | 无法访问仓库的外层错误 | 继续看后面的证书、认证、权限或网络错误 |
+| `E175013` / `forbidden` | 路径访问被禁止 | 核对项目 URL、账号及子树授权；信任证书不授予仓库权限 |
+| `E230001` / `certificate verification failed` | HTTPS 证书验证失败 | 按[证书信任](#svn-certificate)检查身份、CA、域名和有效期 |
+| `E170001` / `E215004` | 认证失败或没有可用凭据 | 普通终端重新认证，再验证非交互访问 |
+| `E155007` / “不在工作副本” | 当前路径不是 SVN 工作副本 | 检出、进入已有副本，或用 `--cwd` 指定副本；不反复初始化配置 |
+| `E000111` / `Connection refused` | 服务或端口不可达 | 检查 VPN、服务地址、端口及 SVN 代理，不先删除凭据 |
 
-无法判断时，通过 `F4`（工作流内 `Shift+F4`）复制完整诊断，反馈前遮住账号、内网地址等敏感信息。
+无法判断时先停止检出或更新，通过 `Ctrl+n` 打开通知并用 `y` 复制完整诊断（自定义键位以帮助为准），向管理员提供客户端版本、发生阶段、错误链以及交互／非交互哪一步失败。反馈前遮住账号、内网地址和个人信息，不附密码、认证缓存或整份私有配置。
 
 ### Q：能访问子目录，为什么仓库根报 forbidden？
 
-SVN 可以按子树授权。能访问 `/repo/trunk/project/` 不代表有权浏览 `/repo/`。
-用有权限的完整 URL 登录、检出和预览，不要为了排查而强行访问仓库根。
+SVN 可以按子树授权。能访问 `/repo/trunk/project/` 不代表有权浏览 `/repo/`。用有权限的完整项目 URL 登录、检出和预览，不强行把 URL 截成仓库根。
 仓库浏览器从当前工作副本的 URL 开始；上退到无权访问的目录时会提示并保留可用位置。
 
 在工作副本内查看服务器声明的根 URL：
@@ -238,13 +378,13 @@ SVN 可以按子树授权。能访问 `/repo/trunk/project/` 不代表有权浏�
 svn info --show-item repos-root-url
 ```
 
-注意参数是 `repos-root-url`，不是 `repository-root`。核对当前路径的非交互权限可运行：
+核对当前项目路径的非交互权限可运行：
 
 ```bash
 svn list --xml --non-interactive "https://svn.example.com/repo/trunk/project/"
 ```
 
-如果这里也失败，先处理底层 SVN 的认证、证书或授权；更换主题和字体不会改变访问权限。
+这里也失败时先处理底层 SVN 的认证、证书或授权。证书与缓存机制参考 [SVNBook：HTTP／HTTPS 认证](https://svnbook.red-bean.com/en/1.8/svn.serverconfig.httpd.html)、[凭据缓存](https://svnbook.red-bean.com/en/1.8/svn.serverconfig.netmodel.html#svn.serverconfig.netmodel.credcache)与[客户端配置](https://svnbook.red-bean.com/en/1.8/svn.advanced.confarea.html#svn.advanced.confarea.opts.servers)；具体可用参数以当前 `svn help -v info` 为准，svnui 行为以本节适用版本为准。
 
 ## 本人写过的提交说明
 
@@ -498,7 +638,7 @@ rmdir dist/.release-0.7.1.lock
 ```
 
 `rmdir` 对非空目录会拒绝删除。不要递归清空 `dist`，旧产物、manifest 和 SHA256SUMS 是恢复依据。
-后续失败保留提交与已有 tag；恢复步骤见 [发布文档](../PUBLISH.md#失败恢复)。
+后续失败保留提交与已有 tag；恢复步骤见 [发布文档](../PUBLISH.md#旧-github-自动发布的失败恢复)。
 
 ### Q：同版本产物或 Release 已存在，能覆盖重发吗？
 
