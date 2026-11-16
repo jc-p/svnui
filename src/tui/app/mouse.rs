@@ -90,6 +90,15 @@ impl MouseFrame {
             .find_map(|(area, target)| area.contains((x, y).into()).then_some(*target))
     }
 
+    // 同一动作可同时出现在顶栏和状态栏，布局回归应明确检查所在行。
+    #[cfg(test)]
+    pub fn target_rect_on_row(&self, target: Target, row: u16) -> Option<Rect> {
+        self.targets
+            .iter()
+            .rev()
+            .find_map(|(area, candidate)| (*candidate == target && area.y == row).then_some(*area))
+    }
+
     #[cfg(test)]
     pub fn target_rect(&self, target: Target) -> Option<Rect> {
         self.targets

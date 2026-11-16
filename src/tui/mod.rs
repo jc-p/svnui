@@ -31,7 +31,7 @@ use crossterm::terminal::{
 // 后果：在提交框里 Cmd+V 粘贴 → 收到 Esc → 弹框被当成"取消"关掉，
 // 刚写的东西全丢。开了之后整段粘贴作为一个 Paste 事件投递。
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
-// 启用鼠标后由应用处理点选、滚轮与拖动；M 或状态栏关闭后恢复终端文本拖选。
+// 启用鼠标后由应用处理点选、滚轮与拖动；M 或顶栏鼠标图标关闭后恢复终端文本拖选。
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;

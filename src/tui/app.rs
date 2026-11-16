@@ -974,7 +974,7 @@ impl App {
         self.drag = None;
         self.mouse_pending = Some(self.mouse_on);
         self.notice = Some(Notice::new(if self.mouse_on {
-            "鼠标已开启：点击、勾选、滚轮与滚动条拖拽可用；状态栏可关闭捕获后复制文本"
+            "鼠标已开启：点击、勾选、滚轮与滚动条拖拽可用；右上角鼠标图标可关闭捕获后复制文本"
         } else {
             "鼠标已关闭：可使用终端拖选复制；返回文件树或预览后用鼠标快捷键重新开启"
         }));

@@ -2,6 +2,7 @@
 
 use super::mouse::Target;
 use super::*;
+use crate::tui::icons;
 use crate::tui::keymap::{Action, KeyMap};
 use crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
@@ -380,6 +381,57 @@ fn command_palette_rechecks_the_page_before_execution() {
 }
 
 #[test]
+#[ignore = "需要 svn + svnadmin；验证工作台可见入口与实际按键，不操作用户项目"]
+fn workbench_mouse_icon_and_workspace_footer_keep_the_original_actions() {
+    let (_temp, mut app) = fixture();
+    for width in [180, 110, 64, 46] {
+        for enabled in [true, false] {
+            app.mouse_on = enabled;
+            let frame = draw(&mut app, width, 30);
+            let button = app.mouse.target_rect(Target::MouseToggle).unwrap();
+            assert_eq!(button.y, 0, "鼠标开关只能出现在顶栏");
+            let icon = if enabled {
+                icons::MOUSE
+            } else {
+                icons::MOUSE_OFF
+            };
+            let header: String = (button.x..button.right())
+                .map(|x| frame[(x, 0)].symbol())
+                .collect();
+            assert!(header.contains(icon), "开关状态必须有不同图标");
+            let footer: String = (0..width).map(|x| frame[(x, 29)].symbol()).collect();
+            assert!(!footer.contains("鼠标"));
+            assert!(!footer.contains("通知"));
+        }
+    }
+    app.mouse_on = true;
+    let raw: toml::Value = "\"browse.projects\" = [\"F6\"]".parse().unwrap();
+    let (keymap, errors) = KeyMap::from_config(Some(&raw));
+    assert!(errors.is_empty());
+    app.keymap = keymap;
+    let frame = draw(&mut app, 180, 30);
+    let footer: String = (0..180).map(|x| frame[(x, 29)].symbol()).collect();
+    assert!(
+        footer
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>()
+            .contains("F6查看工作区"),
+        "工作区提示读取真实映射"
+    );
+    app.set_notice("NOTICE_ORIGINAL");
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+        .unwrap();
+    assert!(app.show_notice, "Ctrl+n 仍然打开通知");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    let frame = draw(&mut app, 180, 30);
+    let x = (0..180).find(|x| frame[(*x, 29)].symbol() == "查").unwrap();
+    event(&mut app, MouseEventKind::Down(MouseButton::Left), x, 29);
+    assert_eq!(app.mode, Mode::Projects, "工作区提示可点击打开已有项目列表");
+}
+
+#[test]
 #[ignore = "需要 svn + svnadmin；鼠标只操作临时本地仓库"]
 fn pointer_selection_and_checking_keep_the_exact_file_scope() {
     let (_temp, mut app) = fixture();
@@ -443,8 +495,8 @@ fn navigation_stays_in_place_and_panel_hints_replace_the_global_action_box() {
         ] {
             let rect = app
                 .mouse
-                .target_rect(Target::Command(action))
-                .expect("导航入口应可见");
+                .target_rect_on_row(Target::Command(action), 0)
+                .expect("顶栏导航入口应可见");
             let label: String = (rect.y..rect.bottom())
                 .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
                 .map(|point| before[point].symbol())
@@ -464,7 +516,7 @@ fn navigation_stays_in_place_and_panel_hints_replace_the_global_action_box() {
         draw(&mut app, width, 30);
         for (action, rect) in positions {
             assert_eq!(
-                app.mouse.target_rect(Target::Command(action)),
+                app.mouse.target_rect_on_row(Target::Command(action), 0),
                 Some(rect),
                 "切换焦点不能替换或移动导航入口"
             );
@@ -538,7 +590,10 @@ fn toolbar_pointer_motion_preserves_content_without_opening_a_page() {
             Action::WorkflowOpen,
             Action::Help,
         ] {
-            let button = app.mouse.target_rect(Target::Command(action)).unwrap();
+            let button = app
+                .mouse
+                .target_rect_on_row(Target::Command(action), 0)
+                .unwrap();
             event(&mut app, MouseEventKind::Moved, button.x, button.y);
             assert_eq!(
                 draw(&mut app, width, 30),

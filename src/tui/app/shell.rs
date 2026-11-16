@@ -51,12 +51,21 @@ impl App {
             (icons::REPOSITORY, "远端", Action::RepositoryBrowse),
             (icons::BRANCH, "分支", Action::WorkflowOpen),
             (icons::HELP, "帮助", Action::Help),
+            (
+                if self.mouse_on {
+                    icons::MOUSE
+                } else {
+                    icons::MOUSE_OFF
+                },
+                "鼠标",
+                Action::Mouse,
+            ),
         ];
         let show_labels = area.width >= 64;
         let labels: Vec<String> = entries
             .iter()
-            .map(|(icon, title, _)| {
-                if !show_labels {
+            .map(|(icon, title, action)| {
+                if !show_labels || *action == Action::Mouse {
                     format!(" {icon} ")
                 } else {
                     format!(" {icon} {title} ")
@@ -90,8 +99,18 @@ impl App {
         for ((_, _, action), label) in entries.into_iter().zip(labels) {
             let width = (theme::display_width(&label) as u16).min(area.right().saturating_sub(x));
             let button = Rect::new(x, area.y, width, area.height);
-            f.render_widget(Paragraph::new(label).style(theme::Theme::dim()), button);
-            self.main_hit(button, Target::Command(action));
+            let style = if action == Action::Mouse && self.mouse_on {
+                theme::Theme::info()
+            } else {
+                theme::Theme::dim()
+            };
+            f.render_widget(Paragraph::new(label).style(style), button);
+            let target = if action == Action::Mouse {
+                Target::MouseToggle
+            } else {
+                Target::Command(action)
+            };
+            self.main_hit(button, target);
             x += width;
         }
         Rect::new(
@@ -108,7 +127,12 @@ impl App {
         } else {
             "文件树"
         };
-        let notice = self.short_key("global.notice", Context::Browse);
+        let workspace = self.short_key("browse.projects", Context::Browse);
+        let workspace = if workspace == "未绑定" {
+            "查看工作区".to_owned()
+        } else {
+            format!("{workspace} 查看工作区")
+        };
         let spans = vec![
             Span::styled(
                 format!(" svnui {} ", env!("CARGO_PKG_VERSION")),
@@ -123,27 +147,16 @@ impl App {
                 ),
                 theme::Theme::text(),
             ),
-            Span::styled(format!("│ {notice} 通知 "), theme::Theme::dim()),
+            Span::styled(format!("│ {workspace} "), theme::Theme::dim()),
         ];
-        let key = self.short_key("browse.mouse", Context::Browse);
-        let mouse_label = if self.mouse_on {
-            " 鼠标 开 · 点击关闭 ".to_owned()
-        } else if key == "未绑定" {
-            " 鼠标 关 · 配置开启 ".to_owned()
-        } else {
-            format!(" 鼠标 关 · {key} 开启 ")
-        };
-        let mouse_width = theme::display_width(&mouse_label).min(area.width as usize) as u16;
-        let control = Rect::new(area.right() - mouse_width, area.y, mouse_width, area.height);
         let quit = self.short_key("navigation.close", Context::Browse);
         let quit_label = if quit == "未绑定" {
             String::new()
         } else {
             format!(" {quit} 退出 ")
         };
-        let quit_width = theme::display_width(&quit_label)
-            .min(area.width.saturating_sub(mouse_width) as usize) as u16;
-        let quit_area = Rect::new(control.x - quit_width, area.y, quit_width, area.height);
+        let quit_width = theme::display_width(&quit_label).min(area.width as usize) as u16;
+        let quit_area = Rect::new(area.right() - quit_width, area.y, quit_width, area.height);
         let mut available = quit_area.x.saturating_sub(area.x);
         let mut actions = Vec::new();
         for (action, icon, title) in [
@@ -193,11 +206,20 @@ impl App {
             Paragraph::new(quit_label).style(theme::Theme::status_bar().patch(theme::Theme::dim())),
             quit_area,
         );
-        f.render_widget(
-            Paragraph::new(mouse_label).style(theme::Theme::keycap()),
-            control,
-        );
-        self.main_hit(control, Target::MouseToggle);
+        // 提示完整可见时才登记点击区域，避免窄屏裁切后命中相邻操作。
+        let workspace_start = spans[..3].iter().map(Span::width).sum::<usize>();
+        let workspace_width = spans[3].width();
+        if workspace_start + workspace_width <= available as usize {
+            self.main_hit(
+                Rect::new(
+                    area.x + workspace_start as u16,
+                    area.y,
+                    workspace_width as u16,
+                    area.height,
+                ),
+                Target::Command(Action::ProjectSwitch),
+            );
+        }
         for (button, label, action) in actions {
             f.render_widget(Paragraph::new(label).style(theme::Theme::keycap()), button);
             self.main_hit(button, Target::Command(action));
