@@ -94,6 +94,292 @@ fn tree_point(app: &App, path: &str, part: TreeHitPart) -> (u16, u16) {
 }
 
 #[test]
+fn tree_double_click_requires_same_path_position_and_short_interval() {
+    let start = Instant::now();
+    for (path, x, y, delay, expected) in [
+        ("a.txt", 9, 3, 400, true),
+        ("a.txt", 8, 3, 401, false),
+        ("b.txt", 8, 3, 100, false),
+        ("a.txt", 10, 3, 100, false),
+        ("a.txt", 8, 4, 100, false),
+    ] {
+        let mut mouse = super::mouse::MouseFrame::default();
+        assert!(!mouse.tree_row_clicked("a.txt", 8, 3, start));
+        assert_eq!(
+            mouse.tree_row_clicked(path, x, y, start + Duration::from_millis(delay)),
+            expected,
+            "双击必须匹配路径、位置和时间"
+        );
+        if expected {
+            assert!(!mouse.tree_row_clicked(path, x, y, start + Duration::from_millis(delay + 1)));
+        }
+    }
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；双击路径历史及全副本历史只操作临时仓库"]
+fn double_click_file_opens_path_history_and_toolbar_keeps_repository_scope() {
+    let (_temp, mut app) = fixture();
+    svn(&app.root, &["commit", "b.txt", "-m", "unrelated change"]);
+    app.spawn_reload();
+    settle(&mut app);
+    let raw: toml::Value = "\"browse.path_history\" = [\"F6\"]".parse().unwrap();
+    let (keymap, errors) = KeyMap::from_config(Some(&raw));
+    assert!(errors.is_empty());
+    app.keymap = keymap;
+    for width in [180, 64] {
+        draw(&mut app, width, 30);
+        let (x, y) = tree_point(&app, "a.txt", TreeHitPart::Row);
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        event(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+        assert_eq!(app.mode, Mode::Browse, "单击仍只选择和预览");
+        draw(&mut app, width, 30);
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        event(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+        settle(&mut app);
+        assert_eq!(app.mode, Mode::Log);
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        assert_eq!(app.tree.checked_count(), 0);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+    }
+    draw(&mut app, 180, 30);
+    click(&mut app, Target::Command(Action::RepositoryHistory));
+    settle(&mut app);
+    assert!(app.log_path.is_none(), "右上角继续打开整个工作副本历史");
+    assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；目录双击不展开或勾选，仅查看临时仓库历史"]
+fn double_click_directory_opens_its_history_without_expanding_or_checking() {
+    let (_temp, mut app) = fixture();
+    std::fs::create_dir(app.root.join("tracked")).unwrap();
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(app.root.join("tracked").join(name), "initial\n").unwrap();
+    }
+    svn(&app.root, &["add", "tracked"]);
+    svn(&app.root, &["commit", "tracked", "-m", "directory"]);
+    for name in ["one.txt", "two.txt"] {
+        std::fs::write(app.root.join("tracked").join(name), "changed\n").unwrap();
+    }
+    app.spawn_reload();
+    settle(&mut app);
+    app.tree.select_path("tracked");
+    let expanded = app.tree.selected().unwrap().expanded;
+    draw(&mut app, 180, 30);
+    for _ in 0..2 {
+        let (x, y) = tree_point(&app, "tracked", TreeHitPart::Expand);
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        event(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+        draw(&mut app, 180, 30);
+        assert_eq!(app.mode, Mode::Browse, "双击箭头仍只展开或收起目录");
+    }
+    assert_eq!(app.tree.selected().unwrap().expanded, expanded);
+    let (x, y) = tree_point(&app, "tracked", TreeHitPart::Row);
+    for _ in 0..2 {
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        event(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+        draw(&mut app, 180, 30);
+    }
+    settle(&mut app);
+    assert_eq!(app.mode, Mode::Log);
+    assert_eq!(app.log_path, Some(app.root.join("tracked")));
+    assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+    assert_eq!(app.tree.selected().unwrap().expanded, expanded);
+    assert_eq!(app.tree.checked_count(), 0);
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；双击未纳管文件不扩大查询范围"]
+fn double_click_unversioned_file_does_not_open_repository_history() {
+    let (_temp, mut app) = fixture();
+    draw(&mut app, 180, 30);
+    let (x, y) = tree_point(&app, "未纳管.txt", TreeHitPart::Row);
+    for _ in 0..2 {
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        event(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+    }
+    assert_eq!(app.mode, Mode::Browse);
+    assert!(app.logpanel.is_none());
+    assert!(!app.is_busy());
+    assert!(app.notice.is_some(), "沿用路径历史的无已提交记录提示");
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；缩窗、键盘、滚动及拖动打断双击序列"]
+fn double_click_is_cancelled_by_intervening_input_or_resize() {
+    let (_temp, mut app) = fixture();
+    for interruption in 0..5 {
+        app.clear_tree_click();
+        draw(&mut app, 180, 30);
+        let (x, y) = tree_point(&app, "a.txt", TreeHitPart::Row);
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        event(&mut app, MouseEventKind::Up(MouseButton::Left), x, y);
+        match interruption {
+            0 => app.invalidate_mouse_layout(),
+            1 => app
+                .handle_key(KeyEvent::new(KeyCode::Null, KeyModifiers::NONE))
+                .unwrap(),
+            2 => event(&mut app, MouseEventKind::ScrollRight, x, y),
+            3 => event(&mut app, MouseEventKind::Drag(MouseButton::Left), x, y),
+            _ => {
+                let (check_x, check_y) = tree_point(&app, "a.txt", TreeHitPart::Check);
+                let checked = app.tree.checked_count();
+                for _ in 0..2 {
+                    event(
+                        &mut app,
+                        MouseEventKind::Down(MouseButton::Left),
+                        check_x,
+                        check_y,
+                    );
+                    event(
+                        &mut app,
+                        MouseEventKind::Up(MouseButton::Left),
+                        check_x,
+                        check_y,
+                    );
+                }
+                assert_eq!(app.tree.checked_count(), checked, "两次勾选不能打开历史");
+            }
+        }
+        draw(&mut app, 180, 30);
+        let (x, y) = tree_point(&app, "a.txt", TreeHitPart::Row);
+        event(&mut app, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert_eq!(app.mode, Mode::Browse, "旧点击记录不能跨输入或缩窗复用");
+    }
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；分组说明检索与关闭不改变底层草稿"]
+fn help_search_guides_and_close_keep_the_commit_draft() {
+    let (_temp, mut app) = fixture();
+    app.mode = Mode::Commit;
+    app.commit = Some(CommitPanel::new(
+        Vec::new(),
+        Some("KEEP_DRAFT".into()),
+        Vec::new(),
+    ));
+    for width in [180, 64] {
+        app.help_panel = HelpPanel::with_context(&app.keymap, crate::tui::keymap::Context::Commit);
+        app.show_help = true;
+        draw(&mut app, width, 30);
+        app.handle_paste("双击".into());
+        let frame = draw(&mut app, width, 30);
+        let text: String = frame
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(text.contains("双击路径历史"), "无需切换标签即可检索说明");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        draw(&mut app, width, 30);
+        click(&mut app, Target::Close);
+        assert!(!app.show_help, "全文态点击 × 也应直接关闭帮助");
+        assert_eq!(app.commit.as_ref().unwrap().message(), "KEEP_DRAFT");
+        assert!(!app.should_quit && !app.is_busy());
+        assert_eq!(app.mode, Mode::Commit);
+    }
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；命令执行复用真实路径历史，仅查询临时仓库"]
+fn command_palette_executes_history_even_when_its_keyboard_shortcut_is_disabled() {
+    let (_temp, mut app) = fixture();
+    let raw: toml::Value = "\"browse.path_history\" = []".parse().unwrap();
+    let (keymap, errors) = KeyMap::from_config(Some(&raw));
+    assert!(errors.is_empty());
+    app.keymap = keymap;
+    app.tree.select_path("a.txt");
+    app.preview = Some(PreviewPanel::file("a.txt", "reading"));
+    app.preview_focused = true;
+    let before = std::fs::read(app.root.join("a.txt")).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_paste("当前文件或目录历史".into());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle(&mut app);
+    assert!(!app.show_help);
+    assert_eq!(app.mode, Mode::Log);
+    assert!(
+        !app.preview_focused,
+        "在预览中执行文件树命令应与点击工具入口一致"
+    );
+    assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+    assert!(app.logpanel.as_ref().is_some_and(|panel| !panel.is_empty()));
+    assert_eq!(std::fs::read(app.root.join("a.txt")).unwrap(), before);
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；撤销命令必须停在原确认框，不直接还原"]
+fn command_palette_revert_keeps_the_original_scope_and_confirmation() {
+    let (_temp, mut app) = fixture();
+    app.tree.set_checked("a.txt", true);
+    let before = std::fs::read(app.root.join("a.txt")).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_paste("撤销本地改动".into());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    settle(&mut app);
+    assert!(!app.show_help);
+    assert_eq!(app.mode, Mode::Confirm);
+    assert!(app.confirm.is_some());
+    assert_eq!(app.tree.checked_abs(), vec![app.root.join("a.txt")]);
+    assert_eq!(std::fs::read(app.root.join("a.txt")).unwrap(), before);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    assert_eq!(std::fs::read(app.root.join("a.txt")).unwrap(), before);
+    assert!(!app.is_busy());
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；分支命令只打开对应表单，不准备或执行仓库变更"]
+fn command_palette_opens_the_selected_branch_page_without_preparing_a_write() {
+    let (_temp, mut app) = fixture();
+    let before = std::fs::read(app.root.join("a.txt")).unwrap();
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_paste("创建标签".into());
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(!app.show_help);
+    assert_eq!(app.mode, Mode::Workflow);
+    assert_eq!(
+        app.workflow.as_ref().unwrap().request().operation,
+        crate::svn::workflow::WorkflowOperation::Tag
+    );
+    assert!(!app.is_busy());
+    assert!(app.confirm.is_none());
+    assert_eq!(std::fs::read(app.root.join("a.txt")).unwrap(), before);
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；背景页面变化后不能把旧命令注入新编辑器"]
+fn command_palette_rechecks_the_page_before_execution() {
+    let (_temp, mut app) = fixture();
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL))
+        .unwrap();
+    app.handle_paste("全部提交历史".into());
+    app.mode = Mode::Commit;
+    app.commit = Some(CommitPanel::new(
+        Vec::new(),
+        Some("KEEP_DRAFT".into()),
+        Vec::new(),
+    ));
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    assert!(app.show_help, "页面变化后应刷新可用操作并等待重新选择");
+    assert_eq!(app.mode, Mode::Commit);
+    assert_eq!(app.commit.as_ref().unwrap().message(), "KEEP_DRAFT");
+    assert!(!app.is_busy());
+}
+
+#[test]
 #[ignore = "需要 svn + svnadmin；鼠标只操作临时本地仓库"]
 fn pointer_selection_and_checking_keep_the_exact_file_scope() {
     let (_temp, mut app) = fixture();
@@ -236,56 +522,32 @@ fn workbench_has_no_sidebar_and_keeps_panel_background() {
 }
 
 #[test]
-#[ignore = "需要 svn + svnadmin；图标栏悬停只操作临时工作副本"]
-fn toolbar_hover_uses_real_bindings_without_opening_a_page() {
+#[ignore = "需要 svn + svnadmin；顶栏鼠标移动只操作临时工作副本"]
+fn toolbar_pointer_motion_preserves_content_without_opening_a_page() {
     let (_temp, mut app) = fixture();
     let raw: toml::Value = "\"browse.projects\" = [\"F6\"]".parse().unwrap();
     let (keymap, errors) = KeyMap::from_config(Some(&raw));
     assert!(errors.is_empty(), "{errors:?}");
     app.keymap = keymap;
-    draw(&mut app, 180, 30);
-    let project = app
-        .mouse
-        .target_rect(Target::Command(Action::ProjectSwitch))
-        .unwrap();
-    event(&mut app, MouseEventKind::Moved, project.x + 2, project.y);
-    let hovered = draw(&mut app, 180, 30);
-    let text: String = hovered.content.iter().map(|cell| cell.symbol()).collect();
-    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    assert!(compact.contains("项目·F6"));
-    assert_eq!(app.mode, Mode::Browse, "悬停不能执行项目切换");
-    let history = app
-        .mouse
-        .target_rect(Target::Command(Action::RepositoryHistory))
-        .unwrap();
-    event(&mut app, MouseEventKind::Moved, history.x + 2, history.y);
-    let over_files = draw(&mut app, 180, 30);
-    let compact: String = over_files
-        .content
-        .iter()
-        .flat_map(|cell| cell.symbol().chars())
-        .filter(|ch| !ch.is_whitespace())
-        .collect();
-    assert!(
-        compact.contains("历史·L"),
-        "中文提示不能透出文件树的续格字符"
-    );
-    let preview = app.mouse.target_rect(Target::Preview).unwrap();
-    event(
-        &mut app,
-        MouseEventKind::Moved,
-        preview.x + 1,
-        preview.y + 1,
-    );
-    let cleared = draw(&mut app, 180, 30);
-    let text: String = cleared.content.iter().map(|cell| cell.symbol()).collect();
-    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    assert!(!compact.contains("项目·F6"), "离开图标后应隐藏说明");
-    event(&mut app, MouseEventKind::Moved, project.x + 2, project.y);
-    let resized = draw(&mut app, 110, 30);
-    let text: String = resized.content.iter().map(|cell| cell.symbol()).collect();
-    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    assert!(!compact.contains("项目·F6"), "缩窗后不能保留旧悬停坐标");
+    for width in [180, 110, 64, 46] {
+        let base = draw(&mut app, width, 30);
+        for action in [
+            Action::ProjectSwitch,
+            Action::RepositoryHistory,
+            Action::RepositoryBrowse,
+            Action::WorkflowOpen,
+            Action::Help,
+        ] {
+            let button = app.mouse.target_rect(Target::Command(action)).unwrap();
+            event(&mut app, MouseEventKind::Moved, button.x, button.y);
+            assert_eq!(
+                draw(&mut app, width, 30),
+                base,
+                "{width} 列工具入口鼠标移动不能改变正文或新增浮层"
+            );
+            assert_eq!(app.mode, Mode::Browse, "鼠标移动不能打开页面");
+        }
+    }
 }
 
 #[test]

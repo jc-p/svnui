@@ -969,6 +969,7 @@ impl App {
 
     /// 切换鼠标滚轮接管。
     fn toggle_mouse(&mut self) {
+        self.clear_tree_click();
         self.mouse_on = !self.mouse_on;
         self.drag = None;
         self.mouse_pending = Some(self.mouse_on);
@@ -1550,13 +1551,25 @@ impl App {
     pub fn handle_paste(&mut self, text: String) {
         // 粘贴是独立输入，不能和此前未完成的快捷键前缀拼成提交等动作。
         self.keymap.cancel_pending();
-        if self.show_notice || self.show_help { return; }
+        if self.show_help {
+            self.help_panel.paste(&text);
+            return;
+        }
+        if self.show_notice {
+            return;
+        }
         if text.is_empty() {
             return;
         }
         if self.local_preview_searching() {
-            let panel = if self.mode == Mode::Diff { self.diff.as_mut() } else { self.preview.as_mut() };
-            if let Some(panel) = panel { panel.append_search_text(&text); }
+            let panel = if self.mode == Mode::Diff {
+                self.diff.as_mut()
+            } else {
+                self.preview.as_mut()
+            };
+            if let Some(panel) = panel {
+                panel.append_search_text(&text);
+            }
             return;
         }
         // 搜索输入中：粘贴进搜索框
@@ -1591,7 +1604,9 @@ impl App {
                 }
             }
             Mode::Workflow if self.busy.is_none() => {
-                if let Some(panel) = self.workflow.as_mut() { panel.insert(&text); }
+                if let Some(panel) = self.workflow.as_mut() {
+                    panel.insert(&text);
+                }
             }
             // 其余模式没有输入框，粘贴没有落点。
             // 静默忽略比报错好 —— 用户只是按错了地方。
@@ -1620,10 +1635,7 @@ impl App {
         }
         if self.show_help {
             self.drag = None;
-            if self.help_panel.handle_key(key) {
-                self.show_help = false;
-            }
-            return Ok(());
+            return self.handle_help_key(key);
         }
         // 工作流保留 F4 合并预演，Shift+F4 仍能查看通知。
         if key.code == KeyCode::F(4)
@@ -1641,7 +1653,7 @@ impl App {
         let help_key = key.code == KeyCode::F(1)
             || (!text_input && key.code == KeyCode::Char('?'));
         if self.mode != Mode::Workflow && help_key {
-            self.help_panel = HelpPanel::with_bindings(&self.keymap);
+            self.help_panel = HelpPanel::with_context(&self.keymap, self.panel_key_context());
             self.show_help = true;
             return Ok(());
         }
@@ -3961,12 +3973,7 @@ impl App {
         }
         if self.show_help {
             theme::modal_mask(f, area);
-            let mut help_area = theme::centered(area, 86, 84, 30, 8);
-            // 宽窗口中键位可同排显示，限制弹层高度；各分类共用尺寸，切换时不跳动。
-            if help_area.width >= 92 && help_area.height > 18 {
-                help_area.y += (help_area.height - 18) / 2;
-                help_area.height = 18;
-            }
+            let help_area = HelpPanel::popup_area(area);
             self.help_panel.render(f, help_area);
             self.mouse.dialog = Some(help_area);
         }
@@ -3991,7 +3998,7 @@ impl App {
             }
         }
         self.render_key_sequence(f, area);
-        self.render_mouse_overlay(f, area);
+        self.render_mouse_overlay(f);
     }
 
     /// 项目与工具固定在顶栏两端；剩余区域按仓库标识、任务态、计数的优先级压缩。
@@ -5240,15 +5247,20 @@ mod refresh_tests {
 
     #[test]
     #[ignore = "需要 svn + svnadmin；验证帮助消费按键、粘贴及鼠标"]
-    fn keyboard_help_is_modal_and_q_only_closes_help() {
+    fn keyboard_help_search_is_modal_and_q_stays_in_query() {
         let (_tmp, mut app) = temporary_app();
         app.mode = Mode::Commit;
         app.commit = Some(CommitPanel::new(vec![], Some("草稿".into()), vec![]));
         press_chord(&mut app, '?');
         assert!(app.show_help);
         for code in [
-            KeyCode::Char('C'), KeyCode::Enter, KeyCode::F(4), KeyCode::Tab,
-            KeyCode::Right, KeyCode::Left, KeyCode::Char('5'), KeyCode::PageDown,
+            KeyCode::Char('C'),
+            KeyCode::F(4),
+            KeyCode::Tab,
+            KeyCode::Right,
+            KeyCode::Left,
+            KeyCode::Char('5'),
+            KeyCode::PageDown,
         ] {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
                 .unwrap();
@@ -5263,6 +5275,34 @@ mod refresh_tests {
         });
         assert_eq!(app.commit.as_ref().unwrap().message(), "草稿");
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.show_help, "搜索中的 q 属于查询，不能关闭帮助或退出背景");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(text.contains("不可穿透q"), "粘贴与 q 都应进入帮助查询");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let cleared: String = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            !cleared.contains("不可穿透"),
+            "Ctrl+U 必须清空帮助搜索而非翻页"
+        );
+        assert_eq!(app.commit.as_ref().unwrap().message(), "草稿");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert!(!app.show_help);
         assert!(!app.should_quit());

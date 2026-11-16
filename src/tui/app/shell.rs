@@ -55,8 +55,8 @@ impl App {
         let show_labels = area.width >= 64;
         let labels: Vec<String> = entries
             .iter()
-            .map(|(icon, title, action)| {
-                if *action == Action::Help || !show_labels {
+            .map(|(icon, title, _)| {
+                if !show_labels {
                     format!(" {icon} ")
                 } else {
                     format!(" {icon} {title} ")
@@ -86,35 +86,12 @@ impl App {
             project,
         );
         self.main_hit(project, Target::Command(Action::ProjectSwitch));
-        let context = if self.preview_focused {
-            Context::Preview
-        } else {
-            Context::Browse
-        };
-        let project_key = self.short_key(Action::ProjectSwitch.id(), context);
-        if self.main_mouse_active() {
-            let label = if project_key == "未绑定" {
-                " 项目 · 点击切换 ".into()
-            } else {
-                format!(" 项目 · {project_key} ")
-            };
-            self.mouse.navigation_hint(project, label);
-        }
         let mut x = area.right() - tools_width;
-        for ((_, title, action), label) in entries.into_iter().zip(labels) {
+        for ((_, _, action), label) in entries.into_iter().zip(labels) {
             let width = (theme::display_width(&label) as u16).min(area.right().saturating_sub(x));
             let button = Rect::new(x, area.y, width, area.height);
             f.render_widget(Paragraph::new(label).style(theme::Theme::dim()), button);
             self.main_hit(button, Target::Command(action));
-            if self.main_mouse_active() {
-                let key = self.short_key(action.id(), context);
-                let hint = if key == "未绑定" {
-                    format!(" {title} · 点击打开 ")
-                } else {
-                    format!(" {title} · {key} ")
-                };
-                self.mouse.navigation_hint(button, hint);
-            }
             x += width;
         }
         Rect::new(

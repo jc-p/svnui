@@ -23,25 +23,51 @@ pub(super) struct MouseFrame {
     context: Option<Context>,
     area: Rect,
     targets: Vec<(Rect, Target)>,
-    navigation_hints: Vec<(Rect, String)>,
-    pointer: Option<(u16, u16)>,
+    last_tree_click: Option<TreeRowClick>,
     pub dialog: Option<Rect>,
+}
+
+struct TreeRowClick {
+    path: String,
+    column: u16,
+    row: u16,
+    at: Instant,
 }
 
 impl MouseFrame {
     pub fn begin(&mut self, context: Context, area: Rect) {
-        if self.area != area {
-            self.pointer = None;
+        if self.area != area
+            || !self
+                .context
+                .is_some_and(|previous| same_layer(previous, context))
+        {
+            self.last_tree_click = None;
         }
         self.context = Some(context);
         self.area = area;
         self.targets.clear();
-        self.navigation_hints.clear();
         self.dialog = None;
     }
 
-    pub fn navigation_hint(&mut self, area: Rect, label: String) {
-        self.navigation_hints.push((area, label));
+    /// 只识别同一路径名称的短间隔双击；成功后消费记录，三连击不重复打开。
+    pub fn tree_row_clicked(&mut self, path: &str, column: u16, row: u16, at: Instant) -> bool {
+        let double = self.last_tree_click.take().is_some_and(|previous| {
+            previous.path == path
+                && previous.row == row
+                && previous.column.abs_diff(column) <= 1
+                && at
+                    .checked_duration_since(previous.at)
+                    .is_some_and(|elapsed| elapsed <= Duration::from_millis(400))
+        });
+        if !double {
+            self.last_tree_click = Some(TreeRowClick {
+                path: path.to_owned(),
+                column,
+                row,
+                at,
+            });
+        }
+        double
     }
 
     pub fn add(&mut self, area: Rect, target: Target) {
@@ -88,7 +114,12 @@ fn same_layer(rendered: Context, current: Context) -> bool {
 }
 
 impl App {
+    pub(super) fn clear_tree_click(&mut self) {
+        self.mouse.last_tree_click = None;
+    }
+
     pub fn invalidate_mouse_layout(&mut self) {
+        self.clear_tree_click();
         self.mouse.context = None;
         self.drag = None;
     }
@@ -114,30 +145,8 @@ impl App {
         }
     }
 
-    pub(super) fn render_mouse_overlay(&mut self, f: &mut Frame, area: Rect) {
+    pub(super) fn render_mouse_overlay(&mut self, f: &mut Frame) {
         let Some(dialog) = self.mouse.dialog else {
-            // 工具入口悬停只显示说明，不改变焦点，也不把提示下方的文件变成点击目标。
-            if self.main_mouse_active() && self.mouse_on && self.drag.is_none() {
-                let hint = self.mouse.pointer.and_then(|point| {
-                    self.mouse
-                        .navigation_hints
-                        .iter()
-                        .find(|(rect, _)| rect.contains(point.into()))
-                        .cloned()
-                });
-                if let Some((row, label)) = hint {
-                    let width = theme::display_width(&label).min(area.width as usize) as u16;
-                    let x = row.x.min(area.right().saturating_sub(width));
-                    let y = row.bottom().min(area.bottom().saturating_sub(1));
-                    let hint_area = Rect::new(x, y, width, 1).intersection(area);
-                    theme::clear_popup(f, hint_area);
-                    f.render_widget(
-                        Paragraph::new(label).style(theme::Theme::keycap()),
-                        hint_area,
-                    );
-                    self.mouse.add(hint_area, Target::Modal);
-                }
-            }
             return;
         };
         self.mouse.add(dialog, Target::Modal);
@@ -165,6 +174,7 @@ impl App {
             .context
             .is_some_and(|rendered| same_layer(rendered, context))
         {
+            self.clear_tree_click();
             self.drag = None;
             return Ok(());
         }
@@ -176,32 +186,52 @@ impl App {
             event.kind,
             MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left)
         ) {
-            self.mouse.pointer = Some((event.column, event.row));
+            if matches!(event.kind, MouseEventKind::Drag(MouseButton::Left)) {
+                self.clear_tree_click();
+            }
             if let Some(bar) = self.drag {
                 self.drag_to(bar, event.column, event.row);
             }
             return Ok(());
         }
         let Some(target) = self.mouse.hit(context, event.column, event.row) else {
+            self.clear_tree_click();
             return Ok(());
         };
         if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
             self.keymap.cancel_pending();
             self.drag = None;
+            if target != Target::Tree {
+                self.clear_tree_click();
+            }
             match target {
                 Target::Tree => {
                     self.preview_focused = false;
                     if let Some(hit) = self.tree.hit_test(event.column, event.row) {
                         let changed = self.tree.selected().is_none_or(|node| node.rel != hit.path);
+                        if changed || hit.part != TreeHitPart::Row {
+                            self.clear_tree_click();
+                        }
                         self.tree.select_path(&hit.path);
                         if changed && hit.part != TreeHitPart::Expand {
                             self.spawn_preview();
                         }
                         match hit.part {
-                            TreeHitPart::Row => {}
+                            TreeHitPart::Row => {
+                                if self.mouse.tree_row_clicked(
+                                    &hit.path,
+                                    event.column,
+                                    event.row,
+                                    Instant::now(),
+                                ) {
+                                    self.dispatch_action(Action::PathHistory)?;
+                                }
+                            }
                             TreeHitPart::Check => self.dispatch_action(Action::Select)?,
                             TreeHitPart::Expand => self.dispatch_action(Action::Open)?,
                         }
+                    } else {
+                        self.clear_tree_click();
                     }
                 }
                 Target::Preview => {
@@ -221,8 +251,13 @@ impl App {
                     self.dispatch_action(action)?;
                 }
                 Target::Close => {
-                    self.handle_key_inner(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))?
+                    if self.show_help {
+                        self.show_help = false;
+                    } else {
+                        self.handle_key_inner(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))?
+                    }
                 }
+                Target::Modal if self.show_help => self.help_panel.click(event.column, event.row),
                 Target::CommitEditor => {
                     if let Some(panel) = self.commit.as_mut() {
                         panel.click_editor(event.column, event.row);
@@ -252,6 +287,7 @@ impl App {
             }
             return Ok(());
         }
+        self.clear_tree_click();
         let delta = match event.kind {
             MouseEventKind::ScrollUp => -3,
             MouseEventKind::ScrollDown => 3,
@@ -352,14 +388,7 @@ impl App {
                 }
             }
         } else if self.show_help {
-            self.help_panel.handle_key(KeyEvent::new(
-                if delta > 0 {
-                    KeyCode::PageDown
-                } else {
-                    KeyCode::PageUp
-                },
-                KeyModifiers::NONE,
-            ));
+            self.help_panel.scroll(delta as isize);
         } else {
             // 复合弹层只在真实阅读区接收滚轮，不能借道上下键改变旁边的列表或输入字段。
             match self.mode {

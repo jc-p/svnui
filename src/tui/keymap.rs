@@ -111,6 +111,7 @@ pub(crate) enum Action {
 pub(crate) struct BindingHelp {
     pub category: &'static str,
     pub action: &'static str,
+    pub command: Action,
     pub keys: String,
     pub description: &'static str,
     pub context: String,
@@ -1008,6 +1009,20 @@ const DEFINITIONS: &[Definition] = &[
 ];
 
 impl Action {
+    /// 动作所属页面来自同一份定义；未绑定快捷键不等于禁止按钮或命令入口。
+    pub(crate) fn available_in(self, context: Context) -> bool {
+        DEFINITIONS
+            .iter()
+            .any(|definition| definition.action == self && definition.contexts.contains(&context))
+    }
+
+    pub(crate) fn is_branch_navigation(self) -> bool {
+        matches!(
+            self,
+            WorkflowBranch | WorkflowTag | WorkflowSwitch | WorkflowMerge
+        )
+    }
+
     fn short_label(self) -> &'static str {
         match self {
             Help => "帮助",
@@ -1428,6 +1443,7 @@ impl KeyMap {
             entries.push(BindingHelp {
                 category: definition.category,
                 action: definition.id,
+                command: definition.action,
                 keys: self.label(definition.id),
                 description: definition.description,
                 context: self.action_contexts(definition.action),
@@ -1473,6 +1489,7 @@ fn text_context(context: Context) -> bool {
             | Context::ProjectSearch
             | Context::Search
             | Context::PreviewSearch
+            | Context::Help
     )
 }
 
@@ -1480,6 +1497,8 @@ fn text_context(context: Context) -> bool {
 fn protected_input_key(context: Context, key: Key, text_input: bool) -> bool {
     (text_input && key.printable())
         || (context == Commit && key == Key::new(KeyCode::Enter, KeyModifiers::NONE))
+        // 帮助输入框用 Ctrl+U 清空，不能继续落到阅读面板的向上翻页。
+        || (context == HelpContext && key == Key::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
 }
 
 fn context_name(context: Context) -> &'static str {
@@ -1492,7 +1511,7 @@ fn context_name(context: Context) -> &'static str {
         Context::Log => "历史列表",
         Context::LogDetails => "历史详情",
         Context::Diff => "全屏预览",
-        Context::Workflow => "工作流",
+        Context::Workflow => "分支与标签",
         Context::Checkout => "检出",
         Context::Repo => "仓库",
         Context::Projects => "项目列表",

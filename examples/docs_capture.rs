@@ -4,7 +4,7 @@
 
 #[cfg(feature = "tui")]
 mod capture {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{
         backend::TestBackend,
         style::{Color, Modifier},
@@ -353,26 +353,6 @@ fn print_help() {
             key(&mut app, KeyCode::Tab)?;
         }
         snapshot(&mut app, &output.join("overview.svg"), "hello, svnui", size)?;
-        if cols >= 160 && rows >= 20 {
-            let mut terminal = Terminal::new(TestBackend::new(cols, rows))?;
-            let frame = terminal.draw(|frame| app.render(frame, frame.area()))?;
-            let history_x = (0..cols)
-                .find(|x| frame.buffer[(*x, 0)].symbol() == "历")
-                .ok_or("顶栏缺少历史工具入口")?;
-            app.handle_mouse(MouseEvent {
-                kind: MouseEventKind::Moved,
-                column: history_x,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            });
-            snapshot(&mut app, &output.join("hover.svg"), "历史 · L", size)?;
-            app.handle_mouse(MouseEvent {
-                kind: MouseEventKind::Moved,
-                column: cols - 2,
-                row: 4,
-                modifiers: KeyModifiers::NONE,
-            });
-        }
         if cols < 80 {
             key(&mut app, KeyCode::Tab)?;
         }
@@ -385,7 +365,31 @@ fn print_help() {
         key(&mut app, KeyCode::Esc)?;
         snapshot(&mut app, &output.join("draft.svg"), "改动", size)?;
         key(&mut app, KeyCode::Char('?'))?;
-        snapshot(&mut app, &output.join("help.svg"), "常用", size)?;
+        snapshot(&mut app, &output.join("help.svg"), "常用操作", size)?;
+        app.handle_paste("全部提交历史".into());
+        key(&mut app, KeyCode::Enter)?;
+        settle(&mut app);
+        snapshot(
+            &mut app,
+            &output.join("help-execute.svg"),
+            "整个工作副本",
+            size,
+        )?;
+        key(&mut app, KeyCode::Esc)?;
+        key(&mut app, KeyCode::Char('?'))?;
+        app.handle_paste("历史".into());
+        snapshot(&mut app, &output.join("help-search.svg"), "历史", size)?;
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))?;
+        app.handle_paste("双击".into());
+        snapshot(&mut app, &output.join("help-guides.svg"), "使用说明", size)?;
+        key(&mut app, KeyCode::Enter)?;
+        snapshot(
+            &mut app,
+            &output.join("help-detail.svg"),
+            "双击路径历史",
+            size,
+        )?;
+        key(&mut app, KeyCode::Esc)?;
         key(&mut app, KeyCode::Esc)?;
         key(&mut app, KeyCode::Char('L'))?;
         settle(&mut app);

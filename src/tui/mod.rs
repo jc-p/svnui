@@ -148,7 +148,7 @@ fn apply_terminal_mode(mode: TerminalMode, enabled: bool) -> io::Result<()> {
     }
 }
 
-/// 图标栏需要悬停说明，保留无按键移动与 SGR 坐标；事件循环有界排空移动事件。
+/// 点选、滚轮与拖动共用捕获协议；事件循环有界排空鼠标事件。
 fn enable_pointer_events(output: &mut impl io::Write) -> io::Result<()> {
     execute!(output, EnableMouseCapture)
 }
@@ -414,15 +414,12 @@ mod terminal_tests {
     const ENTER: [TerminalMode; 5] = [Raw, Alternate, Paste, Mouse, HiddenCursor];
 
     #[test]
-    fn mouse_capture_supports_hover_and_sgr_coordinates() {
+    fn mouse_capture_supports_drag_and_sgr_coordinates() {
         let mut output = Vec::new();
         enable_pointer_events(&mut output).unwrap();
         let ansi = String::from_utf8(output).unwrap();
         assert!(ansi.contains("\x1b[?1006h"), "保留 SGR 鼠标坐标协议");
-        assert!(
-            ansi.contains("\x1b[?1003h"),
-            "图标栏悬停需要无按键移动上报"
-        );
+        assert!(ansi.contains("\x1b[?1002h"), "滚动条拖动需要按键移动上报");
     }
 
     #[test]

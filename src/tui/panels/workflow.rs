@@ -112,7 +112,7 @@ impl WorkflowPanel {
         theme::clear_popup(f, area);
         let block = theme::block()
             .borders(Borders::ALL)
-            .title(format!(" 分支工作流 · {} ", self.operation.title()))
+            .title(format!(" 分支与标签 · {} ", self.operation.title()))
             .border_style(Theme::border_active());
         let inner = block.inner(area);
         f.render_widget(block, area);

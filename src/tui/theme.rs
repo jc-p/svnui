@@ -179,44 +179,14 @@ fn masked_color(
     Some(Color::Rgb(r, g, b))
 }
 
-/// 阴影只落在弹框右侧和下侧，保留外围文字；弹框内部随后完全清屏。
+/// 弹框内部统一面板底色，先清除底层字符和样式；外围只由遮罩弱化。
 pub fn clear_popup(f: &mut Frame, area: Rect) {
-    let bounds = f.area();
-    let area = area.intersection(bounds);
+    let area = area.intersection(f.area());
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let shadows = [
-        Rect::new(
-            area.right(),
-            area.y.saturating_add(1),
-            1,
-            area.height.saturating_sub(1),
-        ),
-        Rect::new(area.x.saturating_add(1), area.bottom(), area.width, 1),
-    ];
-    let darken = |color| match color {
-        Color::Rgb(r, g, b) => {
-            let [r, g, b] = blend_rgb([0; 3], [r, g, b], 170);
-            Color::Rgb(r, g, b)
-        }
-        other => other,
-    };
-    let buffer = f.buffer_mut();
-    for shadow in shadows {
-        let shadow = shadow.intersection(bounds);
-        for y in shadow.y..shadow.bottom() {
-            for x in shadow.x..shadow.right() {
-                let cell = &mut buffer[(x, y)];
-                if !matches!(cell.fg, Color::Rgb(..)) {
-                    cell.modifier.insert(Modifier::DIM);
-                }
-                cell.fg = darken(cell.fg);
-                cell.bg = darken(cell.bg);
-            }
-        }
-    }
-    clear(f, area);
+    f.render_widget(Clear, area);
+    f.render_widget(Block::default().style(Theme::panel()), area);
 }
 
 #[cfg(test)]
@@ -428,10 +398,11 @@ mod modal_mask_tests {
     }
 
     #[test]
-    fn popup_shadow_preserves_surrounding_text_and_clips_at_frame_edges() {
+    fn popup_clear_preserves_surrounding_cells_and_clips_at_frame_edges() {
         for popup in [
             Rect::new(3, 2, 12, 3),
             Rect::new(18, 5, 2, 2),
+            Rect::new(18, 5, 8, 6),
             Rect::new(0, 0, 20, 7),
             Rect::new(0, 0, 0, 0),
         ] {
@@ -456,17 +427,12 @@ mod modal_mask_tests {
                 for x in 0..20 {
                     if !popup.contains((x, y).into()) {
                         assert_eq!(
-                            frame.buffer[(x, y)].symbol(),
-                            before[(x, y)].symbol(),
-                            "阴影不能清空外围正文"
+                            frame.buffer[(x, y)],
+                            before[(x, y)],
+                            "弹框不能涂改外围正文或样式"
                         );
                     }
                 }
-            }
-            if popup.x == 3 {
-                assert_ne!(frame.buffer[(15, 3)].bg, before[(15, 3)].bg, "右侧应有阴影");
-                assert_ne!(frame.buffer[(4, 5)].bg, before[(4, 5)].bg, "下侧应有阴影");
-                assert_eq!(frame.buffer[(2, 2)], before[(2, 2)], "左侧不能被阴影涂改");
             }
         }
     }
@@ -989,6 +955,7 @@ mod adaptation_tests {
     use crate::tui::panels::{
         checkout::CheckoutPanel,
         confirm::{ConfirmAction, ConfirmPanel},
+        log::LogPanel,
         notice::{Level, NoticePanel},
         preview::PreviewPanel,
         projects::ProjectsPanel,
@@ -1164,6 +1131,37 @@ mod adaptation_tests {
             }
             let checkout = CheckoutPanel::new("/workspace/new-project".into());
             terminal.draw(|f| checkout.render(f, f.area())).unwrap();
+            // 标题与底部提示也属于不透明弹框，不能露出画布底色或底层正文。
+            let dialog = Rect::new(2, 2, width - 4, height - 4);
+            let mut history = LogPanel::new(Vec::new());
+            let frame = terminal
+                .draw(|f| {
+                    f.render_widget(
+                        Paragraph::new("UNDERLAY\n".repeat(height as usize))
+                            .style(Theme::danger_bold()),
+                        f.area(),
+                    );
+                    modal_mask(f, f.area());
+                    history.render(f, dialog);
+                })
+                .unwrap();
+            for y in [dialog.y, dialog.bottom() - 1] {
+                for x in dialog.x..dialog.right() {
+                    let continuation =
+                        x > dialog.x && Line::from(frame.buffer[(x - 1, y)].symbol()).width() > 1;
+                    if !continuation {
+                        assert_eq!(
+                            frame.buffer[(x, y)].bg,
+                            Theme::panel().bg.unwrap_or(Color::Reset),
+                            "{expected} 弹框上下不应出现画布色带：{x},{y}"
+                        );
+                    }
+                }
+                let row: String = (dialog.x..dialog.right())
+                    .map(|x| frame.buffer[(x, y)].symbol())
+                    .collect();
+                assert!(!row.contains("UNDERLAY"), "弹框内不能透出底层正文");
+            }
             let mut confirm = ConfirmPanel::new(
                 "还原修改",
                 "此操作会丢弃本地修改",

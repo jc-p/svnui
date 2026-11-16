@@ -158,9 +158,26 @@ fn modal_help_and_notice_keep_lower_panel_context_outside_the_dialog() {
     let (_temp, mut app) = fixture();
     app.mode = Mode::Log;
     app.logpanel = Some(log_panel());
+    let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+    let lower = capture(&mut app, &mut terminal);
+    let previous_close = app.mouse.target_rect(super::mouse::Target::Close);
     app.show_help = true;
-    let text = screen(&mut app, 120, 36);
-    assert!(text.contains(HISTORY_MARK), "帮助框外仍可辨认历史上下文");
+    let actual = capture(&mut app, &mut terminal);
+    let popup = HelpPanel::popup_area(Rect::new(0, 0, 120, 36));
+    for y in 0..36 {
+        for x in 0..120 {
+            if !popup.contains((x, y).into())
+                && !previous_close.is_some_and(|close| close.contains((x, y).into()))
+            {
+                assert_eq!(
+                    actual[(x, y)].symbol(),
+                    lower[(x, y)].symbol(),
+                    "帮助框外应保留下层字符；下层关闭按钮随前景切换隐藏：{x},{y}"
+                );
+            }
+        }
+    }
+    let text: String = actual.content.iter().map(|cell| cell.symbol()).collect();
     assert_base_visible(&text, app.mode, 120, 36);
     assert!(text
         .chars()
@@ -313,9 +330,7 @@ fn modal_topmost_help_dims_background_once_and_keeps_its_body_opaque() {
         .unwrap()
         .buffer
         .clone();
-    let mut popup = theme::centered(area, 86, 84, 30, 8);
-    popup.y += (popup.height - 18) / 2;
-    popup.height = 18;
+    let popup = HelpPanel::popup_area(area);
     for mode in [Mode::Browse, Mode::Log] {
         app.mode = mode;
         app.logpanel = Some(log_panel());

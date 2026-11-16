@@ -7,14 +7,16 @@ use ratatui::{
     Frame,
 };
 
-use super::{theme, App, HelpPanel, Mode};
+use super::{theme, App, HelpPanel, Mode, Notice};
 use crate::tui::keymap::{Action, Context, Resolution};
+use crate::tui::panels::help::HelpAction;
 
 impl App {
     pub fn handle_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
+        self.clear_tree_click();
         self.sync_notice();
         let context = self.key_context();
         let text_input = matches!(
@@ -26,6 +28,7 @@ impl App {
                 | Context::ProjectSearch
                 | Context::Search
                 | Context::PreviewSearch
+                | Context::Help
         );
         match self.keymap.resolve(context, key, text_input) {
             Resolution::Action(action) => self.dispatch_action(action),
@@ -49,13 +52,33 @@ impl App {
     pub(super) fn dispatch_action(&mut self, action: Action) -> crate::domain::Result<()> {
         let context = self.key_context();
         self.keymap.cancel_pending();
+        if self.show_help && !matches!(action, Action::Help | Action::Notice) {
+            // 搜索态的导航动作使用非文本键，不能把方向键转换成 j/k 写进查询。
+            let code = match action {
+                Action::Up => KeyCode::Up,
+                Action::Down => KeyCode::Down,
+                Action::Left => KeyCode::Left,
+                Action::Right => KeyCode::Right,
+                Action::PageUp => KeyCode::PageUp,
+                Action::PageDown => KeyCode::PageDown,
+                Action::Home => KeyCode::Home,
+                Action::End => KeyCode::End,
+                Action::FocusNext => KeyCode::Tab,
+                Action::FocusPrevious => KeyCode::BackTab,
+                Action::Open => KeyCode::Enter,
+                Action::Close => KeyCode::Esc,
+                _ => return Ok(()),
+            };
+            return self.handle_help_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
         match action.id() {
             "global.help" => {
                 if self.show_help {
                     self.show_help = false;
                 } else {
                     self.show_notice = false;
-                    self.help_panel = HelpPanel::with_bindings(&self.keymap);
+                    self.help_panel =
+                        HelpPanel::with_context(&self.keymap, self.panel_key_context());
                     self.show_help = true;
                 }
                 Ok(())
@@ -73,6 +96,41 @@ impl App {
         }
     }
 
+    pub(super) fn handle_help_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
+        match self.help_panel.handle_key(key) {
+            HelpAction::None => Ok(()),
+            HelpAction::Close => {
+                self.show_help = false;
+                Ok(())
+            }
+            HelpAction::Execute(action) => {
+                let context = self.panel_key_context();
+                // 后台结果可能已切换页面；不能用旧命令列表向新页面注入动作。
+                if !HelpPanel::can_execute(action, context) {
+                    self.help_panel = HelpPanel::with_context(&self.keymap, context);
+                    self.notice = Some(Notice::info("当前页面已变化，请重新选择操作"));
+                    return Ok(());
+                }
+                self.show_help = false;
+                if context == Context::Preview
+                    && ((!action.available_in(Context::Preview)
+                        && action.available_in(Context::Browse))
+                        || action.is_branch_navigation())
+                {
+                    self.preview_focused = false;
+                }
+                if action.is_branch_navigation() && context != Context::Workflow {
+                    self.dispatch_action(Action::WorkflowOpen)?;
+                    if self.mode != Mode::Workflow {
+                        return Ok(());
+                    }
+                }
+                // 范围、忙碌及危险确认仍由正常动作分发处理，不直接调用 SVN。
+                self.dispatch_action(action)
+            }
+        }
+    }
+
     pub(super) fn key_context(&self) -> Context {
         if self.show_notice {
             return Context::Notice;
@@ -84,7 +142,7 @@ impl App {
     }
 
     /// 弹框背后的底栏仍描述原页面；帮助和通知只改变实际收键上下文。
-    fn panel_key_context(&self) -> Context {
+    pub(super) fn panel_key_context(&self) -> Context {
         if self.local_preview_searching() {
             return Context::PreviewSearch;
         }
