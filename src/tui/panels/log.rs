@@ -16,6 +16,7 @@ use ratatui::{
 use crate::domain::{LogEntry, LogPath};
 use crate::tui::{icons, theme};
 use crate::tui::keymap::{Context, KeyMap};
+use crate::tui::search_bar::{SearchBar, SearchLayout};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 pub struct LogPanel {
@@ -61,6 +62,7 @@ pub struct LogPanel {
     mouse_columns: [Rect; 2],
     /// ListState 的偏移仍按提交计数，指针纵坐标按当前节点行数换算。
     timeline_row_height: usize,
+    search_layout: SearchLayout,
 }
 
 impl LogPanel {
@@ -98,6 +100,7 @@ impl LogPanel {
             detail_dirty: true,
             mouse_columns: [Rect::default(); 2],
             timeline_row_height: 1,
+            search_layout: SearchLayout::default(),
         }
     }
 
@@ -410,6 +413,10 @@ impl LogPanel {
         self.mouse_columns
     }
 
+    pub(crate) fn search_layout(&self) -> SearchLayout {
+        self.search_layout
+    }
+
     /// 使用实际分栏识别指针位置；滚轮不能在详情区误切换历史版本。
     pub(crate) fn mouse_focus(&mut self, x: u16, y: u16, select: bool) {
         let columns = self.mouse_columns();
@@ -595,6 +602,18 @@ impl LogPanel {
     }
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
+        self.render_with_search(f, area, bindings, None, false);
+    }
+
+    pub(crate) fn render_with_search(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        bindings: &KeyMap,
+        editing: Option<&str>,
+        loading: bool,
+    ) {
+        self.search_layout = SearchLayout::default();
         theme::clear_popup(f, area);
         self.ensure_detail();
         let context = if self.detail_focused {
@@ -620,11 +639,7 @@ impl LogPanel {
             .split(area);
 
         let scope = self.path.as_deref().unwrap_or("整个工作副本");
-        let search = self.filter.as_ref().or(self.server_search.as_ref());
-        let scope = match search {
-            Some(query) => format!(" {scope} · 搜索：{query}"),
-            None => format!(" {scope}"),
-        };
+        let scope = format!(" {scope}");
         let mark = self
             .mark
             .map(|rev| format!(" · 基准 r{rev} · {} 对比 ", label("history.compare")))
@@ -647,13 +662,51 @@ impl LogPanel {
             header,
         );
 
+        let query = editing
+            .or(self.filter.as_deref())
+            .or(self.server_search.as_deref())
+            .unwrap_or("");
+        let content = if editing.is_some() || !query.is_empty() {
+            let count = if loading {
+                "查询中…".to_owned()
+            } else if editing.is_none() && self.server_search.is_some() {
+                format!("返回 {} 条", self.visible.len())
+            } else {
+                format!("{} / {} 条", self.visible.len(), self.entries.len())
+            };
+            let hint = if loading {
+                "正在查询…".to_owned()
+            } else if editing.is_some() {
+                "Enter 查询 SVN · Esc 取消".to_owned()
+            } else {
+                format!("{} 修改关键词", label("search"))
+            };
+            self.search_layout = SearchBar {
+                label: "搜索历史",
+                query,
+                placeholder: "提交说明、作者或修订号",
+                count: &count,
+                scope: if self.path.is_some() {
+                    "当前路径 · 说明 / 作者 / 修订号"
+                } else {
+                    "整个工作副本 · 说明 / 作者 / 修订号"
+                },
+                hint: &hint,
+                editing: editing.is_some(),
+            }
+            .render(f, rows[1]);
+            self.search_layout.body
+        } else {
+            rows[1]
+        };
+
         // 详情与路径继续共用同一条阅读游标；窄屏用原有 Tab 在两栏间切换。
         let single_pane = area.width < 72;
         let cols = if single_pane {
             if self.detail_focused {
-                [Rect::default(), rows[1]]
+                [Rect::default(), content]
             } else {
-                [rows[1], Rect::default()]
+                [content, Rect::default()]
             }
         } else {
             let left_width = if area.width >= 100 {
@@ -664,11 +717,11 @@ impl LogPanel {
             let split = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(left_width), Constraint::Min(0)])
-                .split(rows[1]);
+                .split(content);
             [split[0], split[1]]
         };
         self.mouse_columns = cols;
-        self.timeline_row_height = if !single_pane && area.width >= 100 && rows[1].height >= 12 {
+        self.timeline_row_height = if !single_pane && area.width >= 100 && content.height >= 12 {
             3
         } else {
             1
@@ -744,6 +797,10 @@ impl LogPanel {
             self.render_detail(f, inner);
         }
 
+        // 搜索时 Enter 属于输入框，不能同时提示它打开版本 diff。
+        if editing.is_some() {
+            return;
+        }
         let revert_hint = if self.path.is_none() {
             format!(" | {} 回退到此版本", label("history.revert"))
         } else {
@@ -792,6 +849,19 @@ impl LogPanel {
     /// 可见节点只使用已有元数据；选中背景与基准标记表达不同状态。
     fn timeline_item(&self, index: usize, width: usize) -> ListItem<'static> {
         let entry = &self.entries[index];
+        let query = self
+            .filter
+            .as_deref()
+            .or(self.server_search.as_deref())
+            .unwrap_or("");
+        let highlight = |text: String, style| {
+            tui_components::text::highlight_case_insensitive(
+                &text,
+                query,
+                style,
+                theme::Theme::caution().add_modifier(ratatui::style::Modifier::UNDERLINED),
+            )
+        };
         let marked = self.mark == Some(entry.revision);
         let selected = self.selected_rev() == Some(entry.revision);
         let marker = if marked {
@@ -813,20 +883,19 @@ impl LogPanel {
             let suffix = if marked { " · 基准" } else { "" };
             let day = theme::fit(day, width.saturating_sub(5));
             let author_width = width.saturating_sub(theme::display_width(&day) + 5);
+            let mut metadata = vec![Span::styled("│ ", theme::Theme::dim())];
+            metadata.extend(highlight(
+                theme::fit(&entry.author, author_width),
+                theme::Theme::author(),
+            ));
+            metadata.push(Span::styled(format!(" · {day}"), theme::Theme::dim()));
             return ListItem::new(vec![
-                Line::from(Span::styled(
+                Line::from(highlight(
                     theme::fit(&format!("{marker} r{}{suffix}", entry.revision), width),
                     marker_style,
                 )),
-                Line::from(vec![
-                    Span::styled("│ ", theme::Theme::dim()),
-                    Span::styled(
-                        theme::fit(&entry.author, author_width),
-                        theme::Theme::author(),
-                    ),
-                    Span::styled(format!(" · {day}"), theme::Theme::dim()),
-                ]),
-                Line::from(Span::styled(
+                Line::from(metadata),
+                Line::from(highlight(
                     theme::fit(&format!("│ {}", entry.subject()), width),
                     theme::Theme::body(),
                 )),
@@ -834,19 +903,19 @@ impl LogPanel {
         }
         let revision = theme::fit(&format!("{marker} r{} ", entry.revision), width);
         let remaining = width.saturating_sub(theme::display_width(&revision));
-        let mut spans = vec![Span::styled(revision, marker_style)];
+        let mut spans = highlight(revision, marker_style);
         if width >= 48 {
             let day = theme::fit(day, 10);
             let author_width = remaining
                 .saturating_sub(theme::display_width(&day) + 3)
                 .min(16);
-            spans.push(Span::styled(
+            spans.extend(highlight(
                 theme::fit(&entry.author, author_width),
                 theme::Theme::author(),
             ));
             spans.push(Span::styled(format!(" · {day}"), theme::Theme::dim()));
             let used: usize = spans.iter().map(Span::width).sum();
-            spans.push(Span::styled(
+            spans.extend(highlight(
                 theme::fit(
                     &format!(" · {}", entry.subject()),
                     width.saturating_sub(used),
@@ -854,7 +923,7 @@ impl LogPanel {
                 theme::Theme::body(),
             ));
         } else {
-            spans.push(Span::styled(
+            spans.extend(highlight(
                 theme::fit(&entry.author, remaining),
                 theme::Theme::author(),
             ));
@@ -1344,6 +1413,25 @@ mod tests {
         let buffer = draw(&mut panel, 180, 24);
         assert!((175..180).all(|x| buffer[(x, 0)].symbol() == " "));
         assert_eq!(panel.path.as_deref(), Some(path.as_str()));
+    }
+
+    #[test]
+    fn search_subject_is_highlighted_in_wide_and_single_pane_timelines() {
+        let mut record = entry(1234);
+        record.msg = "NEEDLE subject".into();
+        let mut panel = LogPanel::new(vec![record]);
+        panel.set_filter(Some("needle".into()));
+        for width in [180, 64] {
+            let buffer = draw(&mut panel, width, 30);
+            let list = panel.mouse_columns()[0];
+            let cell = (list.y..list.bottom())
+                .flat_map(|y| (list.x..list.right()).map(move |x| (x, y)))
+                .map(|point| &buffer[point])
+                .find(|cell| cell.symbol() == "N")
+                .expect("宽窄列表均应显示摘要中的命中词");
+            assert_eq!(cell.fg, theme::Theme::caution().fg.unwrap());
+            assert!(cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
+        }
     }
 
     #[test]

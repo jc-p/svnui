@@ -232,7 +232,8 @@ fn modal_history_search_prompt_is_dimmed_outside_the_help_dialog() {
         );
         assert_base_visible(&text, app.mode, width, height);
     }
-    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    // 搜索条置顶后，小窗口里会被帮助框正常遮挡；用较高窗口验证框外的查询仍保留且变暗。
+    let mut terminal = Terminal::new(TestBackend::new(120, 42)).unwrap();
     let before = capture(&mut app, &mut terminal);
     app.show_help = true;
     let after = capture(&mut app, &mut terminal);
@@ -245,7 +246,7 @@ fn modal_history_search_prompt_is_dimmed_outside_the_help_dialog() {
         text.contains("SEARCH_QUERY_MARK"),
         "帮助框外的搜索条应作为变暗的上下文保留"
     );
-    let query_y = (0..30)
+    let query_y = (0..42)
         .find(|&y| {
             (0..120)
                 .map(|x| before[(x, y)].symbol())
@@ -263,6 +264,10 @@ fn modal_history_search_prompt_is_dimmed_outside_the_help_dialog() {
             || query.modifier.contains(ratatui::style::Modifier::DIM),
         "搜索条应处于变暗的背景层"
     );
+    app.show_help = false;
+    assert!(draw(&mut app, &mut terminal).contains("SEARCH_QUERY_MARK"));
+    assert_eq!(app.query, "SEARCH_QUERY_MARK");
+    assert_eq!(app.searching, Some(SearchFor::Log));
 }
 
 #[test]

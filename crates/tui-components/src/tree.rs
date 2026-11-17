@@ -207,6 +207,7 @@ pub struct Tree<D: EntryData> {
     state: ListState,
     mode: TreeMode,
     filter: Option<String>,
+    filter_highlight: Option<Style>,
     search_loaded: bool,
     search_incomplete: bool,
     presentation: Option<TreePresentation>,
@@ -222,6 +223,15 @@ impl<D: EntryData> Default for Tree<D> {
 }
 
 impl<D: EntryData> Tree<D> {
+    /// 可选的名称命中样式；只影响文本绘制，不改变过滤、宽度或鼠标列。
+    pub fn set_filter_highlight(&mut self, style: Style) {
+        if self.filter_highlight != Some(style) {
+            self.filter_highlight = Some(style);
+            // 行内容有绘制缓存；样式变化只使文字重绘，保留过滤和鼠标几何信息。
+            self.presentation = None;
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             nodes: HashMap::new(),
@@ -231,6 +241,7 @@ impl<D: EntryData> Tree<D> {
             state: ListState::default(),
             mode: TreeMode::Outline,
             filter: None,
+            filter_highlight: None,
             checked: HashSet::new(),
             revision: 0,
             search_loaded: false,
@@ -1023,7 +1034,16 @@ impl<D: EntryData> Tree<D> {
                     checkbox,
                 ];
                 spans.extend(decoration.prefix);
-                spans.push(Span::styled(name, decoration.label_style));
+                if let (Some(query), Some(hit)) = (&self.filter, self.filter_highlight) {
+                    spans.extend(crate::text::highlight_case_insensitive(
+                        &name,
+                        query,
+                        decoration.label_style,
+                        hit,
+                    ));
+                } else {
+                    spans.push(Span::styled(name, decoration.label_style));
+                }
                 spans.extend(suffix);
                 (ListItem::new(Line::from(spans)), hit_columns)
             })

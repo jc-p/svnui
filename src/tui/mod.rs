@@ -10,6 +10,7 @@ mod keymap;
 pub mod panels;
 mod preview_worker;
 mod refresh;
+mod search_bar;
 mod standalone_preview;
 pub mod theme;
 

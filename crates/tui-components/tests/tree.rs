@@ -58,6 +58,31 @@ fn paint_hits(tree: &mut Tree<Selection>, area: Rect) -> Buffer {
 }
 
 #[test]
+fn filter_highlight_updates_cached_rows_without_changing_selection_or_hits() {
+    let mut tree = Tree::new();
+    tree.build_from_entries(&[entry("Needle.rs", true)], Path::new("/demo"));
+    tree.toggle_check();
+    tree.set_filter(Some("needle".into()));
+    let area = Rect::new(3, 2, 42, 10);
+    let original = paint_hits(&mut tree, area);
+    let index = original
+        .content
+        .iter()
+        .position(|cell| cell.symbol() == "N")
+        .unwrap();
+    let point = ((index % 64) as u16, (index / 64) as u16);
+    let hit = tree.hit_test(point.0, point.1).unwrap();
+    for color in [Color::Red, Color::Green] {
+        tree.set_filter_highlight(Style::default().fg(color));
+        let painted = paint_hits(&mut tree, area);
+        assert_eq!(painted[point].fg, color);
+        assert_eq!(painted[point].symbol(), "N");
+        assert_eq!(tree.hit_test(point.0, point.1).unwrap(), hit);
+        assert_eq!(tree.checked_abs(), vec![Path::new("/demo/Needle.rs")]);
+    }
+}
+
+#[test]
 fn pointer_hits_follow_drawn_glyphs_and_compressed_unicode_paths() {
     let mut tree = Tree::new();
     tree.build_from_entries(

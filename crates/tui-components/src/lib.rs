@@ -2,6 +2,9 @@
 //!
 //! 文件树、文本阅读器、diff 展示与可选文件预览按 feature 独立启用。
 
+#[cfg(any(feature = "tree", feature = "text"))]
+pub mod text;
+
 #[cfg(feature = "tree")]
 pub mod tree;
 

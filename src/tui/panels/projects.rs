@@ -22,6 +22,7 @@ use ratatui::{
 };
 
 use crate::tui::{icons, theme};
+use crate::tui::search_bar::{SearchBar, SearchLayout};
 
 /// 面板想让外层做什么。
 pub enum ProjectsAction {
@@ -50,6 +51,7 @@ pub struct ProjectsPanel {
     searching: bool,
     notice: Option<String>,
     mouse_list: Rect,
+    search_layout: SearchLayout,
 }
 
 impl ProjectsPanel {
@@ -63,6 +65,7 @@ impl ProjectsPanel {
             searching: false,
             notice: None,
             mouse_list: Rect::default(),
+            search_layout: SearchLayout::default(),
         };
         p.refilter();
         // 一打开就落在当前项目上，而不是第一行。
@@ -212,6 +215,23 @@ impl ProjectsPanel {
         self.mouse_list
     }
 
+    pub(crate) fn search_layout(&self) -> SearchLayout {
+        self.search_layout
+    }
+
+    pub(crate) fn clear_search(&mut self) {
+        self.query.clear();
+        self.searching = true;
+        self.refilter();
+    }
+
+    pub(crate) fn insert_search_text(&mut self, text: &str) {
+        if self.searching {
+            self.query.extend(text.chars().filter(|ch| !ch.is_control()));
+            self.refilter();
+        }
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
     }
@@ -223,6 +243,7 @@ impl ProjectsPanel {
         bindings: &crate::tui::keymap::KeyMap,
     ) {
         self.mouse_list = Rect::default();
+        self.search_layout = SearchLayout::default();
         theme::clear_popup(f, area);
 
         let n = self.all.len();
@@ -249,28 +270,36 @@ impl ProjectsPanel {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(u16::from(show_query)),
+                Constraint::Length(0),
                 Constraint::Min(0),
                 Constraint::Length(1),
             ])
             .split(inner);
 
-        if show_query {
-            let label = if self.searching { "搜索" } else { "过滤" };
-            let cursor = if self.searching { "_" } else { "" };
-            f.render_widget(
-                Paragraph::new(theme::fit(
-                    &format!(" {label}: {}{cursor}", self.query),
-                    rows[0].width as usize,
-                ))
-                .style(theme::Theme::info()),
-                rows[0],
-            );
-        }
-        if n == 0 {
-            self.render_empty(f, rows[1], bindings);
+        let list_area = if show_query {
+            let count = format!("{} / {n} 项", self.rows.len().saturating_sub(1));
+            self.search_layout = SearchBar {
+                label: "过滤项目",
+                query: &self.query,
+                placeholder: "项目名称或本地路径",
+                count: &count,
+                scope: "本机项目 · 名称 / 路径",
+                hint: if self.searching {
+                    "Enter 确认 · Esc 清空"
+                } else {
+                    "/ 修改过滤"
+                },
+                editing: self.searching,
+            }
+            .render(f, rows[1]);
+            self.search_layout.body
         } else {
-            self.render_list(f, rows[1]);
+            rows[1]
+        };
+        if n == 0 {
+            self.render_empty(f, list_area, bindings);
+        } else {
+            self.render_list(f, list_area);
         }
         self.render_hints(f, rows[2], bindings);
     }
@@ -308,7 +337,23 @@ impl ProjectsPanel {
                 Some(i) => {
                     let p = &self.all[*i];
                     let cur = self.is_current(p);
-                    ListItem::new(Self::row_line(p, width, cur))
+                    let mut line = Self::row_line(p, width, cur);
+                    let mut spans = Vec::new();
+                    for (index, span) in line.spans.into_iter().enumerate() {
+                        if index == 1 || index == 2 {
+                            spans.extend(tui_components::text::highlight_case_insensitive(
+                                &span.content,
+                                &self.query,
+                                span.style,
+                                theme::Theme::caution()
+                                    .add_modifier(ratatui::style::Modifier::UNDERLINED),
+                            ));
+                        } else {
+                            spans.push(span);
+                        }
+                    }
+                    line.spans = spans;
+                    ListItem::new(line)
                 }
             })
             .collect();
@@ -383,12 +428,7 @@ impl ProjectsPanel {
     /// 即时反馈优先；常规提示在窄屏缩减动作，保住当前层的退出方式。
     fn render_hints(&self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
         let line = if self.searching {
-            if area.width >= 25 {
-                " Enter 完成 · Esc 清空"
-            } else {
-                " Esc 清空"
-            }
-            .to_owned()
+            String::new()
         } else if let Some(n) = &self.notice {
             format!(" {n}")
         } else {
@@ -565,11 +605,18 @@ mod tests {
                 .flat_map(|c| c.symbol().chars())
                 .filter(|c| !c.is_whitespace())
                 .collect::<String>();
-            assert!(text.contains("过滤:missing"));
-            assert!(text.contains("0/1个"));
+            assert!(text.contains("过滤项目") && text.contains("missing"));
+            assert!(text.contains("0/1项"));
             assert!(text.contains("检出新工作副本"));
             assert!(text.contains("Esc返回"));
-            assert_eq!(panel.mouse_list().y, 2, "过滤行不能落入列表鼠标区域");
+            assert_eq!(panel.mouse_list().y, panel.search_layout().body.y);
+            assert!(
+                panel
+                    .mouse_list()
+                    .intersection(panel.search_layout().input.unwrap())
+                    .is_empty(),
+                "输入框不能落入列表鼠标区域"
+            );
         }
         assert!(matches!(
             panel.handle_key(key(KeyCode::Enter)),

@@ -27,6 +27,7 @@ use ratatui::{
 use ratatui_image::{protocol::StatefulProtocol, StatefulImage};
 
 use crate::tui::keymap::{Context, KeyMap};
+use crate::tui::search_bar::{SearchBar, SearchLayout};
 use crate::tui::{icons, theme};
 
 /// 预览内容从哪来。影响标题措辞和是否需要"先 add"这类提示。
@@ -70,6 +71,7 @@ pub struct PreviewPanel {
     reader: TextReader,
     banner: Option<String>,
     image: Option<StatefulProtocol>,
+    search_layout: SearchLayout,
 }
 
 /// 宿主文件与变更预览的预算保持 5000 行。
@@ -303,6 +305,7 @@ impl PreviewPanel {
             reader,
             banner,
             image: None,
+            search_layout: SearchLayout::default(),
         }
     }
 
@@ -371,26 +374,25 @@ impl PreviewPanel {
         self.reader.handle_action(action)
     }
 
-    fn search_hint(&self, bindings: &KeyMap, context: Context) -> Option<String> {
+    fn search_count(&self) -> String {
         let search = self.reader.search_status();
-        if search.editing {
-            Some(format!(
-                " /{}▏ · {}处 · Enter 确认 · Esc 取消 ",
-                search.query, search.count
-            ))
-        } else if !search.query.is_empty() {
-            let index = search.current.map_or(0, |index| index + 1);
-            Some(format!(
-                " /{} · {index}/{}{} · {}/{} 下/上一处 ",
-                search.query,
-                search.count,
-                if search.truncated { "+" } else { "" },
-                bindings.label_in("preview.next_match", context),
-                bindings.label_in("preview.previous_match", context)
-            ))
-        } else {
-            None
+        format!(
+            "{}/{}{} 处",
+            search.current.map_or(0, |index| index + 1),
+            search.count,
+            if search.truncated { "+" } else { "" }
+        )
+    }
+
+    pub(crate) fn search_layout(&self) -> SearchLayout {
+        self.search_layout
+    }
+
+    pub(crate) fn clear_search(&mut self) {
+        if !self.reader.is_searching() {
+            self.reader.handle_action(ReaderAction::BeginSearch);
         }
+        self.reader.handle_action(ReaderAction::ClearSearch);
     }
 
     #[cfg(test)]
@@ -469,33 +471,32 @@ impl PreviewPanel {
         let block = theme::block()
             .borders(Borders::ALL)
             .title(title)
-            .title_bottom(
-                self.search_hint(bindings, Context::Preview)
-                    .unwrap_or_else(|| {
-                        let focus = bindings.label_in("navigation.focus_next", Context::Preview);
-                        if focused {
-                            let search = bindings.label_in("search", Context::Preview);
-                            let hunks = if self.kind == Kind::Diff {
-                                format!(
-                                    " · {}/{} 改动块",
-                                    bindings.label_in("preview.previous_hunk", Context::Preview),
-                                    bindings.label_in("preview.next_hunk", Context::Preview)
-                                )
-                            } else {
-                                String::new()
-                            };
-                            format!(" 预览操作 · {search} 搜索{hunks} · {focus}/Esc 返回文件树 ")
-                        } else {
-                            format!(" {focus} 激活预览 ")
-                        }
-                    }),
-            )
+            .title_bottom(if self.reader.is_searching() {
+                String::new()
+            } else {
+                let focus = bindings.label_in("navigation.focus_next", Context::Preview);
+                if focused {
+                    let search = bindings.label_in("search", Context::Preview);
+                    let hunks = if self.kind == Kind::Diff {
+                        format!(
+                            " · {}/{} 改动块",
+                            bindings.label_in("preview.previous_hunk", Context::Preview),
+                            bindings.label_in("preview.next_hunk", Context::Preview)
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!(" 预览操作 · {search} 搜索{hunks} · {focus}/Esc 返回文件树 ")
+                } else {
+                    format!(" {focus} 激活预览 ")
+                }
+            })
             .border_style(if focused {
                 theme::Theme::border_active()
             } else {
                 theme::Theme::border()
             });
-        self.paint(f, area, block);
+        self.paint(f, area, block, bindings, Context::Preview);
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
@@ -518,8 +519,8 @@ impl PreviewPanel {
         let block = theme::block()
             .borders(Borders::ALL)
             .title(format!(" {} {} （Esc 返回）", self.kind.icon(), self.title))
-            .title_bottom(if let Some(hint) = self.search_hint(bindings, context) {
-                Line::from(hint)
+            .title_bottom(if self.reader.is_searching() {
+                Line::from("")
             } else if self.image.is_some() {
                 Line::from(" 图片 · 自动适应窗口 · Esc 返回 ")
             } else if self.reader.is_empty() {
@@ -540,12 +541,52 @@ impl PreviewPanel {
             })
             .border_style(theme::Theme::border_active());
 
-        self.paint(f, area, block);
+        self.paint(f, area, block, bindings, context);
     }
 
-    fn paint(&mut self, f: &mut Frame, area: Rect, block: Block<'_>) {
-        let inner = block.inner(area);
+    fn paint(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        block: Block<'_>,
+        bindings: &KeyMap,
+        context: Context,
+    ) {
+        let mut inner = block.inner(area);
         f.render_widget(block, area);
+        self.search_layout = SearchLayout::default();
+        let search = self.reader.search_status();
+        if self.image.is_none() && (search.editing || !search.query.is_empty()) {
+            let count = self.search_count();
+            let hint = if search.editing {
+                "Enter 确认 · Esc 取消".to_owned()
+            } else {
+                format!(
+                    "{} 下一处 · {} 上一处",
+                    bindings
+                        .label_in("preview.next_match", context)
+                        .split(" / ")
+                        .next()
+                        .unwrap_or("未绑定"),
+                    bindings
+                        .label_in("preview.previous_match", context)
+                        .split(" / ")
+                        .next()
+                        .unwrap_or("未绑定")
+                )
+            };
+            self.search_layout = SearchBar {
+                label: "查找正文",
+                query: search.query,
+                placeholder: "当前正文中的文本",
+                count: &count,
+                scope: "当前正文 · 区分大小写 · 不含行号",
+                hint: &hint,
+                editing: search.editing,
+            }
+            .render(f, inner);
+            inner = self.search_layout.body;
+        }
 
         // 有横幅就把内容区切出一行的位置给它
         let body_area = match &self.banner {
@@ -691,10 +732,7 @@ mod reading_tests {
         let mut panel = PreviewPanel::file("lines", "alpha\nbeta\n");
         search(&mut panel, "1");
         assert!((panel.reader.search_status().count == 0));
-        assert!(panel
-            .search_hint(&KeyMap::default(), Context::Preview)
-            .unwrap()
-            .contains("0/0"));
+        assert!(panel.search_count().contains("0/0"));
         key(&mut panel, KeyCode::Char('n'));
         key(&mut panel, KeyCode::Char('N'));
         assert_eq!(panel.reader.vertical_offset(), 0);
@@ -784,10 +822,7 @@ mod reading_tests {
         search(&mut panel, "a");
         assert_eq!(panel.reader.search_status().count, MAX_SEARCH_MATCHES);
         assert!(panel.reader.search_status().truncated);
-        assert!(panel
-            .search_hint(&KeyMap::default(), Context::Preview)
-            .unwrap()
-            .contains('+'));
+        assert!(panel.search_count().contains('+'));
         key(&mut panel, KeyCode::Char('/'));
         panel.append_search_text(&format!("{}\n\r\t", "中".repeat(MAX_SEARCH_CHARS + 20)));
         assert_eq!(

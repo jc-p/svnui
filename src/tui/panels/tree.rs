@@ -20,6 +20,7 @@ use tui_components::tree::{
 };
 
 use super::Item;
+use crate::tui::search_bar::{SearchBar, SearchLayout};
 use crate::tui::{
     icons,
     keymap::{Context, KeyMap},
@@ -126,6 +127,7 @@ pub fn is_committable_sign(sign: char) -> bool {
 
 pub struct TreePanel {
     inner: Tree<SvnData>,
+    search_layout: SearchLayout,
 }
 
 // 保持宿主现有导航、路径和勾选接口；涉及 SVN 或 I/O 的方法在适配层覆盖。
@@ -149,7 +151,10 @@ impl Default for TreePanel {
 
 impl TreePanel {
     pub fn new() -> Self {
-        Self { inner: Tree::new() }
+        Self {
+            inner: Tree::new(),
+            search_layout: SearchLayout::default(),
+        }
     }
 
     pub fn mode(&self) -> TreeMode {
@@ -238,6 +243,25 @@ impl TreePanel {
         focused: bool,
         bindings: &KeyMap,
     ) {
+        self.render_with_search(f, area, focused, bindings, None);
+    }
+
+    pub(crate) fn search_layout(&self) -> SearchLayout {
+        self.search_layout
+    }
+
+    pub(crate) fn render_with_search(
+        &mut self,
+        f: &mut Frame,
+        area: ratatui::layout::Rect,
+        focused: bool,
+        bindings: &KeyMap,
+        editing: Option<&str>,
+    ) {
+        self.search_layout = SearchLayout::default();
+        self.inner.set_filter_highlight(
+            theme::Theme::caution().add_modifier(ratatui::style::Modifier::UNDERLINED),
+        );
         let key = |action| {
             bindings
                 .label_in(action, Context::Browse)
@@ -301,11 +325,26 @@ impl TreePanel {
             "目录为空，按 R 重新扫描"
         };
         let panel_hint = area.height >= 6;
+        let query = editing
+            .or(self.inner.filter().map(String::as_str))
+            .map(str::to_owned);
+        let show_search = editing.is_some() || query.as_ref().is_some_and(|q| !q.is_empty());
+        let inner = ratatui::layout::Rect::new(
+            area.x + u16::from(area.width > 0),
+            area.y + u16::from(area.height > 0),
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2 + u16::from(panel_hint)),
+        );
+        let search_height = if show_search {
+            SearchBar::layout(inner).body.y - inner.y
+        } else {
+            0
+        };
         let mut block = theme::block()
             .borders(Borders::ALL)
             .title(theme::focus_title(self.title(), focused))
             .title_bottom(Line::from(selection.clone()))
-            .padding(Padding::new(0, 0, 0, u16::from(panel_hint)))
+            .padding(Padding::new(0, 0, search_height, u16::from(panel_hint)))
             .border_style(if focused {
                 theme::Theme::border_active()
             } else {
@@ -342,6 +381,37 @@ impl TreePanel {
                 },
             },
         );
+        if show_search {
+            let count = format!(
+                "{} 项{}",
+                self.inner.visible_paths().len(),
+                if self.inner.search_incomplete() {
+                    "+"
+                } else {
+                    ""
+                }
+            );
+            self.search_layout = SearchBar {
+                label: "过滤文件",
+                query: query.as_deref().unwrap_or(""),
+                placeholder: "文件名或路径",
+                count: &count,
+                scope: if self.inner.search_incomplete() {
+                    "名称 / 路径 · 仅已加载范围"
+                } else if inner.width < 48 {
+                    "名称 / 路径"
+                } else {
+                    "当前文件列表 · 名称 / 路径"
+                },
+                hint: if editing.is_some() {
+                    "Enter 确认 · Esc 清空"
+                } else {
+                    "/ 修改过滤"
+                },
+                editing: editing.is_some(),
+            }
+            .render(f, inner);
+        }
         if panel_hint {
             let rect = ratatui::layout::Rect::new(
                 area.x + 1,
@@ -350,8 +420,15 @@ impl TreePanel {
                 1,
             );
             f.render_widget(
-                Paragraph::new(theme::fit(&local_hint, rect.width as usize))
-                    .style(theme::Theme::dim()),
+                Paragraph::new(theme::fit(
+                    if editing.is_some() {
+                        "过滤不改变已有勾选"
+                    } else {
+                        &local_hint
+                    },
+                    rect.width as usize,
+                ))
+                .style(theme::Theme::dim()),
                 rect,
             );
         }

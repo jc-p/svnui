@@ -4,6 +4,7 @@ use super::*;
 use crate::tui::keymap::{Action, Context};
 use crossterm::event::{MouseButton, MouseEventKind};
 use tui_components::tree::TreeHitPart;
+use crate::tui::search_bar::SearchTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -16,6 +17,8 @@ pub(super) enum Target {
     CommitFiles,
     CommitEditor,
     Modal,
+    SearchEdit(SearchTarget),
+    SearchClear(SearchTarget),
 }
 
 #[derive(Default)]
@@ -156,6 +159,7 @@ impl App {
 
     pub(super) fn render_mouse_overlay(&mut self, f: &mut Frame) {
         let Some(dialog) = self.mouse.dialog else {
+            self.search_mouse_hits();
             return;
         };
         self.mouse.add(dialog, Target::Modal);
@@ -173,6 +177,7 @@ impl App {
                 }
             }
         }
+        self.search_mouse_hits();
         self.mouse_close(f, dialog);
     }
 
@@ -214,6 +219,8 @@ impl App {
                 self.clear_tree_click();
             }
             match target {
+                Target::SearchEdit(target) => self.edit_search(target)?,
+                Target::SearchClear(target) => self.clear_search(target),
                 Target::Tree => {
                     self.preview_focused = false;
                     if let Some(hit) = self.tree.hit_test(event.column, event.row) {

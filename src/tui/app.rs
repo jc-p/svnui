@@ -33,6 +33,7 @@ mod preview;
 mod keybindings;
 mod shell;
 mod mouse;
+mod search;
 #[cfg(test)]
 mod modal_tests;
 #[cfg(test)]
@@ -1580,6 +1581,11 @@ impl App {
             return;
         }
         match self.mode {
+            Mode::Projects => {
+                if let Some(panel) = self.projects.as_mut() {
+                    panel.insert_search_text(&text);
+                }
+            }
             Mode::CommitHistory => {
                 if let Some(panel) = self.commit_history.as_mut() {
                     panel.insert_author(&text);
@@ -3836,7 +3842,8 @@ impl App {
         }
         if let (Mode::Log, Some(panel)) = (self.mode, self.logpanel.as_mut()) {
             let rect = theme::centered(area, 92, 88, 30, 8);
-            panel.render_with_bindings(f, rect, &self.keymap);
+            let editing = (self.searching == Some(SearchFor::Log)).then_some(self.query.as_str());
+            panel.render_with_search(f, rect, &self.keymap, editing, self.log_read_pending);
             self.mouse.dialog = Some(rect);
         }
         if let (Mode::Projects, Some(panel)) = (self.mode, self.projects.as_mut()) {
@@ -3951,25 +3958,6 @@ impl App {
                 panel.render_with_bindings(f, rect, &self.keymap);
                 self.mouse.dialog = Some(rect);
             }
-        }
-        // 搜索条属于当前页面，必须在页面之后绘制，避免历史面板把输入框盖住。
-        if let Some(target) = self.searching {
-            let y = chunks[3].y.saturating_sub(2);
-            let rect = Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
-            let label = match target {
-                SearchFor::Tree => "搜索文件",
-                SearchFor::Log => "搜索提交",
-            };
-            theme::clear(f, rect);
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!(" {}：", label), theme::Theme::props()),
-                    Span::raw(self.query.clone()),
-                    Span::styled("█", theme::Theme::title()),
-                    Span::styled("   Enter 确认 / Esc 取消", theme::Theme::dim()),
-                ])),
-                rect,
-            );
         }
         if self.show_help {
             theme::modal_mask(f, area);
@@ -4144,7 +4132,8 @@ impl App {
         self.preview_visible =
             preview_area.is_some() && (!workbench.compact || self.preview_focused);
         if !workbench.compact || !self.preview_focused {
-            self.tree.render_with_bindings(f, tree_area, !self.preview_focused, &self.keymap);
+            let editing = (self.searching == Some(SearchFor::Tree)).then_some(self.query.as_str());
+            self.tree.render_with_search(f, tree_area, !self.preview_focused, &self.keymap, editing);
             self.main_hit(tree_area, mouse::Target::Tree);
         }
         if !self.preview_visible {
