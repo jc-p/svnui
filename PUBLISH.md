@@ -197,6 +197,19 @@ https://gitcode.com/pjc/svnui/releases/download/<版本>/<附件名>
 bash install.sh --source gitcode --version <版本> --bin-dir /临时可写目录/bin
 ```
 
+6. 本机发布完成并通过公开附件、临时安装校验后，自动将本次正式版安装到维护者本机的
+   `~/.local/bin/svnui`，作为每次发包的收尾步骤，不再单独等待升级确认。
+
+```bash
+bash install.sh --source gitcode --version <版本> --bin-dir "$HOME/.local/bin"
+command -v svnui
+svnui --version
+```
+
+核对 PATH 首选程序是该安装文件，版本号与本次发布一致，并将安装后的二进制与已验证的本机架构归档逐字节比对。
+安装失败时保留已有程序，分别报告发行版发布状态与本机升级状态；不要把发布成功视为本机已升级。
+磁盘文件升级不会替换已运行的旧 TUI 进程，用户需退出旧界面后重新运行。
+
 国内入口默认通过 `https://api.gitcode.com/api/v5/repos/pjc/svnui/releases/latest?type=latest` 查询最新正式版，校验正式版状态与版本号后下载；`--version` 可固定版本并跳过查询。
 安装脚本使用 `https://api.gitcode.com/api/v5/repos/pjc/svnui/raw/install.sh?ref=<源码提交>` 的固定提交地址；
 更新 README 前匿名下载并与该提交的 Git blob 比对。API 地址已验证可用，原 `raw.gitcode.com` 域名对新提交可能返回 403。
