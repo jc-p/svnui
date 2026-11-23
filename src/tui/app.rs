@@ -188,8 +188,8 @@ enum BgDone {
     /// 只在检出过程中发，由调用方节流（约 10 次/秒）。
     /// 大仓库几万行，不节流会把 channel 打满。
     CheckoutProgress(usize, String),
-    /// 检出完成，带结果消息。
-    Checkout(crate::domain::Result<String>),
+    /// 检出完成，携带实际目标路径供主线程切换工作副本。
+    Checkout(crate::domain::Result<PathBuf>),
     /// 提交信息候选项（模型候选在前，规则候选在后）。
     ///
     /// 规则候选一起带回来是为了兜底：模型没配、超时、返回怪东西时，
@@ -1453,12 +1453,21 @@ impl App {
                     // 只更新显示，不动 busy —— 检出还没结束。
                     self.busy_prog = Some((n, last));
                 }
-                BgDone::Checkout(Ok(msg)) => {
+                BgDone::Checkout(Ok(path)) => {
                     self.busy = None;
-                    self.notice = Some(Notice::new(format!("{} — 按 Q 退出后 cd 进去", msg.lines().next().unwrap_or("已检出"))));
+                    self.busy_prog = None;
+                    // 复用手动切换：更新监听、文件树和历史缓存，切走后仍能找到新副本。
+                    match self.switch_to(path.clone()) {
+                        Ok(()) => self.set_notice(format!("已检出并切换到 {}", path.display())),
+                        Err(e) => self.notify_error(
+                            &format!("已检出到 {}，但自动打开失败", path.display()),
+                            &e,
+                        ),
+                    }
                 }
                 BgDone::Checkout(Err(e)) => {
                     self.busy = None;
+                    self.busy_prog = None;
                     self.checkout = Some(CheckoutPanel::new(
                         self.root.to_string_lossy().to_string(),
                     ));
@@ -2794,14 +2803,11 @@ impl App {
                         let _ = tx_p.send(BgDone::CheckoutProgress(n, last.clone()));
                     }
                 })
-                .map(|out| {
-                    format!("已检出到 {}
-{}", path.display(), out.stdout)
-                });
+                .map(|_| path);
             let _ = tx.send(BgDone::Checkout(r));
         });
 
-        // 检出期间显示"进行中"，完成后提示退出重进
+        // 检出期间显示进度，完成后由主线程切换副本。
         self.mode = Mode::Browse;
         Ok(())
     }
@@ -5966,6 +5972,87 @@ mod refresh_tests {
             assert_eq!(app.mode, Mode::Projects);
             assert!(app.projects.is_some());
             assert!(!app.should_quit());
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；子进程隔离临时配置、缓存和当前目录"]
+    fn checkout_success_switches_and_remembers_working_copies() {
+        const TEST: &str = "tui::app::refresh_tests::checkout_success_switches_and_remembers_working_copies";
+        if std::env::var("SVNUI_PROJECTS_TEST_CHILD").ok().as_deref() != Some(TEST) {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env("SVNUI_PROJECTS_TEST_CHILD", TEST)
+                .env("SVNUI_CONFIG", tmp.path().join("config.toml"))
+                .env("SVNR_CACHE_DIR", tmp.path().join("cache"))
+                .output().unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        for bare in [false, true] {
+            let (tmp, mut app) = temporary_app();
+            let old_root = app.root.clone();
+            let url = format!("file://{}/repo", tmp.path().display());
+            if bare {
+                let svn = Svn::discover_bare(tmp.path(), Duration::from_secs(5), false).unwrap();
+                app = App::new(svn).unwrap();
+            }
+            // 相对路径按进程当前目录解析，与实际 svn checkout 的规则一致。
+            std::env::set_current_dir(tmp.path()).unwrap();
+            let target = tmp.path().join("new-copy");
+            app.open_checkout_with(Some(url));
+            app.checkout.as_mut().unwrap().set_field(1, if bare {
+                target.to_str().unwrap()
+            } else {
+                "new-copy"
+            });
+            app.do_checkout().unwrap();
+            wait_for_scan(&mut app);
+            assert!(!app.is_busy(), "检出应在期限内完成");
+            assert!(target.join(".svn").is_dir(), "真实检出必须成功");
+            let target = target.canonicalize().unwrap();
+            assert_eq!(app.svn.root, target, "检出成功应自动切换副本");
+            assert_eq!(app.root, target);
+            assert_eq!(app.mode, Mode::Browse);
+            assert!(app.checkout.is_none());
+            assert!(app.busy_prog.is_none(), "完成后清除进度");
+            assert!(app.refresh_watch.is_some());
+            app.open_projects();
+            assert_eq!(app.projects.as_ref().unwrap().selected().unwrap().path, target);
+            app.switch_to(old_root.clone()).unwrap();
+            let known = crate::projects::list(&crate::config::Config::load());
+            assert!(known.iter().any(|p| p.path == target), "切走后新副本仍应留在项目历史中");
+
+            // 检出失败不能切走；已检出但打开失败也必须保住原副本并明确提示。
+            let old_title = app.title.clone();
+            app.open_checkout_with(Some(format!("file://{}/missing-repo", tmp.path().display())));
+            app.checkout.as_mut().unwrap().set_field(1, "failed-copy");
+            app.do_checkout().unwrap();
+            wait_for_scan(&mut app);
+            assert!(!app.is_busy());
+            assert_eq!(app.svn.root, old_root);
+            assert_eq!(app.root, old_root);
+            assert_eq!(app.title, old_title);
+            assert_eq!(app.mode, Mode::Checkout);
+            assert!(app.checkout.is_some());
+            assert!(app.busy_prog.is_none());
+
+            app.checkout = None;
+            app.mode = Mode::Browse;
+            app.busy = Some("检出".into());
+            app.tx.send(BgDone::Checkout(Ok(tmp.path().join("missing-copy")))).unwrap();
+            app.tick();
+            assert!(!app.is_busy());
+            assert_eq!(app.svn.root, old_root);
+            assert_eq!(app.root, old_root);
+            assert_eq!(app.title, old_title);
+            assert_eq!(app.mode, Mode::Browse);
+            assert_eq!(app.notice.as_ref().unwrap().level, NoticeLevel::Error);
+            assert!(!app.should_quit());
+            // 当前目录不能留在即将删除的临时工作副本内。
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
         }
     }
 
