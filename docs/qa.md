@@ -1,6 +1,6 @@
 # Q&A
 
-适用于 svnui 1.0.4；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
+适用于 svnui 1.0.5；历史修复的起始版本在对应章节说明。先运行 `svnui --version`、`command -v svnui`，确认正在使用哪个程序。
 本文集中记录实际遇到的问题；发布与源码步骤另见 [PUBLISH.md](../PUBLISH.md)，配色选项见 [主题配置](theme.md)。
 
 [首次接入](#first-run) · [下载与安装](#manual-install) · [认证与证书](#authentication) · [AI 提交信息](#ai-commit) · [外观与输入](#appearance) ·
@@ -92,37 +92,37 @@ svnui --cwd "/path/to/my-project" config --path
 
 ### Q：不用在线安装脚本，怎样手动安装？
 
-以 Apple Silicon 的 1.0.4 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/1.0.4/svnui-1.0.4-aarch64-apple-darwin.tar.gz)
-和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/1.0.4/SHA256SUMS) 下载到 `~/Downloads`。
+以 Apple Silicon 的 1.0.5 为例：将 [安装包](https://gitcode.com/pjc/svnui/releases/download/1.0.5/svnui-1.0.5-aarch64-apple-darwin.tar.gz)
+和 [SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/1.0.5/SHA256SUMS) 下载到 `~/Downloads`。
 
 先校验实际下载的那一个包，预期显示文件名与 `OK`：
 
 ```bash
 cd "$HOME/Downloads"
-awk '$2 == "svnui-1.0.4-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
+awk '$2 == "svnui-1.0.5-aarch64-apple-darwin.tar.gz"' SHA256SUMS | shasum -a 256 -c -
 ```
 
 只在校验通过后安装；Intel 用户将文件名中的 `aarch64` 换成 `x86_64`：
 
 ```bash
 mkdir -p "$HOME/.local/bin"
-tar -xzf svnui-1.0.4-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
+tar -xzf svnui-1.0.5-aarch64-apple-darwin.tar.gz -C "$HOME/.local/bin" svnui
 chmod 755 "$HOME/.local/bin/svnui"
 "$HOME/.local/bin/svnui" --version
 ```
 
-预期版本为 `svnui 1.0.4`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
+预期版本为 `svnui 1.0.5`。校验失败或下载内容不是 tar.gz 时，停止安装并重新下载官方附件。
 不要把 `shasum -c SHA256SUMS` 对“未下载的另一架构包”的缺失提示误认为当前包损坏。
 
 ### Q：GitHub 下载失败，或者下载回来的是 HTML？
 
 优先使用 [README 的 GitCode 国内安装入口](../README.md#下载与安装)，脚本、校验清单和安装包均从国内地址取得，
 不要求下载者登录或提供 Token。不指定版本时，脚本通过 GitCode 官方 API 查询最新正式版；
-需要固定版本时可传 `--version 1.0.4`。查询或校验失败会停止安装，保留已有程序。
+需要固定版本时可传 `--version 1.0.5`。查询或校验失败会停止安装，保留已有程序。
 
 若 GitCode 的脚本下载或最新版本 API 返回 HTTP 429，先稍后重试；
 仍失败时按[手动安装](#manual-install)下载归档与 `SHA256SUMS` 并校验。
-已有本地 `install.sh` 时可显式传 `--source gitcode --version 1.0.4`，跳过最新版本查询。
+已有本地 `install.sh` 时可显式传 `--source gitcode --version 1.0.5`，跳过最新版本查询。
 API 请求失败不等于发行附件不可用，不要关闭校验或直接覆盖旧安装。
 
 也可使用 GitHub 原始 Release 附件。`curl` 需要 `-L` 跟随跳转、`-f` 在 HTTP 错误时失败；
@@ -158,7 +158,7 @@ brew tap jc-p/svnui https://gitcode.com/pjc/svnui.git
 brew info jc-p/svnui/svnui
 ```
 
-预期 `brew info` 显示 1.0.4，并使用 GitCode 下载地址。然后升级：
+预期 `brew info` 显示 1.0.5，并使用 GitCode 下载地址。然后升级：
 
 ```bash
 HOMEBREW_NO_AUTO_UPDATE=1 brew upgrade jc-p/svnui/svnui
@@ -402,20 +402,18 @@ svn list --xml --non-interactive "https://svn.example.com/repo/trunk/project/"
 
 这里也失败时先处理底层 SVN 的认证、证书或授权。证书与缓存机制参考 [SVNBook：HTTP／HTTPS 认证](https://svnbook.red-bean.com/en/1.8/svn.serverconfig.httpd.html)、[凭据缓存](https://svnbook.red-bean.com/en/1.8/svn.serverconfig.netmodel.html#svn.serverconfig.netmodel.credcache)与[客户端配置](https://svnbook.red-bean.com/en/1.8/svn.advanced.confarea.html#svn.advanced.confarea.opts.servers)；具体可用参数以当前 `svn help -v info` 为准，svnui 行为以本节适用版本为准。
 
-## 本人写过的提交说明
+<a id="本人写过的提交说明"></a>
+## 提交信息历史
 
-### Q：怎么找回我以前写过、已经提交到 SVN 的说明？
+### Q：怎样快速复制上一次提交的信息？
 
-主面板按 `F3` 可以只读查看，无需先选择待提交文件；提交框按 `F3` 还可以插入说明。
-首次填写 **SVN 用户名**，`Enter` 查询当前项目中该作者已提交的说明。
-这里按作者精确匹配，区分大小写；其他人的说明中提到你的名字不会被当作本人记录。
-用户名会在本次会话中按工作副本记住，按 `F2` 可修改。
+从 1.0.5 起，通过 svnui 提交框成功提交后，实际提交的完整信息会自动保存在本机；例如 `fix（xxx）：  修改脚本`，多行正文、空行和重复提交记录也会保留。取消、失败及零改动的提交不会进入历史。
 
-`↑↓` / `j/k` 选择，`J/K` 或 `PgUp/PgDn` 阅读全文，`Home/End` 到首尾，`N` 继续查找更早记录。
-从提交框进入时，选中后按 `Enter` 将说明插入草稿光标位置，已有内容保留，不会直接提交；`Esc` 返回原面板。
+在主面板或提交框按 `Ctrl+O` 打开“提交信息历史”。列表按当前项目展示，最新记录在前；`↑↓` / `j/k` 选择，按 `Enter` 复制完整原文，`Esc` 返回原面板。两个入口行为一致，复制不会改写当前草稿。
 
-没有匹配项时先检查 SVN 用户名和当前仓库路径的历史读取权限。有“更早”提示时可按 `N` 继续，当前批次未命中不代表所有历史都不存在。
-SVN 将 `--limit` 应用在 `--search` 之前，最近一批没有本人记录时会返回空结果。因此本人历史按修订号分批读取，再精确筛选作者，保留继续查找更早记录的游标。
+记录默认保存在 `~/.config/svnui/commit-message-history.jsonl`，跟随配置目录；重启后仍能查看，列表最多展示近期 200 条，更早记录保留在文件中。无需填写 SVN 用户名，也不查询作者日志。
+
+首次使用时，旧版本和其他客户端提交过的信息不会自动补录；完成一次成功提交后即可在列表中找到。若历史保存失败，提交回执会单独提示，实际提交仍已成功，不要因此重复提交。
 
 <a id="ai-commit"></a>
 ## Codex 生成提交信息
@@ -487,18 +485,19 @@ Unix 上超时会清理本次任务进程组，成功和失败都会清理私有
 ### Q：短通知为什么不再显示“详情”快捷键？
 
 0.9.1 的普通短通知只显示完整消息，并按内容收紧宽度；“已取消”等反馈使用中性等级。正文被省略时，才显示一个首选详情快捷键；警告和错误保留等级标题。
-即使没有显示详情提示，仍可按 `Ctrl+n` 查看原文。自定义通知映射、详情滚动和复制功能继续生效。
+即使没有显示详情提示，提交框外仍可按 `Ctrl+n` 查看原文；提交框内点击“通知”按钮。自定义通知映射、详情滚动和复制功能继续生效。
 
 ### Q：快捷键帮助太长，怎样快速找到对应操作？
 
-按 `Ctrl+y` 打开“命令与帮助”，非输入状态也可按 `?`。常用操作在前，其余按文件、历史、提交、分支与标签、仓库、导航和使用说明分组；直接输入操作名、快捷键或说明关键词，搜索覆盖全部分组，无需用 Tab 切换。
+提交框外按 `Ctrl+y` 打开“命令与帮助”，非输入状态也可按 `?`；提交框内点击“帮助”按钮。常用操作在前，其余按文件、历史、提交、分支与标签、仓库、导航和使用说明分组；直接输入操作名、快捷键或说明关键词，搜索覆盖全部分组，无需用 Tab 切换。
 `↑↓` 选择，`Enter` 执行所选操作，危险操作保留原有确认与范围核对；标注“说明”的条目按 Enter 阅读。`Ctrl+U` 清空查询，`Esc` 返回结果或关闭。搜索中的 `q`、`?`、`j/k` 和数字都作为查询文字，支持中文和粘贴。
 如果仍看到旧版长列表，按[旧版本排查](#old-version)核对程序路径，退出旧界面后重启。完整键位见 [TUI 操作说明](tui-keymap.md)。
 
 ### Q：快捷键要加 Fn，或者某个组合键没有反应，能改成直接按键吗？
 
-0.9.0 常用操作直接触发：`Ctrl+o` 查看本人历史、`Ctrl+n` 查看通知、`Ctrl+y` 查看帮助，`Ctrl+p` 仍切换工作副本。旧 `Ctrl+x` 双键序列保留兼容，无需依赖它。
-键盘或终端可能改变某个组合键的投递方式；本次实测中，`Ctrl+x` 需要同时按 `Fn`，但 `Ctrl+o`、`Ctrl+p` 可以直接传入程序。不同环境以实际投递为准。
+1.0.5 默认不使用 F 键或 `Ctrl+X` 双键入口。`Ctrl+O` 打开提交信息历史，`Ctrl+P` 切换工作副本；提交框外用 `Ctrl+Y` 查看帮助、`Ctrl+N` 查看通知。提交框内这两个键分别用于恢复删除内容和向下移动，帮助、通知通过框内按钮打开。
+
+如果终端拦截某个组合键，可以使用界面按钮，或配置其他可用的单次组合键。
 
 也可在 `~/.config/svnui/config.toml` 配置自己的键，修改后退出并重开 TUI：
 
@@ -540,9 +539,9 @@ diff 中按 `Esc` 返回原来的提交与文件选择，可以继续查看下�
 
 0.9.2 起，文本预览和 diff 自动优先按 UTF-8 解码，非 UTF-8 行兼容 GBK/GB18030；同一文件夹内混用这些编码时按行处理。显示转换不改写原文件或提交字节。
 
-升级后仍乱码时，先执行 `type -a svnui`、`svnui --version`，预期优先使用的程序版本为 `1.0.4`；若指向其他安装路径，按[程序路径检查](#old-version)处理。
+升级后仍乱码时，先执行 `type -a svnui`、`svnui --version`，预期优先使用的程序版本为 `1.0.5`；若指向其他安装路径，按[程序路径检查](#old-version)处理。
 退出已经打开的旧 TUI，再运行 `svnui tui`。只修改源码或完成编译不会自动替换已安装的程序，旧窗口也不会自动加载新二进制。
-若确认使用 1.0.4 并重开后仍有乱码，记录实际文件编码与历史修订号，再针对该样本排查；不要直接转码覆盖原 SQL。
+若确认使用 1.0.5 并重开后仍有乱码，记录实际文件编码与历史修订号，再针对该样本排查；不要直接转码覆盖原 SQL。
 
 ### Q：配置了主题，为什么界面还是没有颜色？
 
@@ -577,7 +576,7 @@ env -u NO_COLOR svnui tui
 
 ### Q：Ctrl+S 没反应，粘贴说明又像触发了 Esc？
 
-部分终端的 IXON 流控会吞掉 `Ctrl+S`。提交说明准备好后可使用提交面板的 `C` 或 `F2`。
+部分终端的 IXON 流控会吞掉 `Ctrl+S`。提交说明准备好后，可直接点击提交框内的“提交”按钮，或为 `commit.submit` 配置其他可用的修饰组合键。普通 Enter 始终换行，不执行提交。
 svnui 已启用 bracketed paste，防止粘贴转义序列被拆成 Esc。
 先升级、退出旧 TUI 后再试；不要把带终端控制符的内容当普通命令粘贴到 shell 中执行。
 
