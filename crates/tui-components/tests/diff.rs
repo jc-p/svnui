@@ -9,6 +9,59 @@ use tui_components::{
     reader::{ReaderAction, ReaderStyle},
 };
 
+fn emphasized(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .filter(|span| span.style.add_modifier.contains(Modifier::REVERSED))
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+#[test]
+fn unequal_replacements_highlight_edits_and_preserve_patch_order() {
+    let raw = "@@ -1,2 +1,3 @@\n-let total = 10;\n-return total;\n+let total = 20;\n+audit(total);\n+return total;";
+    let document = DiffDocument::new(raw, DiffStyle::default());
+    let lines = document.lines();
+    assert_eq!(emphasized(&lines[1]), "1");
+    assert_eq!(emphasized(&lines[3]), "2");
+    assert!(emphasized(&lines[2]).is_empty());
+    assert!(emphasized(&lines[5]).is_empty());
+    assert_eq!(
+        lines.iter().map(Line::to_string).collect::<Vec<_>>(),
+        raw.lines().collect::<Vec<_>>()
+    );
+    for (index, color) in [
+        (1, Color::Red),
+        (2, Color::Red),
+        (3, Color::Green),
+        (4, Color::Green),
+        (5, Color::Green),
+    ] {
+        assert!(lines[index]
+            .spans
+            .iter()
+            .all(|span| span.style.fg == Some(color)));
+    }
+}
+
+#[test]
+fn combining_marks_and_joined_emoji_are_emphasized_as_whole_graphemes() {
+    for (old, new) in [("e\u{301}", "e\u{300}"), ("👩‍💻", "👨‍💻")] {
+        let raw = format!("@@ -1 +1 @@\n-let label = \"{old}\";\n+let label = \"{new}\";");
+        let document = DiffDocument::new(&raw, DiffStyle::default());
+        assert_eq!(emphasized(&document.lines()[1]), old);
+        assert_eq!(emphasized(&document.lines()[2]), new);
+        assert_eq!(
+            document
+                .lines()
+                .iter()
+                .map(Line::to_string)
+                .collect::<Vec<_>>(),
+            raw.lines().collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn semantic_colors_preserve_headers_and_unknown_lines_without_rewriting() {
     let raw = "diff --git a/x b/x\n--- old\n+++ new\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n";

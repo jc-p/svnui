@@ -1,23 +1,29 @@
 //! 统一 diff 的有界行内强调；不改变原始文本或增删行的语义颜色。
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
+use similar::{Algorithm, ChangeTag, InlineChangeMode, InlineChangeOptions, TextDiff};
 
-// 只比较等行数替换组中的对应行，不猜测不等长组的行对齐。
-// 单行和整份预览均有预算，巨行或大批替换会退回既有整行颜色。
+// 等长组保留逐行比较；不等长组交给 similar 在整个替换区域内细化。
+// 单行、计算量和整份预览的 deadline 均有预算，超限退回既有整行颜色。
 const MAX_LINE_CHARS: usize = 512;
 const MAX_LINE_BYTES: usize = MAX_LINE_CHARS * 4 + 1;
 const MAX_PAIR_CELLS: usize = 65_536;
 const MAX_TOTAL_CELLS: usize = 1_000_000;
 const MAX_PAIRS: usize = 128;
+const MAX_DURATION: Duration = Duration::from_millis(20);
 
 struct Budget {
     cells: usize,
     pairs: usize,
+    deadline: Instant,
 }
 
 /// 只在有效文本 hunk 内识别先删后增的替换组；属性 diff 不使用 `@@` hunk。
@@ -26,6 +32,7 @@ pub(super) fn highlight(lines: &mut [Line<'static>]) {
     let mut budget = Budget {
         cells: MAX_TOTAL_CELLS,
         pairs: MAX_PAIRS,
+        deadline: Instant::now() + MAX_DURATION,
     };
     let mut index = 0;
     while index < lines.len() {
@@ -60,13 +67,10 @@ pub(super) fn highlight(lines: &mut [Line<'static>]) {
                 }
                 if removed.len() == added.len() && removed.len() <= budget.pairs {
                     for (before, after) in removed.into_iter().zip(added) {
-                        if let Some((left, right)) =
-                            changed_ranges(&lines[before], &lines[after], &mut budget)
-                        {
-                            emphasize(&mut lines[before], &left);
-                            emphasize(&mut lines[after], &right);
-                        }
+                        highlight_replacement(lines, &[before], &[after], &mut budget);
                     }
+                } else if !removed.is_empty() && !added.is_empty() {
+                    highlight_replacement(lines, &removed, &added, &mut budget);
                 }
                 remaining = Some((old, new));
             }
@@ -128,96 +132,93 @@ fn range_count(range: &str) -> Option<usize> {
     parts.next().is_none().then_some(count)
 }
 
-type Ranges = Vec<Range<usize>>;
-
-fn changed_ranges(
-    before: &Line<'_>,
-    after: &Line<'_>,
+fn highlight_replacement(
+    lines: &mut [Line<'static>],
+    removed: &[usize],
+    added: &[usize],
     budget: &mut Budget,
-) -> Option<(Ranges, Ranges)> {
-    if budget.pairs == 0 {
-        return None;
+) {
+    let pairs = removed.len().max(added.len());
+    if pairs > budget.pairs || Instant::now() >= budget.deadline {
+        return;
     }
-    budget.pairs -= 1;
-    if before
-        .spans
-        .iter()
-        .map(|span| span.content.len())
-        .sum::<usize>()
-        > MAX_LINE_BYTES
-        || after
+    budget.pairs -= pairs;
+    let Some((before, old_chars)) = replacement_text(lines, removed) else {
+        return;
+    };
+    let Some((after, new_chars)) = replacement_text(lines, added) else {
+        return;
+    };
+    // 用字符数乘积保守估算工作量；即使算法较快，也不放宽既有输入预算。
+    let cells = (old_chars + 1) * (new_chars + 1);
+    if cells > MAX_PAIR_CELLS || cells > budget.cells {
+        return;
+    }
+    budget.cells -= cells;
+
+    let diff = TextDiff::configure()
+        .algorithm(Algorithm::Patience)
+        .deadline(budget.deadline)
+        .diff_lines(before.as_str(), after.as_str());
+    let mut options = InlineChangeOptions::new();
+    options.mode(InlineChangeMode::Graphemes);
+    let mut highlights = Vec::new();
+    for op in diff.ops() {
+        for change in
+            diff.iter_inline_changes_with_options_deadline(op, options, Some(budget.deadline))
+        {
+            let source = match change.tag() {
+                ChangeTag::Delete => change.old_index().and_then(|index| removed.get(index)),
+                ChangeTag::Insert => change.new_index().and_then(|index| added.get(index)),
+                ChangeTag::Equal => None,
+            };
+            let Some(&source) = source else { continue };
+            let mut offset = 1; // 原始补丁的 +/- 前缀不参与比较或强调。
+            let mut ranges = Vec::new();
+            for &(changed, text) in change.values() {
+                let end = offset + text.len();
+                if changed {
+                    ranges.push(offset..end);
+                }
+                offset = end;
+            }
+            highlights.push((source, ranges));
+        }
+    }
+    // 库的 deadline 是协作式检查；超时的整组结果不用来渲染部分强调。
+    if Instant::now() < budget.deadline {
+        for (source, ranges) in highlights {
+            emphasize(&mut lines[source], &ranges);
+        }
+    }
+}
+
+/// 仅拼装受限替换组供比较；补齐的换行不回写原始补丁或缺失换行标记。
+fn replacement_text(lines: &[Line<'_>], indices: &[usize]) -> Option<(String, usize)> {
+    let mut text = String::new();
+    let mut chars = 0;
+    for &index in indices {
+        let line = &lines[index];
+        if line
             .spans
             .iter()
             .map(|span| span.content.len())
             .sum::<usize>()
             > MAX_LINE_BYTES
-    {
-        return None;
-    }
-    let before = before.to_string();
-    let after = after.to_string();
-    let old: Vec<char> = before[1..].chars().take(MAX_LINE_CHARS + 1).collect();
-    let new: Vec<char> = after[1..].chars().take(MAX_LINE_CHARS + 1).collect();
-    if old.len() > MAX_LINE_CHARS || new.len() > MAX_LINE_CHARS {
-        return None;
-    }
-    let width = new.len() + 1;
-    let cells = (old.len() + 1) * width;
-    if cells > MAX_PAIR_CELLS || cells > budget.cells {
-        return None;
-    }
-    budget.cells -= cells;
-    // UTF-8 字节不能直接做 LCS；按 Unicode 标量比较，再映射回安全的字节边界。
-    let mut lengths = vec![0u16; cells];
-    for i in (0..old.len()).rev() {
-        for j in (0..new.len()).rev() {
-            lengths[i * width + j] = if old[i] == new[j] {
-                lengths[(i + 1) * width + j + 1] + 1
-            } else {
-                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
-            };
-        }
-    }
-    // 至少半条较长行保持一致才强调对应字符；无关行保留整行增删色。
-    if usize::from(lengths[0]) * 2 < old.len().max(new.len()) {
-        return None;
-    }
-    let mut old_changed = vec![false; old.len()];
-    let mut new_changed = vec![false; new.len()];
-    let (mut i, mut j) = (0, 0);
-    while i < old.len() || j < new.len() {
-        if i < old.len() && j < new.len() && old[i] == new[j] {
-            i += 1;
-            j += 1;
-        } else if j < new.len()
-            && (i == old.len() || lengths[i * width + j + 1] >= lengths[(i + 1) * width + j])
         {
-            new_changed[j] = true;
-            j += 1;
-        } else {
-            old_changed[i] = true;
-            i += 1;
+            return None;
         }
-    }
-    Some((
-        byte_ranges(&before, &old_changed),
-        byte_ranges(&after, &new_changed),
-    ))
-}
-
-fn byte_ranges(line: &str, changed: &[bool]) -> Ranges {
-    let mut ranges: Ranges = Vec::new();
-    for ((offset, ch), &changed) in line[1..].char_indices().zip(changed) {
-        if changed {
-            let start = offset + 1;
-            let end = start + ch.len_utf8();
-            match ranges.last_mut() {
-                Some(range) if range.end == start => range.end = end,
-                _ => ranges.push(start..end),
-            }
+        let line = line.to_string();
+        let body = line.get(1..)?;
+        let count = body.chars().take(MAX_LINE_CHARS + 1).count();
+        if count > MAX_LINE_CHARS {
+            return None;
         }
+        chars += count;
+        text.push_str(body);
+        text.push('\n');
     }
-    ranges
+    Some((text, chars))
 }
 
 fn emphasize(line: &mut Line<'static>, ranges: &[Range<usize>]) {
@@ -394,5 +395,24 @@ mod tests {
             highlight(&mut lines);
             assert!(lines.iter().all(|line| emphasized(line).is_empty()));
         }
+    }
+
+    #[test]
+    fn expired_deadline_preserves_the_entire_replacement() {
+        let raw = "@@ -1 +1 @@\n-let total = 1;\n+let total = 2;";
+        let mut lines = diff(raw);
+        let mut budget = Budget {
+            cells: MAX_TOTAL_CELLS,
+            pairs: MAX_PAIRS,
+            deadline: Instant::now(),
+        };
+        highlight_replacement(&mut lines, &[1], &[2], &mut budget);
+        assert!(lines.iter().all(|line| emphasized(line).is_empty()));
+        assert_eq!(budget.cells, MAX_TOTAL_CELLS);
+        assert_eq!(budget.pairs, MAX_PAIRS);
+        assert_eq!(
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            raw.lines().collect::<Vec<_>>()
+        );
     }
 }

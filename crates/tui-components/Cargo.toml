@@ -11,7 +11,7 @@ publish = false
 default = ["tree", "text"]
 tree = ["dep:ratatui", "dep:unicode-segmentation", "dep:unicode-width"]
 text = ["dep:ratatui"]
-diff = ["text"]
+diff = ["text", "dep:similar"]
 # 纯文件分流不引入 Ratatui、图片或文档解析。
 filesystem = []
 image = ["filesystem", "dep:image"]
@@ -23,6 +23,8 @@ ratatui = { version = "0.30", default-features = false, optional = true }
 # 复用锁文件已有版本，按字素与终端列宽裁剪，不切开中文、组合字符或 emoji。
 unicode-segmentation = { version = "1.13", optional = true }
 unicode-width = { version = "0.2", optional = true }
+# 行内强调使用字素边界与显式 deadline；仅 diff 功能引入此依赖。
+similar = { version = "3.2.1", default-features = false, features = ["std", "inline", "unicode"], optional = true }
 
 # 复用宿主已有版本与格式开关；不开启终端协议或外部程序。
 image = { version = "0.25.6", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"], optional = true }
