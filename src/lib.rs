@@ -23,6 +23,8 @@ pub mod ipc;
 pub mod output;
 pub mod policy;
 pub mod projects;
+#[cfg(feature = "tui")]
+pub(crate) mod message_history;
 pub mod svn;
 pub(crate) mod text;
 

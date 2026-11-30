@@ -22,7 +22,6 @@ impl App {
         let text_input = matches!(
             context,
             Context::Commit
-                | Context::Author
                 | Context::Workflow
                 | Context::Checkout
                 | Context::ProjectSearch
@@ -72,6 +71,14 @@ impl App {
             return self.handle_help_key(KeyEvent::new(code, KeyModifiers::NONE));
         }
         match action.id() {
+            "commit.clear" => {
+                if self.mode == Mode::Commit {
+                    if let Some(panel) = self.commit.as_mut() {
+                        panel.clear_message();
+                    }
+                }
+                Ok(())
+            }
             "global.help" => {
                 if self.show_help {
                     self.show_help = false;
@@ -153,14 +160,6 @@ impl App {
             Mode::Browse if self.preview_focused => Context::Preview,
             Mode::Browse => Context::Browse,
             Mode::Commit => Context::Commit,
-            Mode::CommitHistory
-                if self
-                    .commit_history
-                    .as_ref()
-                    .is_some_and(|p| p.editing_author()) =>
-            {
-                Context::Author
-            }
             Mode::CommitHistory => Context::PersonalHistory,
             Mode::Log if self.logpanel.as_ref().is_some_and(|p| p.detail_focused()) => {
                 Context::LogDetails
@@ -230,14 +229,7 @@ impl App {
         ] {
             replacements.push((source.into(), label(id)));
         }
-        replacements.push((
-            "F2".into(),
-            label(if self.mode == Mode::CommitHistory {
-                "personal.edit_author"
-            } else {
-                "commit.submit"
-            }),
-        ));
+        replacements.push(("F2".into(), label("commit.submit")));
         let mut pairs = vec![
             ("? ", "global.help"),
             ("q ", "navigation.close"),
@@ -249,7 +241,6 @@ impl App {
         if !matches!(
             context,
             Context::Commit
-                | Context::Author
                 | Context::Workflow
                 | Context::Checkout
                 | Context::Search
@@ -356,6 +347,100 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "需要 svn + svnadmin；提交编辑与草稿的真实 App 路由"]
+    fn commit_readline_keys_reach_editor_without_opening_global_panels() {
+        let (_temp, mut app) = app();
+        commit(&mut app);
+        app.commit
+            .as_mut()
+            .unwrap()
+            .insert_str("first line\n第二行");
+        app.handle_key(ctrl('p')).unwrap();
+        assert_eq!(app.commit.as_mut().unwrap().textarea_mut().cursor().0, 0);
+        app.handle_key(ctrl('n')).unwrap();
+        assert_eq!(app.commit.as_mut().unwrap().textarea_mut().cursor().0, 1);
+        app.handle_key(ctrl('e')).unwrap();
+        app.handle_key(ctrl('u')).unwrap();
+        assert_eq!(app.commit.as_ref().unwrap().message(), "first line");
+        app.handle_key(ctrl('y')).unwrap();
+        assert_eq!(app.commit.as_ref().unwrap().message(), "first line\n第二行");
+        assert!(!app.show_help);
+        assert!(!app.show_notice);
+        assert_eq!(app.mode, Mode::Commit);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；提交编辑与草稿的真实 App 路由"]
+    fn clear_commit_can_be_undone_and_restored_as_a_draft() {
+        let (_temp, mut app) = app();
+        commit(&mut app);
+        let message = "修复输入体验\n\n保留正文🙂";
+        app.commit.as_mut().unwrap().insert_str(message);
+        app.dispatch_action(crate::tui::keymap::Action::CommitClear)
+            .unwrap();
+        assert!(app.commit.as_ref().unwrap().message().is_empty());
+        app.handle_key(ctrl('z')).unwrap();
+        assert_eq!(app.commit.as_ref().unwrap().message(), message);
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+        commit(&mut app);
+        assert_eq!(app.commit.as_ref().unwrap().message(), message);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；提交编辑与草稿的真实 App 路由"]
+    fn remapped_clear_and_newlines_never_submit() {
+        let (_temp, mut app) = app();
+        bind(&mut app, "\"commit.clear\" = [\"alt+c\"]");
+        commit(&mut app);
+        app.commit.as_mut().unwrap().insert_str("草稿");
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
+            .unwrap();
+        assert!(app.commit.as_ref().unwrap().message().is_empty());
+        app.handle_key(ctrl('z')).unwrap();
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert_eq!(
+            app.commit.as_mut().unwrap().textarea_mut().lines(),
+            ["草稿", "", ""]
+        );
+        assert_eq!(app.mode, Mode::Commit);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；默认 F 键不触发操作，界面动作仍能打开帮助和通知"]
+    fn help_and_notice_actions_remain_accessible_without_function_keys() {
+        let (_temp, mut app) = app();
+        for mode in [Mode::Browse, Mode::Commit, Mode::Workflow] {
+            if mode == Mode::Commit {
+                commit(&mut app);
+                app.commit.as_mut().unwrap().insert_str("保留提交草稿");
+            } else if mode == Mode::Workflow {
+                app.mode = mode;
+                app.workflow = Some(crate::tui::panels::workflow::WorkflowPanel::default());
+            }
+            app.handle_key(key(KeyCode::F(1))).unwrap();
+            assert!(!app.show_help, "默认 F1 不应触发帮助：{mode:?}");
+            app.dispatch_action(Action::Help).unwrap();
+            assert!(app.show_help, "{mode:?}");
+            app.dispatch_action(Action::Help).unwrap();
+            assert!(!app.show_help, "{mode:?}");
+            app.notice = Some(Notice::info("全局通知入口验证"));
+            app.handle_key(key(KeyCode::F(4))).unwrap();
+            assert!(!app.show_notice, "默认 F4 不应触发通知：{mode:?}");
+            app.dispatch_action(Action::Notice).unwrap();
+            assert!(app.show_notice, "{mode:?}");
+            app.dispatch_action(Action::Notice).unwrap();
+            assert!(!app.show_notice, "{mode:?}");
+            assert_eq!(app.mode, mode);
+        }
+        assert_eq!(app.commit.as_ref().unwrap().message(), "保留提交草稿");
+        assert!(!app.commit_inflight);
+    }
+
+    #[test]
     fn keymap_same_action_prefix_conflicts_fall_back_before_any_action() {
         let raw: toml::Value =
             toml::from_str("\"browse.revert\" = [\"alt+r\", \"alt+r Y\"]").unwrap();
@@ -369,11 +454,8 @@ mod tests {
     #[test]
     fn keymap_display_labels_respect_input_and_page_specific_scopes() {
         let map = KeyMap::default();
-        assert_eq!(
-            map.label_in("global.help", Context::Commit),
-            "Ctrl+y / Ctrl+x ?"
-        );
-        assert_eq!(map.label_in("refresh", Context::Browse), "R / Ctrl+x r");
+        assert_eq!(map.label_in("global.help", Context::Commit), "未绑定");
+        assert_eq!(map.label_in("refresh", Context::Browse), "R");
         let entry = map
             .help_entries()
             .into_iter()
@@ -425,7 +507,8 @@ mod tests {
         let text = draw(&mut app);
         assert!(text.contains("Alt+c提交"));
         // 刷新提示属于空匹配文件面板；普通文件只显示当前项的局部操作。
-        app.tree.set_filter(Some("__no_match_for_keymap_test__".into()));
+        app.tree
+            .set_filter(Some("__no_match_for_keymap_test__".into()));
         let text = draw(&mut app);
         assert!(text.contains("Ctrl+xz刷新"));
         assert!(!text.contains("C提交") && !text.contains("R刷新"));
@@ -447,7 +530,7 @@ mod tests {
 
     #[test]
     #[ignore = "需要 svn + svnadmin；输入保护和直接帮助快捷键的真实App路由"]
-    fn keymap_route_keeps_commit_text_and_opens_help_without_function_keys() {
+    fn keymap_route_keeps_commit_text_and_opens_help_from_its_action() {
         let (_temp, mut app) = app();
         commit(&mut app);
         for ch in "?qvh".chars() {
@@ -456,11 +539,13 @@ mod tests {
         assert_eq!(app.commit.as_ref().unwrap().message(), "?qvh");
         assert!(!app.show_help && !app.should_quit);
         app.handle_key(ctrl('y')).unwrap();
+        assert!(!app.show_help, "Ctrl+Y 保留给编辑器 yank");
+        app.handle_key(key(KeyCode::F(1))).unwrap();
+        assert!(!app.show_help);
+        app.dispatch_action(Action::Help).unwrap();
         assert!(app.show_help);
         app.handle_key(key(KeyCode::Esc)).unwrap();
         assert!(!app.show_help);
-        app.handle_key(key(KeyCode::F(1))).unwrap();
-        assert!(!app.show_help, "未配置的F1不得继续走旧全局帮助分支");
         assert_eq!(app.commit.as_ref().unwrap().message(), "?qvh");
     }
 
@@ -513,6 +598,10 @@ mod tests {
     #[ignore = "需要 svn + svnadmin；粘贴和无效序列不得拼成提交或删除"]
     fn keymap_route_paste_and_invalid_sequence_never_trigger_write_operations() {
         let (_temp, mut app) = app();
+        bind(
+            &mut app,
+            "\"personal.open\" = [\"ctrl+x h\"]\n\"commit.submit\" = [\"ctrl+s\", \"ctrl+x s\"]",
+        );
         chord(&mut app, 'd');
         assert!(app.confirm.is_none() && app.root.join("a.txt").exists());
         commit(&mut app);

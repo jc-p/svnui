@@ -24,13 +24,14 @@
 //! └───────────────────────────────────────┘
 //! ```
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     text::{Line, Span},
     widgets::{Borders, List, ListItem, Paragraph},
     Frame,
 };
-use tui_textarea::TextArea;
+use tui_textarea::{CursorMove, TextArea};
 
 use super::commit_gen::{self, Change};
 
@@ -123,6 +124,40 @@ impl CommitPanel {
 
     pub fn textarea_mut(&mut self) -> &mut TextArea<'static> {
         &mut self.textarea
+    }
+
+    /// Readline 风格的覆盖仅用于提交框，其余选择、移动与剪贴操作沿用编辑器。
+    pub(crate) fn input(&mut self, key: KeyEvent) -> bool {
+        match (key.code, key.modifiers) {
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) => self.textarea.delete_line_by_head(),
+            (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                self.textarea.insert_newline();
+                true
+            }
+            (KeyCode::Char('z' | '_'), KeyModifiers::CONTROL) => self.textarea.undo(),
+            (KeyCode::Backspace, KeyModifiers::CONTROL) => self.textarea.delete_word(),
+            (KeyCode::Delete, KeyModifiers::CONTROL) => self.textarea.delete_next_word(),
+            (KeyCode::Home, KeyModifiers::CONTROL) => {
+                self.textarea.move_cursor(CursorMove::Top);
+                self.textarea.move_cursor(CursorMove::Head);
+                false
+            }
+            (KeyCode::End, KeyModifiers::CONTROL) => {
+                self.textarea.move_cursor(CursorMove::Bottom);
+                self.textarea.move_cursor(CursorMove::End);
+                false
+            }
+            _ => self.textarea.input(key),
+        }
+    }
+
+    /// 通过剪切保留撤销记录和 yank 缓冲，避免重建编辑器后丢失整份草稿。
+    pub(crate) fn clear_message(&mut self) {
+        self.textarea.select_all();
+        if self.textarea.cut() {
+            self.notice = Some("已清空提交说明 · Ctrl+Z 撤销，Ctrl+Y 恢复删除内容".into());
+        }
+        self.hint = None;
     }
 
     /// 在光标处插入文本（粘贴用）。
@@ -387,33 +422,53 @@ impl CommitPanel {
         };
         let submit = format!(" {} 提交 ", short("commit.submit"));
         let generate = format!(" {} 生成 ", short("commit.generate"));
+        let clear_key = short("commit.clear");
+        let clear = if clear_key == "未绑定" {
+            " 清空 ".to_owned()
+        } else {
+            format!(" {clear_key} 清空 ")
+        };
         let row = Rect::new(chunks[2].x, chunks[2].y, chunks[2].width, 1);
-        let submit_width = theme::display_width(&submit).min(row.width as usize) as u16;
-        self.command_button(
-            f,
-            Rect::new(row.x, row.y, submit_width, 1),
-            &submit,
-            Action::CommitSubmit,
-        );
-        let start = submit_width.saturating_add(1).min(row.width);
-        self.command_button(
-            f,
-            Rect::new(row.x + start, row.y, row.width - start, 1),
-            &generate,
-            Action::CommitGenerate,
-        );
+        let mut start = 0;
+        for (action, label) in [
+            (Action::CommitSubmit, submit),
+            (Action::CommitGenerate, generate),
+            (Action::CommitClear, clear),
+        ] {
+            let width = theme::display_width(&label)
+                .min(usize::from(row.width.saturating_sub(start))) as u16;
+            if width > 0 {
+                self.command_button(f, Rect::new(row.x + start, row.y, width, 1), &label, action);
+            }
+            start = start.saturating_add(width).saturating_add(1).min(row.width);
+        }
         if chunks[2].height >= 2 {
-            let label = format!(" {} 本人说明 ", short("personal.open"));
-            let width = theme::display_width(&label).min(row.width as usize) as u16;
-            self.command_button(
-                f,
-                Rect::new(row.x, row.y + 1, width, 1),
-                &label,
-                Action::PersonalOpen,
-            );
+            // 编辑键不让给全局操作；提交框中的帮助、通知直接点击进入。
+            let mut start = 0;
+            for (label, action) in [
+                (" 帮助 ".to_owned(), Action::Help),
+                (" 通知 ".to_owned(), Action::Notice),
+                (
+                    format!(" {} 提交信息历史 ", short("personal.open")),
+                    Action::PersonalOpen,
+                ),
+            ] {
+                let width = theme::display_width(&label)
+                    .min(usize::from(row.width.saturating_sub(start)))
+                    as u16;
+                if width > 0 {
+                    self.command_button(
+                        f,
+                        Rect::new(row.x + start, row.y + 1, width, 1),
+                        &label,
+                        action,
+                    );
+                }
+                start = start.saturating_add(width).saturating_add(1).min(row.width);
+            }
             f.render_widget(
-                Paragraph::new(" · Enter 换行").style(theme::Theme::dim()),
-                Rect::new(row.x + width, row.y + 1, row.width - width, 1),
+                Paragraph::new(" · Enter 换行 · Ctrl+U/K 清理").style(theme::Theme::dim()),
+                Rect::new(row.x + start, row.y + 1, row.width - start, 1),
             );
         }
         if chunks[2].height >= 3 {
@@ -469,8 +524,132 @@ pub(crate) fn toast_area(area: Rect) -> Option<Rect> {
 }
 
 #[cfg(test)]
+mod editing_tests {
+    use super::*;
+
+    fn panel(text: &str) -> CommitPanel {
+        CommitPanel::new(vec!["a.rs".into()], Some(text.into()), Vec::new())
+    }
+
+    fn ctrl(panel: &mut CommitPanel, code: KeyCode) {
+        panel.input(KeyEvent::new(code, KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn readline_kill_and_yank_preserve_unicode_and_other_lines() {
+        let mut panel = panel("修复 token 输入\n保留正文");
+        panel.textarea.move_cursor(CursorMove::Jump(0, 9));
+        ctrl(&mut panel, KeyCode::Char('u'));
+        assert_eq!(panel.textarea.lines(), ["输入", "保留正文"]);
+        assert_eq!(panel.textarea.cursor(), (0, 0));
+        ctrl(&mut panel, KeyCode::Char('y'));
+        assert_eq!(panel.textarea.lines(), ["修复 token 输入", "保留正文"]);
+        ctrl(&mut panel, KeyCode::Char('k'));
+        assert_eq!(panel.textarea.lines(), ["修复 token ", "保留正文"]);
+        ctrl(&mut panel, KeyCode::Char('z'));
+        assert_eq!(panel.textarea.lines(), ["修复 token 输入", "保留正文"]);
+        ctrl(&mut panel, KeyCode::Char('r'));
+        assert_eq!(panel.textarea.lines(), ["修复 token ", "保留正文"]);
+    }
+
+    #[test]
+    fn line_and_document_jumps_keep_text_intact() {
+        let mut panel = panel("第一行\nsecond line\n最后一行");
+        ctrl(&mut panel, KeyCode::Char('a'));
+        assert_eq!(panel.textarea.cursor(), (2, 0));
+        ctrl(&mut panel, KeyCode::Char('e'));
+        assert_eq!(panel.textarea.cursor(), (2, 4));
+        ctrl(&mut panel, KeyCode::Home);
+        assert_eq!(panel.textarea.cursor(), (0, 0));
+        ctrl(&mut panel, KeyCode::End);
+        assert_eq!(panel.textarea.cursor(), (2, 4));
+        assert_eq!(panel.message(), "第一行\nsecond line\n最后一行");
+    }
+
+    #[test]
+    fn word_navigation_and_deletion_have_keyboard_aliases() {
+        for backward in [
+            KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT),
+        ] {
+            let mut panel = panel("alpha beta gamma");
+            panel.input(backward);
+            assert_eq!(panel.textarea.cursor(), (0, 11));
+            panel.input(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+            assert_eq!(panel.textarea.cursor(), (0, 16));
+            ctrl(&mut panel, KeyCode::Char('w'));
+            assert_eq!(panel.textarea.lines(), ["alpha beta "]);
+            ctrl(&mut panel, KeyCode::Backspace);
+            assert_eq!(panel.textarea.lines(), ["alpha "]);
+        }
+        for forward in [
+            KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
+        ] {
+            let mut panel = panel("alpha beta");
+            ctrl(&mut panel, KeyCode::Char('a'));
+            panel.input(forward);
+            assert_eq!(panel.textarea.lines(), [" beta"]);
+        }
+    }
+
+    #[test]
+    fn clearing_all_is_one_undoable_edit_and_empty_clear_keeps_recovery() {
+        let mut panel = panel("标题🙂\n\n正文内容");
+        panel.clear_message();
+        assert!(panel.message().is_empty());
+        panel.clear_message();
+        ctrl(&mut panel, KeyCode::Char('z'));
+        assert_eq!(panel.message(), "标题🙂\n\n正文内容");
+        ctrl(&mut panel, KeyCode::Char('r'));
+        assert!(panel.message().is_empty());
+        ctrl(&mut panel, KeyCode::Char('y'));
+        assert_eq!(panel.message(), "标题🙂\n\n正文内容");
+    }
+
+    #[test]
+    fn ctrl_j_inserts_a_newline_and_ctrl_d_on_empty_input_is_harmless() {
+        let mut panel = panel("标题");
+        ctrl(&mut panel, KeyCode::Char('j'));
+        assert_eq!(panel.textarea.lines(), ["标题", ""]);
+        panel.clear_message();
+        ctrl(&mut panel, KeyCode::Char('d'));
+        assert!(panel.message().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn clear_button_is_visible_and_clickable_without_a_shortcut_prefix() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut panel = CommitPanel::new(vec!["a.rs".into()], Some("草稿".into()), Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        let frame = terminal
+            .draw(|frame| panel.render(frame, frame.area()))
+            .unwrap();
+        for (action, expected) in [
+            (Action::CommitClear, "清空"),
+            (Action::Help, "帮助"),
+            (Action::Notice, "通知"),
+        ] {
+            let rect = panel
+                .mouse
+                .commands
+                .iter()
+                .find_map(|(rect, candidate)| (*candidate == action).then_some(*rect))
+                .unwrap();
+            // 宽字符占两个终端单元格；读取按钮区域时忽略续格中的空白。
+            let label: String = (rect.x..rect.right())
+                .map(|x| frame.buffer[(x, rect.y)].symbol())
+                .collect();
+            assert_eq!(label.replace(' ', ""), expected, "{label:?}");
+            assert!(rect.width > 0 && rect.height == 1);
+            assert!(rect.intersection(panel.mouse.editor).is_empty());
+        }
+    }
 
     #[test]
     fn commit_feedback_never_covers_the_editor() {

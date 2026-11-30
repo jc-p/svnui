@@ -59,10 +59,9 @@ impl Group {
                 Self::Repository
             }
             Blame | MarkRevision | CompareRevisions | MoreHistory | RevertRevision => Self::History,
-            CommitSubmit | CommitGenerate | EditAuthor | PersonalMore | PersonalRefresh
-            | NoticeCopy => Self::Commit,
+            CommitSubmit | CommitGenerate | PersonalRefresh | NoticeCopy => Self::Commit,
             _ if action.id().starts_with("browse.") => Self::Files,
-            _ if matches!(category, "提交" | "本人历史") => Self::Commit,
+            _ if matches!(category, "提交" | "提交信息历史") => Self::Commit,
             _ => Self::Navigation,
         }
     }
@@ -76,7 +75,8 @@ fn command_title(action: Action, description: &str) -> String {
         PathHistory => "当前文件或目录历史",
         RepositoryHistory => "全部提交历史",
         ProjectSwitch => "切换项目",
-        PersonalOpen => "复用提交说明",
+        PersonalOpen => "查看提交信息历史",
+        PersonalRefresh => "刷新提交信息历史",
         Notice => "查看通知",
         Help => "关闭命令面板",
         WorkflowOpen => "打开分支与标签面板",
@@ -87,7 +87,7 @@ fn command_title(action: Action, description: &str) -> String {
         WorkflowPrepare => "准备操作并核对清单",
         CommitSubmit => "提交已选文件与说明",
         CommitGenerate => "生成提交说明",
-        EditAuthor => "修改查询用户名",
+        CommitClear => "清空提交说明（可撤销）",
         RepositoryBrowse => "浏览远端仓库",
         ToggleFiles => "切换全部文件与改动",
         Sort => "切换文件排序",
@@ -207,7 +207,7 @@ fn entries_for(bindings: &KeyMap, context: Context) -> Vec<Entry> {
                     "重新读取当前范围的提交历史。".to_owned()
                 }
                 Action::PersonalOpen => {
-                    "查看本人提交历史；主界面可复制完整说明，提交框内可插入说明。".to_owned()
+                    "查看本机自动保存的成功提交信息；选中后复制完整原文，不改写草稿。".to_owned()
                 }
                 Action::WorkflowOpen => {
                     "打开分支与标签面板，可创建分支、创建标签、切换分支或预演合并。".to_owned()
@@ -291,6 +291,15 @@ fn entries_for(bindings: &KeyMap, context: Context) -> Vec<Entry> {
             "提交",
             &[
                 ("Enter", "在提交说明中换行，不执行提交"),
+                ("Ctrl+A / Ctrl+E", "跳到当前行首 / 行尾；Home / End 也可使用"),
+                ("Alt+B / Alt+F", "按词向前 / 向后跳转；也可用 Ctrl+← / Ctrl+→"),
+                ("Ctrl+Home / Ctrl+End", "跳到整份提交说明的开头 / 结尾"),
+                ("Ctrl+U / Ctrl+K", "删除到行首 / 行尾；Ctrl+W 或 Alt+Backspace 删除前一个词"),
+                ("Alt+D / Ctrl+Delete", "删除后一个词；Ctrl+Backspace 删除前一个词"),
+                ("Ctrl+Y", "恢复最近删除或剪切的文本；仅使用编辑器内部缓冲"),
+                ("Ctrl+Z / Ctrl+R", "撤销 / 重做，清空全部也可以撤销"),
+                ("Ctrl+N / Ctrl+P", "向下 / 向上移动一行；帮助、通知点击提交框按钮"),
+                ("清空按钮", "清空整份提交说明，Ctrl+Z 可恢复"),
                 ("Esc", "返回文件树并保留草稿，通过提交入口继续编辑"),
                 (
                     "提交范围",
@@ -299,14 +308,12 @@ fn entries_for(bindings: &KeyMap, context: Context) -> Vec<Entry> {
             ],
         ),
         (
-            "本人历史",
+            "提交信息历史",
             &[
-                (
-                    "Enter（用户名）",
-                    "查询当前项目中该作者的提交，精确匹配且区分大小写",
-                ),
-                ("Enter（记录）", "从提交框进入时插入光标处；主面板入口复制完整说明"),
-                ("Esc", "返回原面板；不清空草稿，不自动提交"),
+                ("记录来源", "提交框成功提交后自动保存完整信息，无需填写用户名"),
+                ("Enter", "复制完整提交信息，保留多行和空行，当前草稿不变"),
+                ("R", "重新读取本地历史，最新提交在前"),
+                ("Esc", "返回原面板，不修改当前提交草稿"),
             ],
         ),
         (
@@ -366,11 +373,10 @@ fn entries_for(bindings: &KeyMap, context: Context) -> Vec<Entry> {
                 ("导航", "Esc") => "从预览返回文件树（Esc）".to_owned(),
                 ("搜索", "Esc") => "取消搜索（Esc）".to_owned(),
                 ("提交", "Esc") => "返回并保留草稿（Esc）".to_owned(),
-                ("本人历史", "Esc") => "返回本人说明（Esc）".to_owned(),
+                ("提交信息历史", "Esc") => "返回提交信息历史（Esc）".to_owned(),
                 ("搜索", "Enter") => "确认搜索（Enter）".to_owned(),
                 ("提交", "Enter") => "提交说明换行（Enter）".to_owned(),
-                ("本人历史", "Enter（用户名）") => "查询本人说明（Enter）".to_owned(),
-                ("本人历史", "Enter（记录）") => "复制或插入说明（Enter）".to_owned(),
+                ("提交信息历史", "Enter") => "复制完整提交信息（Enter）".to_owned(),
                 _ => title.to_owned(),
             };
             Entry {
@@ -1026,7 +1032,7 @@ mod tests {
             "高危",
             "中危",
             "路径范围",
-            "复制完整说明",
+            "复制完整提交信息",
             "鼠标",
             "动作映射",
         ] {
@@ -1045,7 +1051,7 @@ mod tests {
         };
         use ratatui::{backend::TestBackend, Terminal};
 
-        let bindings = configured("\"workflow.branch\" = [\"ctrl+x z\"]\n\"personal.edit_author\" = [\"ctrl+x 1\"]\n\"commit.submit\" = [\"ctrl+x 2\"]\n\"notice.copy\" = [\"ctrl+x y\"]");
+        let bindings = configured("\"workflow.branch\" = [\"ctrl+x z\"]\n\"personal.refresh\" = [\"ctrl+x 1\"]\n\"commit.submit\" = [\"ctrl+x 2\"]\n\"notice.copy\" = [\"ctrl+x y\"]");
         let mut terminal = Terminal::new(TestBackend::new(160, 32)).unwrap();
         let mut render = |draw: &mut dyn FnMut(&mut Frame)| {
             let frame = terminal.draw(|frame| draw(frame)).unwrap();
@@ -1062,14 +1068,14 @@ mod tests {
             render(&mut |frame| workflow.render_with_bindings(frame, frame.area(), &bindings));
         assert!(text.contains("Ctrl+xz"));
         assert!(!text.contains("F1分支"));
-        let mut history = CommitHistoryPanel::new("reader".into());
+        let mut history = CommitHistoryPanel::new();
         let text =
             render(&mut |frame| history.render_with_bindings(frame, frame.area(), &bindings));
-        assert!(text.contains("SVN用户名") && text.contains("Enter查看历史"));
-        history.query();
+        assert!(!text.contains("SVN用户名") && !text.contains("Enter查看历史"));
+        history.loaded(crate::message_history::Page::default());
         let text =
             render(&mut |frame| history.render_with_bindings(frame, frame.area(), &bindings));
-        assert!(text.contains("Ctrl+x1修改用户名"));
+        assert!(text.contains("Ctrl+x1刷新"));
         assert!(!text.contains("F2修改"));
         let mut commit = CommitPanel::new(vec!["file.rs".into()], None, Vec::new());
         let text = render(&mut |frame| commit.render_with_bindings(frame, frame.area(), &bindings));

@@ -161,7 +161,7 @@ impl App {
         let mut actions = Vec::new();
         for (action, icon, title) in [
             (Action::OpenCommit, icons::COMMIT, "提交"),
-            (Action::PersonalOpen, icons::HISTORY, "本人说明"),
+            (Action::PersonalOpen, icons::HISTORY, "提交信息历史"),
         ] {
             if action == Action::PersonalOpen && area.width < WIDE_COLUMNS {
                 continue;

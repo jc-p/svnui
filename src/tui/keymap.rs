@@ -11,7 +11,7 @@ pub(crate) enum Context {
     Preview,
     Commit,
     PersonalHistory,
-    Author,
+
     Log,
     LogDetails,
     Diff,
@@ -34,9 +34,9 @@ pub(crate) enum Action {
     Help,
     Notice,
     PersonalOpen,
-    EditAuthor,
     CommitSubmit,
     CommitGenerate,
+    CommitClear,
     WorkflowBranch,
     WorkflowTag,
     WorkflowSwitch,
@@ -81,7 +81,6 @@ pub(crate) enum Action {
     CompareRevisions,
     MoreHistory,
     RevertRevision,
-    PersonalMore,
     PersonalRefresh,
     NoticeCopy,
     Up,
@@ -253,7 +252,7 @@ struct Definition {
 
 use Action::*;
 use Context::{
-    Author, Browse, Checkout, Commit, Conflict, Diff, Help as HelpContext, Log, LogDetails,
+    Browse, Checkout, Commit, Conflict, Diff, Help as HelpContext, Log, LogDetails,
     Notice as NoticeContext, PersonalHistory, Preview, PreviewSearch, ProjectSearch, Projects,
     Repo, Search as SearchContext, Standalone, Workflow,
 };
@@ -263,7 +262,6 @@ const APP: &[Context] = &[
     Preview,
     Commit,
     PersonalHistory,
-    Author,
     Log,
     LogDetails,
     Diff,
@@ -327,7 +325,7 @@ const DEFINITIONS: &[Definition] = &[
         "常用",
         "查看或关闭帮助；文字输入中使用修饰组合键",
         APP,
-        ["?", "ctrl+y", "ctrl+x ?"]
+        ["?", "ctrl+y"]
     ),
     define!(
         Notice,
@@ -335,23 +333,15 @@ const DEFINITIONS: &[Definition] = &[
         "常用",
         "查看或关闭最近通知的完整内容",
         APP,
-        ["ctrl+n", "ctrl+x n"]
+        ["ctrl+n"]
     ),
     define!(
         PersonalOpen,
         "personal.open",
-        "本人历史",
-        "主界面只读查看本人提交；提交框可插入说明",
+        "提交信息历史",
+        "查看本机保存的成功提交信息，选择后复制完整原文",
         &[Browse, Preview, Commit],
-        ["ctrl+o", "ctrl+x h"]
-    ),
-    define!(
-        EditAuthor,
-        "personal.edit_author",
-        "本人历史",
-        "修改本人提交查询所用的 SVN 用户名",
-        &[PersonalHistory, Author],
-        ["ctrl+e", "ctrl+x a"]
+        ["ctrl+o"]
     ),
     define!(
         CommitSubmit,
@@ -359,7 +349,7 @@ const DEFINITIONS: &[Definition] = &[
         "提交",
         "提交已选文件与说明；普通 Enter 仍只换行",
         &[Commit],
-        ["ctrl+s", "ctrl+x s"]
+        ["ctrl+s"]
     ),
     define!(
         CommitGenerate,
@@ -367,7 +357,15 @@ const DEFINITIONS: &[Definition] = &[
         "提交",
         "生成或轮换提交说明候选",
         &[Commit],
-        ["ctrl+g", "ctrl+x g"]
+        ["ctrl+g"]
+    ),
+    define!(
+        CommitClear,
+        "commit.clear",
+        "提交",
+        "清空全部提交说明，可用 Ctrl+Z 撤销",
+        &[Commit],
+        []
     ),
     define!(
         WorkflowBranch,
@@ -375,7 +373,7 @@ const DEFINITIONS: &[Definition] = &[
         "子面板",
         "工作流切到创建分支页",
         &[Workflow],
-        ["ctrl+b", "ctrl+x b"]
+        ["ctrl+b"]
     ),
     define!(
         WorkflowTag,
@@ -383,7 +381,7 @@ const DEFINITIONS: &[Definition] = &[
         "子面板",
         "工作流切到创建标签页",
         &[Workflow],
-        ["ctrl+t", "ctrl+x t"]
+        ["ctrl+t"]
     ),
     define!(
         WorkflowSwitch,
@@ -391,7 +389,7 @@ const DEFINITIONS: &[Definition] = &[
         "子面板",
         "工作流切到切换分支页",
         &[Workflow],
-        ["ctrl+w", "ctrl+x w"]
+        ["ctrl+w"]
     ),
     define!(
         WorkflowMerge,
@@ -399,7 +397,7 @@ const DEFINITIONS: &[Definition] = &[
         "子面板",
         "工作流切到合并预演页",
         &[Workflow],
-        ["ctrl+e", "ctrl+x m"]
+        ["ctrl+e"]
     ),
     define!(
         WorkflowPrepare,
@@ -407,7 +405,7 @@ const DEFINITIONS: &[Definition] = &[
         "子面板",
         "准备工作流方案；写操作仍需原有确认",
         &[Workflow],
-        ["ctrl+s", "ctrl+x p"]
+        ["ctrl+s"]
     ),
     define!(
         Refresh,
@@ -415,7 +413,7 @@ const DEFINITIONS: &[Definition] = &[
         "查看",
         "刷新当前工作副本、历史或远端仓库",
         &[Browse, Log, LogDetails, Repo],
-        ["R", "ctrl+x r"]
+        ["R"]
     ),
     define!(
         Refresh,
@@ -730,18 +728,10 @@ const DEFINITIONS: &[Definition] = &[
         ["r"]
     ),
     define!(
-        PersonalMore,
-        "personal.more",
-        "本人历史",
-        "加载更早的本人提交说明",
-        &[PersonalHistory],
-        ["N", "n"]
-    ),
-    define!(
         PersonalRefresh,
         "personal.refresh",
-        "本人历史",
-        "重新查询本人提交说明",
+        "提交信息历史",
+        "重新读取本机保存的提交信息",
         &[PersonalHistory],
         ["R", "r"]
     ),
@@ -918,7 +908,6 @@ const DEFINITIONS: &[Definition] = &[
             Repo,
             Projects,
             PersonalHistory,
-            Author
         ],
         ["enter"]
     ),
@@ -993,7 +982,7 @@ const DEFINITIONS: &[Definition] = &[
     define!(
         PersonalScrollUp,
         "personal.scroll_up",
-        "本人历史",
+        "提交信息历史",
         "向上阅读完整提交说明",
         &[PersonalHistory],
         ["K"]
@@ -1001,7 +990,7 @@ const DEFINITIONS: &[Definition] = &[
     define!(
         PersonalScrollDown,
         "personal.scroll_down",
-        "本人历史",
+        "提交信息历史",
         "向下阅读完整提交说明",
         &[PersonalHistory],
         ["J"]
@@ -1027,10 +1016,10 @@ impl Action {
         match self {
             Help => "帮助",
             Notice => "通知",
-            PersonalOpen => "本人历史",
-            EditAuthor => "作者",
+            PersonalOpen => "提交信息历史",
             CommitSubmit => "提交",
             CommitGenerate => "生成",
+            CommitClear => "清空",
             WorkflowBranch => "分支",
             WorkflowTag => "标签",
             WorkflowSwitch => "切换",
@@ -1059,9 +1048,9 @@ impl Action {
             Help => (KeyCode::F(1), plain),
             Notice => (KeyCode::F(4), plain),
             PersonalOpen => (KeyCode::F(3), plain),
-            EditAuthor => (KeyCode::F(2), plain),
             CommitSubmit | WorkflowPrepare => (KeyCode::Char('s'), control),
             CommitGenerate => (KeyCode::Char('g'), control),
+            CommitClear => (KeyCode::Char('k'), control | KeyModifiers::ALT),
             WorkflowBranch => (KeyCode::F(1), plain),
             WorkflowTag => (KeyCode::F(2), plain),
             WorkflowSwitch => (KeyCode::F(3), plain),
@@ -1098,7 +1087,7 @@ impl Action {
             PreviewToggle => (KeyCode::Char('v'), plain),
             Search => (KeyCode::Char('/'), plain),
             NextMatch => (KeyCode::Char('n'), plain),
-            PreviousMatch | MoreHistory | PersonalMore => (KeyCode::Char('N'), plain),
+            PreviousMatch | MoreHistory => (KeyCode::Char('N'), plain),
             NextHunk => (KeyCode::Char(']'), plain),
             PreviousHunk => (KeyCode::Char('['), plain),
             NoticeCopy => (KeyCode::Char('y'), plain),
@@ -1132,6 +1121,7 @@ fn exclusively_textual(action: Action) -> bool {
         action,
         CommitSubmit
             | CommitGenerate
+            | CommitClear
             | WorkflowBranch
             | WorkflowTag
             | WorkflowSwitch
@@ -1219,7 +1209,7 @@ impl KeyMap {
                 continue;
             };
             let Some(values) = value.as_array() else {
-                errors.push(format!("{id}: 必须使用字符串数组，例如 [\"ctrl+x h\"]"));
+                errors.push(format!("{id}: 必须使用字符串数组，例如 [\"alt+h\"]"));
                 continue;
             };
             if values.len() > 16 {
@@ -1243,11 +1233,22 @@ impl KeyMap {
                         ));
                     }
                     Ok(sequence)
-                        if matches!(definition.action, CommitSubmit | CommitGenerate)
-                            && sequence.0.as_slice()
-                                == [Key::new(KeyCode::Enter, KeyModifiers::NONE)] =>
+                        if matches!(
+                            definition.action,
+                            CommitSubmit | CommitGenerate | CommitClear
+                        ) && sequence.0.as_slice()
+                            == [Key::new(KeyCode::Enter, KeyModifiers::NONE)] =>
                     {
                         errors.push(format!("{id}: 普通 Enter 保留为提交说明换行"));
+                    }
+                    Ok(sequence)
+                        if matches!(
+                            definition.action,
+                            CommitSubmit | CommitGenerate | CommitClear
+                        ) && sequence.0.len() == 1
+                            && commit_editor_key(sequence.0[0]) =>
+                    {
+                        errors.push(format!("{id}: {} 保留为提交说明编辑键", sequence.display()));
                     }
                     Ok(sequence) if sequences.contains(&sequence) => {
                         errors.push(format!("{id}: 重复按键 {}", sequence.display()))
@@ -1316,7 +1317,7 @@ impl KeyMap {
                     Resolution::Action(binding.action)
                 });
         }
-        // 编辑态的可打印字符属于正文。搜索/用户名/提交文本都采用同一保护。
+        // 编辑态的可打印字符属于正文。搜索/提交文本都采用同一保护。
         if protected_input_key(context, key, text_input) {
             return Resolution::Pass;
         }
@@ -1483,7 +1484,6 @@ fn text_context(context: Context) -> bool {
     matches!(
         context,
         Context::Commit
-            | Context::Author
             | Context::Workflow
             | Context::Checkout
             | Context::ProjectSearch
@@ -1497,8 +1497,44 @@ fn text_context(context: Context) -> bool {
 fn protected_input_key(context: Context, key: Key, text_input: bool) -> bool {
     (text_input && key.printable())
         || (context == Commit && key == Key::new(KeyCode::Enter, KeyModifiers::NONE))
+        || (context == Commit && commit_editor_key(key))
         // 帮助输入框用 Ctrl+U 清空，不能继续落到阅读面板的向上翻页。
         || (context == HelpContext && key == Key::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+}
+
+/// 提交框的终端编辑键优先于全局动作；帮助和通知通过提交框按钮打开。
+fn commit_editor_key(key: Key) -> bool {
+    (key.modifiers == KeyModifiers::CONTROL
+        && matches!(
+            key.code,
+            KeyCode::Char(
+                'a' | 'b'
+                    | 'd'
+                    | 'e'
+                    | 'f'
+                    | 'h'
+                    | 'j'
+                    | 'k'
+                    | 'n'
+                    | 'p'
+                    | 'r'
+                    | 'u'
+                    | 'w'
+                    | 'y'
+                    | 'z'
+                    | '_'
+            ) | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Backspace
+                | KeyCode::Delete
+        ))
+        || (key.modifiers == KeyModifiers::ALT
+            && matches!(
+                key.code,
+                KeyCode::Char('b' | 'f' | 'd') | KeyCode::Backspace | KeyCode::Delete
+            ))
 }
 
 fn context_name(context: Context) -> &'static str {
@@ -1506,8 +1542,7 @@ fn context_name(context: Context) -> &'static str {
         Context::Browse => "文件树",
         Context::Preview => "内嵌预览",
         Context::Commit => "提交编辑",
-        Context::PersonalHistory => "本人历史",
-        Context::Author => "作者输入",
+        Context::PersonalHistory => "提交信息历史",
         Context::Log => "历史列表",
         Context::LogDetails => "历史详情",
         Context::Diff => "全屏预览",
@@ -1698,18 +1733,22 @@ mod tests {
     }
 
     #[test]
-    fn defaults_have_no_conflicts_or_function_key_dependency() {
+    fn defaults_have_no_conflicts_or_prefix_sequences() {
         let map = KeyMap::default();
         assert!(
             validate(&map.bindings).is_empty(),
             "{:?}",
             validate(&map.bindings)
         );
-        assert!(map.bindings.iter().all(|binding| binding
-            .sequence
-            .0
+        assert!(map
+            .bindings
             .iter()
-            .all(|key| !matches!(key.code, KeyCode::F(_)))));
+            .all(|binding| binding.sequence.0.len() == 1));
+        assert!(map
+            .bindings
+            .iter()
+            .filter(|binding| matches!(binding.sequence.0[0].code, KeyCode::F(_)))
+            .all(|binding| !matches!(binding.sequence.0[0].code, KeyCode::F(_))));
         assert!(!map.help_entries().is_empty());
         assert!(map
             .help_entries()
@@ -1729,11 +1768,7 @@ mod tests {
             (Browse, "ctrl+o", PersonalOpen, false),
             (Commit, "ctrl+o", PersonalOpen, true),
             (Browse, "ctrl+n", Notice, false),
-            (Commit, "ctrl+n", Notice, true),
             (Browse, "ctrl+y", Help, false),
-            (Commit, "ctrl+y", Help, true),
-            (PersonalHistory, "ctrl+e", EditAuthor, false),
-            (Author, "ctrl+e", EditAuthor, true),
             (Workflow, "ctrl+b", WorkflowBranch, true),
             (Workflow, "ctrl+t", WorkflowTag, true),
             (Workflow, "ctrl+w", WorkflowSwitch, true),
@@ -1752,44 +1787,60 @@ mod tests {
     }
 
     #[test]
-    fn default_prefix_commands_are_scoped_to_their_pages() {
+    fn default_help_never_advertises_ctrl_x_prefixes() {
+        let map = KeyMap::default();
+        for entry in map.help_entries() {
+            assert!(!entry.keys.contains("Ctrl+x"), "{}", entry.action);
+        }
+        assert_eq!(map.label_in("global.help", Commit), "未绑定");
+        assert_eq!(map.label_in("global.notice", Commit), "未绑定");
+    }
+
+    #[test]
+    fn commit_editor_keys_take_priority_without_function_key_defaults() {
         let mut map = KeyMap::default();
-        assert_eq!(
-            chord(&mut map, Browse, "ctrl+x h", false),
-            Resolution::Action(PersonalOpen)
-        );
-        assert_eq!(
-            chord(&mut map, Commit, "ctrl+x s", true),
-            Resolution::Action(CommitSubmit)
-        );
-        assert_eq!(
-            chord(&mut map, Commit, "ctrl+x h", true),
-            Resolution::Action(PersonalOpen)
-        );
-        assert_eq!(
-            chord(&mut map, Workflow, "ctrl+x b", true),
-            Resolution::Action(WorkflowBranch)
-        );
-        assert_eq!(
-            chord(&mut map, Workflow, "ctrl+x t", true),
-            Resolution::Action(WorkflowTag)
-        );
-        assert_eq!(
-            chord(&mut map, Workflow, "ctrl+x w", true),
-            Resolution::Action(WorkflowSwitch)
-        );
-        assert_eq!(
-            chord(&mut map, Workflow, "ctrl+x m", true),
-            Resolution::Action(WorkflowMerge)
-        );
-        assert_eq!(
-            chord(&mut map, Author, "ctrl+x a", true),
-            Resolution::Action(EditAuthor)
-        );
-        assert_eq!(
-            chord(&mut map, Workflow, "ctrl+x h", true),
-            Resolution::Consumed
-        );
+        for source in [
+            "ctrl+a",
+            "ctrl+e",
+            "ctrl+u",
+            "ctrl+k",
+            "ctrl+w",
+            "ctrl+y",
+            "ctrl+n",
+            "ctrl+p",
+            "ctrl+z",
+            "ctrl+r",
+            "alt+b",
+            "alt+f",
+            "alt+d",
+            "ctrl+left",
+            "ctrl+right",
+            "ctrl+home",
+            "ctrl+end",
+            "ctrl+backspace",
+            "ctrl+delete",
+        ] {
+            assert_eq!(
+                map.resolve(Commit, key(source), true),
+                Resolution::Pass,
+                "{source}"
+            );
+        }
+        for source in ["f1", "f4"] {
+            assert_eq!(map.resolve(Commit, key(source), true), Resolution::Consumed);
+        }
+        assert!(!map.label_in("global.help", Commit).contains("Ctrl+y"));
+        assert!(!map.label_in("global.notice", Commit).contains("Ctrl+n"));
+    }
+
+    #[test]
+    fn commit_actions_cannot_override_reserved_editing_keys() {
+        for action in ["commit.submit", "commit.generate", "commit.clear"] {
+            let raw: toml::Value = toml::from_str(&format!("\"{action}\" = [\"ctrl+u\"]")).unwrap();
+            let (mut map, warnings) = KeyMap::from_config(Some(&raw));
+            assert!(!warnings.is_empty(), "{action}");
+            assert_eq!(map.resolve(Commit, key("ctrl+u"), true), Resolution::Pass);
+        }
     }
 
     #[test]
@@ -1797,7 +1848,6 @@ mod tests {
         let mut map = KeyMap::default();
         for context in [
             Commit,
-            Author,
             SearchContext,
             PreviewSearch,
             ProjectSearch,
@@ -1811,10 +1861,12 @@ mod tests {
                     "{context:?} {source}"
                 );
             }
-            assert_eq!(
-                chord(&mut map, context, "ctrl+x ?", true),
+            let expected = if context == Commit {
+                Resolution::Pass
+            } else {
                 Resolution::Action(Help)
-            );
+            };
+            assert_eq!(map.resolve(context, key("ctrl+y"), true), expected);
         }
         assert_eq!(map.resolve(Commit, key("enter"), true), Resolution::Pass);
         assert_eq!(
@@ -1879,7 +1931,10 @@ mod tests {
 
     #[test]
     fn invalid_second_key_and_escape_never_reach_dangerous_handlers() {
-        let mut map = KeyMap::default();
+        let mut map = configured(
+            r#""personal.open" = ["ctrl+x h"]
+"commit.submit" = ["ctrl+x s"]"#,
+        );
         for second in ["d", "Y", "z", "ctrl+s", "esc"] {
             assert_eq!(resolve(&mut map, Browse, "ctrl+x"), Resolution::Pending);
             assert!(map.pending_hint().unwrap().contains("Esc 取消"));
@@ -1895,7 +1950,10 @@ mod tests {
 
     #[test]
     fn changing_context_or_edit_state_cancels_the_old_prefix() {
-        let mut map = KeyMap::default();
+        let mut map = configured(
+            r#""personal.open" = ["ctrl+x h"]
+"commit.submit" = ["ctrl+x s"]"#,
+        );
         assert_eq!(resolve(&mut map, Browse, "ctrl+x"), Resolution::Pending);
         assert_eq!(map.resolve(Commit, key("s"), true), Resolution::Consumed);
         assert_eq!(
@@ -1907,9 +1965,9 @@ mod tests {
     }
 
     #[test]
-    fn raw_function_keys_are_disabled_unless_explicitly_configured() {
+    fn function_keys_are_disabled_unless_explicitly_configured() {
         let mut map = KeyMap::default();
-        for context in [Browse, Commit, Workflow, HelpContext, NoticeContext, Author] {
+        for &context in APP {
             for number in 1..=24 {
                 assert_eq!(
                     map.resolve(
@@ -1928,7 +1986,10 @@ mod tests {
             Resolution::Action(Help)
         );
         assert_eq!(resolve(&mut map, Browse, "?"), Resolution::Consumed);
-        let mut map = configured(r#""workflow.branch" = ["F1"]"#);
+        let mut map = configured(
+            r#""workflow.branch" = ["F1"]
+"global.help" = []"#,
+        );
         assert_eq!(
             map.resolve(Workflow, key("f1"), true),
             Resolution::Action(WorkflowBranch)
@@ -1940,7 +2001,8 @@ mod tests {
     fn conflicting_bindings_and_prefixes_fall_back_as_a_whole() {
         for source in [
             r#""global.help" = ["R"]"#,
-            r#""global.help" = ["ctrl+x"]"#,
+            r#""global.help" = ["ctrl+x"]
+"personal.open" = ["ctrl+x h"]"#,
             r#""workflow.branch" = ["F1"]
                 "global.help" = ["F1"]"#,
             r#""browse.revert" = ["ctrl+x z"]
@@ -2055,7 +2117,10 @@ mod tests {
 
     #[test]
     fn release_events_do_not_execute_or_cancel_pending_commands() {
-        let mut map = KeyMap::default();
+        let mut map = configured(
+            r#""personal.open" = ["ctrl+x h"]
+"commit.submit" = ["ctrl+x s"]"#,
+        );
         assert_eq!(resolve(&mut map, Browse, "ctrl+x"), Resolution::Pending);
         let mut release = key("ctrl+x");
         release.kind = KeyEventKind::Release;
@@ -2118,9 +2183,9 @@ mod tests {
     #[test]
     fn labels_never_mix_context_specific_aliases_into_a_dangerous_other_page() {
         let map = KeyMap::default();
-        assert_eq!(map.label("refresh"), "R / Ctrl+x r");
-        assert_eq!(map.label_in("refresh", Browse), "R / Ctrl+x r");
-        assert_eq!(map.label_in("refresh", Repo), "R / Ctrl+x r / r");
+        assert_eq!(map.label("refresh"), "R");
+        assert_eq!(map.label_in("refresh", Browse), "R");
+        assert_eq!(map.label_in("refresh", Repo), "R / r");
         assert_eq!(map.label("navigation.close"), "q");
         assert_eq!(map.label_in("navigation.close", Log), "q / l / L");
         assert_eq!(map.label_in("navigation.close", LogDetails), "q / L");

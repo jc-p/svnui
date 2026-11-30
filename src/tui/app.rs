@@ -195,7 +195,7 @@ enum BgDone {
     /// 规则候选一起带回来是为了兜底：模型没配、超时、返回怪东西时，
     /// 按 Ctrl+G 还能轮换到规则给的版本，不会变成"按了没反应"。
     CommitSug(Vec<String>, String),
-    CommitHistory(u64, bool, crate::domain::Result<crate::svn::client::AuthorLogPage>),
+    CommitHistory(u64, std::io::Result<crate::message_history::Page>),
     /// 本地状态检查：(用户选择的范围, 固定的操作路径, 最新状态)。
     RevertCheck(
         String,
@@ -235,7 +235,6 @@ pub struct App {
     tree: TreePanel,
     commit: Option<CommitPanel>,
     commit_history: Option<CommitHistoryPanel>,
-    commit_history_authors: HashMap<PathBuf, String>,
     commit_history_gen: u64,
     commit_history_from_commit: bool,
     diff: Option<PreviewPanel>,
@@ -386,7 +385,6 @@ impl App {
             tree: TreePanel::new(),
             commit: None,
             commit_history: None,
-            commit_history_authors: HashMap::new(),
             commit_history_gen: 0,
             commit_history_from_commit: false,
             diff: None,
@@ -1485,11 +1483,11 @@ impl App {
                         }
                     }
                 }
-                BgDone::CommitHistory(generation, append, result) => {
+                BgDone::CommitHistory(generation, result) => {
                     if generation == self.commit_history_gen {
                         if let Some(panel) = self.commit_history.as_mut() {
                             match result {
-                                Ok(page) => panel.loaded(page, append),
+                                Ok(page) => panel.loaded(page),
                                 Err(error) => panel.failed(error.to_string()),
                             }
                         }
@@ -1595,11 +1593,7 @@ impl App {
                     panel.insert_search_text(&text);
                 }
             }
-            Mode::CommitHistory => {
-                if let Some(panel) = self.commit_history.as_mut() {
-                    panel.insert_author(&text);
-                }
-            }
+            Mode::CommitHistory => {}
             // 提交框：插到光标处。TextArea 自己会处理多行粘贴。
             Mode::Commit => {
                 if let Some(p) = self.commit.as_mut() {
@@ -1661,8 +1655,7 @@ impl App {
         // 输入时 ? 是正文；F1 仍可查帮助，工作流的 F1 保留给分支页签。
         let text_input = self.local_preview_searching() || self.searching.is_some()
             || matches!(self.mode, Mode::Commit | Mode::Checkout)
-            || (self.mode == Mode::CommitHistory
-                && self.commit_history.as_ref().is_some_and(|p| p.editing_author()))
+
             || (self.mode == Mode::Projects
                 && self.projects.as_ref().is_some_and(|p| p.searching()));
         let help_key = key.code == KeyCode::F(1)
@@ -1758,7 +1751,7 @@ impl App {
             if self.busy.is_none() {
                 self.open_commit_history();
             } else {
-                self.notice = Some(Notice::new("后台任务进行中，请稍候再查看本人历史"));
+                self.notice = Some(Notice::new("后台任务进行中，请稍候再查看提交信息历史"));
             }
             return Ok(());
         }
@@ -2187,12 +2180,11 @@ impl App {
             return Ok(());
         }
 
-        // 其余按键全部交给 TextArea（含方向键、退格、Ctrl+J 换行等）
+        // 提交框提供 Readline 覆盖；普通移动不清掉仍然有效的反馈。
         if let Some(panel) = self.commit.as_mut() {
-            panel.textarea_mut().input(key);
-            // 一编辑就让旧提示过期（多半是"提交信息不能为空"）。
-            // 重新按提交键时如果还有问题会再提示一次，不会漏。
-            panel.clear_hint();
+            if panel.input(key) {
+                panel.clear_hint();
+            }
         }
         Ok(())
     }
@@ -3777,7 +3769,7 @@ impl App {
             if actual == 0 {
                 // 有新版本回执时不能提示重试，避免把已完成的提交当成未提交。
                 if committed.is_some() {
-                    return Ok(format!("提交完成 — {tail}"));
+                    return Ok(commit_history::record_success(&svn.root, &msg, format!("提交完成 — {tail}")));
                 }
                 return Err(crate::domain::Error::Explained {
                     summary: "没有提交任何改动（草稿已保留）".into(),
@@ -3787,7 +3779,7 @@ impl App {
                     ),
                 });
             }
-            Ok(format!("已提交 {actual} 项 — {tail}"))
+            Ok(commit_history::record_success(&svn.root, &msg, format!("已提交 {actual} 项 — {tail}")))
         });
     }
 
@@ -4201,22 +4193,22 @@ impl App {
         }
         match self.tree.selected() {
             Some(n) if n.sign == '?' => {
-                "a 添加当前   F3 本人历史   A 批量添加   Enter 打开   R 刷新   ? 帮助   q 退出"
+                "a 添加当前   F3 提交信息历史   A 批量添加   Enter 打开   R 刷新   ? 帮助   q 退出"
             }
             Some(n) if n.is_dir => {
-                "Space 批选目录改动   F3 本人历史   Enter 展开/折叠   Ctrl+A 全选   T 切换视图   a 添加新增   ? 帮助   q 退出"
+                "Space 批选目录改动   F3 提交信息历史   Enter 展开/折叠   Ctrl+A 全选   T 切换视图   a 添加新增   ? 帮助   q 退出"
             }
             Some(n) if matches!(n.sign, 'C' | 'T') => {
-                "冲突 · X 处理冲突   F3 本人历史   Space 勾选   Enter 查看   R 刷新   ? 帮助   q 退出"
+                "冲突 · X 处理冲突   F3 提交信息历史   Space 勾选   Enter 查看   R 刷新   ? 帮助   q 退出"
             }
             Some(n) if crate::tui::panels::tree::is_committable_sign(n.sign) => {
-                "Space 勾选   C 提交   F3 本人历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
+                "Space 勾选   C 提交   F3 提交信息历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
             }
-            Some(_) => "Enter 查看   F3 本人历史   E 编辑   T 变更视图   R 刷新   / 搜索   ? 帮助   q 退出",
+            Some(_) => "Enter 查看   F3 提交信息历史   E 编辑   T 变更视图   R 刷新   / 搜索   ? 帮助   q 退出",
             None if self.tree.filter().is_some() => {
-                "F3 本人历史   无匹配项 · / 修改过滤词   Esc 清空过滤   R 刷新   ? 帮助   q 退出"
+                "F3 提交信息历史   无匹配项 · / 修改过滤词   Esc 清空过滤   R 刷新   ? 帮助   q 退出"
             }
-            None => "F3 本人历史   暂无变更 · T 全部文件   R 刷新   V 浏览仓库   ? 帮助   q 退出",
+            None => "F3 提交信息历史   暂无变更 · T 全部文件   R 刷新   V 浏览仓库   ? 帮助   q 退出",
         }
     }
 
@@ -4237,10 +4229,9 @@ impl App {
             ),
             Mode::Commit => (
                 " 提交 ",
-                "Ctrl+S/F2 提交   F3 本人历史   Ctrl+G 生成   Esc 返回   F1 帮助",
+                "Ctrl+S/F2 提交   F3 提交信息历史   Ctrl+G 生成   Esc 返回   F1 帮助",
             ),
-            Mode::CommitHistory if !self.commit_history_from_commit => (" 本人提交说明 ", "F2 修改作者   ↑↓ 选择   N 更早   Esc 返回   F1 帮助"),
-            Mode::CommitHistory => (" 本人提交说明 ", "Enter 查询/插入   F2 修改作者   N 更早   Esc 返回   F1 帮助"),
+            Mode::CommitHistory => (" 提交信息历史 ", "Enter 复制全文   ↑↓ 选择   R 刷新   Esc 返回"),
             Mode::Diff => {
                 if self.diff.as_ref().is_some_and(|p| p.kind() == PreviewKind::Image) {
                     return (" 图片 ", "自动适应窗口   o 系统打开   Esc 返回文件树");
@@ -5015,160 +5006,7 @@ mod refresh_tests {
         assert!(app.notice.as_ref().unwrap().text.contains("生成仍在后台进行"));
     }
 
-    #[test]
-    #[ignore = "需要 svn + svnadmin；验证关闭重开、未填写作者时的迟到结果隔离"]
-    fn personal_history_reopen_before_author_input_rejects_previous_request() {
-        let (_tmp, mut app) = temporary_app();
-        app.commit_history_gen = 5;
-        app.open_commit_history();
-        let opened = app.commit_history_gen;
-        for generation in [5, opened] {
-            if generation == opened {
-                app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-                    .unwrap();
-                app.open_commit_history();
-            }
-            app.tx
-                .send(BgDone::CommitHistory(
-                    generation,
-                    false,
-                    Err(crate::domain::Error::Parse("STALE_QUERY_ERROR".into())),
-                ))
-                .unwrap();
-            app.tick();
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
-            let frame = terminal
-                .draw(|frame| app.render(frame, frame.area()))
-                .unwrap();
-            let text: String = frame
-                .buffer
-                .content
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(
-                !text.contains("STALE_QUERY_ERROR"),
-                "旧会话结果不能改写重新打开的输入界面"
-            );
-            assert!(app.commit_history.as_ref().unwrap().editing_author());
-        }
-    }
 
-    #[test]
-    #[ignore = "需要 svn + svnadmin；验证本人说明查询、取消和插入草稿，不执行提交"]
-    fn personal_commit_history_reads_only_self_and_preserves_manual_draft() {
-        let (_tmp, mut app) = temporary_app();
-        std::fs::write(app.root.join("a.txt"), "self change\n").unwrap();
-        run(
-            "svn",
-            &[
-                "commit",
-                "--non-interactive",
-                "--username",
-                "alice",
-                "-m",
-                "SELF_MESSAGE\n自己以前写的说明",
-            ],
-            &app.root,
-        );
-        std::fs::write(app.root.join("a.txt"), "other change\n").unwrap();
-        run(
-            "svn",
-            &[
-                "commit",
-                "--non-interactive",
-                "--username",
-                "bob",
-                "-m",
-                "OTHER_MESSAGE mentions alice",
-            ],
-            &app.root,
-        );
-        app.mode = Mode::Commit;
-        app.commit = Some(CommitPanel::new(
-            vec!["a.txt".into()],
-            Some("原草稿\n".into()),
-            vec![],
-        ));
-        let original = app.commit.as_ref().unwrap().message();
-        press_chord(&mut app, 'h');
-        assert_eq!(app.mode, Mode::CommitHistory);
-        app.handle_paste("alice".into());
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        wait_until(&mut app, |a| {
-            a.commit_history
-                .as_ref()
-                .is_some_and(|panel| !panel.is_loading())
-        });
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
-        let frame = terminal
-            .draw(|frame| app.render(frame, frame.area()))
-            .unwrap();
-        let text: String = frame
-            .buffer
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(text.contains("SELF_MESSAGE"));
-        assert!(!text.contains("OTHER_MESSAGE"));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::Commit);
-        assert_eq!(app.commit.as_ref().unwrap().message(), original);
-        let previous_generation = app.commit_history_gen;
-        press_chord(&mut app, 'h');
-        // 取消后重开会产生新请求；旧结果即使迟到，也不能替换本次记录。
-        app.tx
-            .send(BgDone::CommitHistory(
-                previous_generation,
-                false,
-                Ok(crate::svn::client::AuthorLogPage {
-                    entries: vec![],
-                    next_before: None,
-                    scanned: 0,
-                }),
-            ))
-            .unwrap();
-        wait_until(&mut app, |a| {
-            a.commit_history
-                .as_ref()
-                .is_some_and(|panel| !panel.is_loading())
-        });
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::Commit);
-        let message = app.commit.as_ref().unwrap().message();
-        assert!(message.contains("原草稿"));
-        assert!(message.contains("SELF_MESSAGE"));
-        assert!(!message.contains("OTHER_MESSAGE"));
-        assert!(!app.commit_inflight, "插入历史说明不能执行提交");
-        assert!(!app.should_quit());
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        let draft = app.commit_drafts.get(&app.svn.root).cloned();
-        press_chord(&mut app, 'h');
-        assert!(!app.commit_history_from_commit);
-        wait_until(&mut app, |a| {
-            a.commit_history
-                .as_ref()
-                .is_some_and(|panel| !panel.is_loading())
-        });
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(
-            app.mode,
-            Mode::CommitHistory,
-            "主面板入口只读，不能插入或提交"
-        );
-        assert_eq!(app.commit_drafts.get(&app.svn.root).cloned(), draft);
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::Browse);
-        assert!(!app.should_quit());
-    }
 
     #[test]
     fn keyboard_narrow_footer_keeps_return_and_help() {
@@ -5246,7 +5084,7 @@ mod refresh_tests {
         let (_tmp, mut app) = temporary_app();
         app.mode = Mode::Commit;
         app.commit = Some(CommitPanel::new(vec![], Some("草稿".into()), vec![]));
-        press_chord(&mut app, '?');
+        press_shortcut(&mut app, '?');
         assert!(app.show_help);
         for code in [
             KeyCode::Char('C'),
@@ -5355,7 +5193,7 @@ mod refresh_tests {
         }
         assert_eq!(app.query, "?q");
         assert!(!app.show_help);
-        press_chord(&mut app, '?');
+        press_shortcut(&mut app, '?');
         assert!(app.show_help);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
@@ -5505,28 +5343,23 @@ mod refresh_tests {
         assert!(app.items.is_empty());
 
         // 走真实按键分发和后台扫描，防止文档有快捷键、实际分支却未绑定。
-        for key in ["R", "Ctrl+x r"] {
-            std::fs::write(&file, "changed externally\n").unwrap();
-            if key == "R" {
-                app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
-            } else { press_chord(&mut app, 'r'); }
-            assert!(app.is_busy(), "{key:?} 必须启动状态扫描");
-            wait_for_scan(&mut app);
-            assert_eq!(app.items.len(), 1, "{key:?} 必须显示外部改动");
-            assert_eq!(app.items[0].rel, "a.txt");
-            assert_eq!(app.items[0].sign, 'M');
-            assert_eq!(app.mode, Mode::Browse, "刷新不能触发还原面板");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed externally\n");
-            app.tree.set_checked("a.txt", true);
+        let key = "R";
+        std::fs::write(&file, "changed externally\n").unwrap();
+        press_shortcut(&mut app, 'r');
+        assert!(app.is_busy(), "{key:?} 必须启动状态扫描");
+        wait_for_scan(&mut app);
+        assert_eq!(app.items.len(), 1, "{key:?} 必须显示外部改动");
+        assert_eq!(app.items[0].rel, "a.txt");
+        assert_eq!(app.items[0].sign, 'M');
+        assert_eq!(app.mode, Mode::Browse, "刷新不能触发还原面板");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed externally\n");
+        app.tree.set_checked("a.txt", true);
 
-            std::fs::write(&file, "original\n").unwrap();
-            if key == "R" {
-                app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
-            } else { press_chord(&mut app, 'r'); }
-            wait_for_scan(&mut app);
-            assert!(app.items.is_empty(), "恢复原内容后必须清除 M 状态");
-            assert_eq!(app.tree.checked_count(), 0, "清除过期提交勾选");
-        }
+        std::fs::write(&file, "original\n").unwrap();
+        press_shortcut(&mut app, 'r');
+        wait_for_scan(&mut app);
+        assert!(app.items.is_empty(), "恢复原内容后必须清除 M 状态");
+        assert_eq!(app.tree.checked_count(), 0, "清除过期提交勾选");
     }
 
     fn preview_reading_fixture() -> (tempfile::TempDir, App) {
@@ -5709,9 +5542,19 @@ mod refresh_tests {
         assert_eq!(app.mode, Mode::Browse);
     }
 
-    fn press_chord(app: &mut App, ch: char) {
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)).unwrap();
-        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)).unwrap();
+    fn press_shortcut(app: &mut App, ch: char) {
+        let (code, modifiers) = match ch {
+            'h' => (KeyCode::Char('o'), KeyModifiers::CONTROL),
+            '?' if app.mode == Mode::Commit && !app.show_help => {
+                app.dispatch_action(crate::tui::keymap::Action::Help).unwrap();
+                return;
+            }
+            '?' => (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            'n' => (KeyCode::Char('n'), KeyModifiers::CONTROL),
+            'r' => (KeyCode::Char('R'), KeyModifiers::NONE),
+            _ => panic!("unknown test shortcut: {ch}"),
+        };
+        app.handle_key(KeyEvent::new(code, modifiers)).unwrap();
     }
 
     pub(super) fn temporary_app() -> (tempfile::TempDir, App) {
@@ -6175,7 +6018,7 @@ mod refresh_tests {
         assert!(!app.show_notice);
         assert!(app.searching.is_some(), "关闭详情应返回原操作");
         app.mode = Mode::Workflow;
-        press_chord(&mut app, 'n');
+        press_shortcut(&mut app, 'n');
         assert!(app.show_notice, "工作流内也必须能打开提示详情");
     }
 
@@ -6208,7 +6051,7 @@ mod refresh_tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         assert!(!app.show_notice);
         assert!(!app.should_quit);
-        press_chord(&mut app, 'n');
+        press_shortcut(&mut app, 'n');
         assert!(app.show_notice);
         assert_eq!(app.notice_panel.as_ref().unwrap().message(), message);
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)).unwrap();
@@ -6313,7 +6156,7 @@ mod refresh_tests {
         assert!(app.tree.is_checked("a.txt"));
         assert_eq!(
             app.browse_hint(),
-            "Space 勾选   C 提交   F3 本人历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
+            "Space 勾选   C 提交   F3 提交信息历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
         );
         run("svn", &["add", "新增说明.txt"], &root);
         wait_until(&mut app, |a| {
