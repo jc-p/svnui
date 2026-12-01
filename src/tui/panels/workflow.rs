@@ -110,10 +110,9 @@ impl WorkflowPanel {
 
     pub(crate) fn render_with_bindings(&self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear_popup(f, area);
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(format!(" 分支与标签 · {} ", self.operation.title()))
-            .border_style(Theme::border_active());
+        let block = crate::tui::dialog::Dialog::new("分支与标签")
+            .context(self.operation.title())
+            .block(area);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.width < 24 || inner.height < 14 {

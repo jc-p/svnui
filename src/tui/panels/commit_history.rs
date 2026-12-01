@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     text::Line,
-    widgets::{Borders, List, ListItem, ListState, Paragraph},
+    widgets::{List, ListItem, ListState, Paragraph},
     Frame,
 };
 
@@ -137,10 +137,9 @@ impl CommitHistoryPanel {
 
     pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
         theme::clear_popup(f, area);
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(" 提交信息历史 · 本机保存 · Enter 复制全文 ")
-            .border_style(theme::Theme::border_active());
+        let block = crate::tui::dialog::Dialog::new("提交信息历史")
+            .context("本机保存")
+            .block(area);
         let inner = block.inner(area);
         f.render_widget(block, area);
         let chunks = Layout::default()
@@ -172,16 +171,19 @@ impl CommitHistoryPanel {
         f.render_stateful_widget(
             List::new(items)
                 .block(
-                    theme::block()
-                        .borders(Borders::ALL)
-                        .title(format!(" 最近记录 · {} 条 ", self.entries.len())),
+                    crate::tui::dialog::Dialog::new("最近记录")
+                        .pane(true)
+                        .metadata(format!("{} 条", self.entries.len()))
+                        .block(cols[0]),
                 )
                 .highlight_style(theme::Theme::selected())
                 .highlight_symbol("› "),
             cols[0],
             &mut self.selection,
         );
-        let detail = theme::block().borders(Borders::ALL).title(" 完整提交信息 ");
+        let detail = crate::tui::dialog::Dialog::new("完整提交信息")
+            .pane(false)
+            .block(cols[1]);
         let body = detail.inner(cols[1]);
         f.render_widget(detail, cols[1]);
         let empty = if self.loading {

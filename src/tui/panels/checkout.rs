@@ -156,13 +156,7 @@ impl CheckoutPanel {
         // 外层再包一个边框：字段框自己有边框，外面这一层把它们收成一张
         // "表单卡片"，跟底下的主界面分开。标题放进 Block 的 title，
         // 比单独占一行省地方，也不会跟字段框的标题混淆层级。
-        let outer = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(Span::styled(
-                " 检出一份工作副本 ",
-                theme::Theme::title(),
-            )))
-            .border_style(theme::Theme::border_active());
+        let outer = crate::tui::dialog::Dialog::new("检出一份工作副本").block(area);
         let inner = outer.inner(area);
         f.render_widget(outer, area);
 

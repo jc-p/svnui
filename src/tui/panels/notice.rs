@@ -344,31 +344,15 @@ impl NoticePanel {
             " {} · Esc 关闭 ",
             theme::fit(&prefix, pop.width.saturating_sub(14) as usize)
         );
-        let mut block = theme::block()
-            .borders(Borders::ALL)
-            .title(Span::styled(
-                format!(" {} {} · 详情 ", self.level.icon(), self.level.label()),
-                self.level.style(),
-            ))
-            .title_bottom(
-                Line::from(Span::styled(keys, theme::Theme::dim())).alignment(Alignment::Right),
-            )
-            .border_style(self.level.style().remove_modifier(Modifier::BOLD));
+        let mut dialog = crate::tui::dialog::Dialog::new(format!("{} 通知详情", self.level.icon()))
+            .accent(self.level.style())
+            .badge(self.level.label(), self.level.style());
         if scrolling && pop.width >= 48 {
-            block = block.title_top(
-                Line::from(Span::styled(
-                    format!(
-                        " {} / {} · {}/{} ",
-                        short(&bindings.label("navigation.page_up")),
-                        short(&bindings.label("navigation.page_down")),
-                        self.scroll + 1,
-                        self.rows.len()
-                    ),
-                    theme::Theme::dim(),
-                ))
-                .alignment(Alignment::Right),
-            );
+            dialog = dialog.metadata(format!("{} / {}", self.scroll + 1, self.rows.len()));
         }
+        let block = dialog.block(pop).title_bottom(
+            Line::from(Span::styled(keys, theme::Theme::dim())).alignment(Alignment::Right),
+        );
         theme::clear_popup(f, pop);
         f.render_widget(block, pop);
         let lines = self

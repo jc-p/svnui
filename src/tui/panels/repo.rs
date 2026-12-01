@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     text::{Line, Span},
-    widgets::{Borders, List, ListItem, ListState, Paragraph,
+    widgets::{List, ListItem, ListState, Paragraph,
               ScrollbarOrientation},
     Frame,
 };
@@ -499,6 +499,10 @@ impl RepoPanel {
         theme::clear_popup(f, area);
         let label = |id: &str| bindings.label_in(id, crate::tui::keymap::Context::Repo).split(" / ").next().unwrap_or("未绑定").to_string();
 
+        let block = crate::tui::dialog::Dialog::new("仓库浏览").block(area);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -506,7 +510,7 @@ impl RepoPanel {
                 Constraint::Min(3),
                 Constraint::Length(1),
             ])
-            .split(area);
+            .split(inner);
 
         // 面包屑：顶上一行，宽度不够时截中间保住末尾（末段最有用）
         let crumb = self.breadcrumb();
@@ -594,16 +598,16 @@ impl RepoPanel {
             })
             .collect();
 
-        let title = if self.loading {
-            format!(" {} 仓库（读取中…） ", icons::REPOSITORY)
+        let status = if self.loading {
+            "读取中…".to_owned()
         } else {
-            format!(" {} 仓库 {} 项 ", icons::REPOSITORY, self.entries.len())
+            format!("{} 项", self.entries.len())
         };
 
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(theme::Theme::border_active());
+        let block = crate::tui::dialog::Dialog::new(format!("{} 仓库", icons::REPOSITORY))
+            .pane(true)
+            .metadata(status)
+            .block(area);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -699,10 +703,7 @@ impl RepoPanel {
         }
 
         let p = Paragraph::new(lines).block(
-            theme::block()
-                .borders(Borders::ALL)
-                .title(" 详情 ")
-                .border_style(theme::Theme::border()),
+            crate::tui::dialog::Dialog::new("详情").pane(false).block(area),
         );
         f.render_widget(p, area);
     }

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
     Frame,
@@ -252,16 +252,9 @@ impl ProjectsPanel {
         } else {
             format!(" {} / {n} 个 ", self.rows.len().saturating_sub(1))
         };
-        let title = format!(" {} 项目 ", icons::PROJECTS);
-        let mut block = theme::block()
-            .border_style(theme::Theme::border_active())
-            .borders(Borders::ALL)
-            .title(theme::focus_title(title.clone(), true));
-        if theme::display_width(&title) + theme::display_width(&count) + 4 <= area.width as usize {
-            block = block.title_top(
-                Line::from(Span::styled(count, theme::Theme::dim())).alignment(Alignment::Right),
-            );
-        }
+        let block = crate::tui::dialog::Dialog::new(format!("{} 项目", icons::PROJECTS))
+            .metadata(count)
+            .block(area);
         let inner = block.inner(area);
         f.render_widget(block, area);
 

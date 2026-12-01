@@ -3801,26 +3801,30 @@ impl App {
             if panel.kind() != PreviewKind::Image
                 || (!self.show_help && !self.show_notice && self.notice.is_none())
             {
-                let rect = theme::centered(area, 92, 92, 30, 8);
+                let rect = super::dialog::Size::Browser.area(area);
                 panel.render_with_bindings(f, rect, &self.keymap, super::keymap::Context::Diff);
                 self.mouse.dialog = Some(rect);
             }
         }
         if let (Mode::Log, Some(panel)) = (self.mode, self.logpanel.as_mut()) {
-            let rect = theme::centered(area, 92, 88, 30, 8);
+            let rect = super::dialog::Size::Browser.area(area);
             let editing = (self.searching == Some(SearchFor::Log)).then_some(self.query.as_str());
             panel.render_with_search(f, rect, &self.keymap, editing, self.log_read_pending);
             self.mouse.dialog = Some(rect);
         }
         if let (Mode::Projects, Some(panel)) = (self.mode, self.projects.as_mut()) {
-            let rect = theme::centered(area, 84, 76, 40, 10);
+            let rect = super::dialog::Size::Browser.area(area);
             panel.render_with_bindings(f, rect, &self.keymap);
             self.mouse.dialog = Some(rect);
         }
 
         // 日志：加载中 / 失败 / 正常，三种状态都要有明确画面
         if self.mode == Mode::Log && self.logpanel.is_none() {
-            let rect = theme::centered(area, 60, 40, 30, 8);
+            let rect = if self.log_error.is_some() {
+                super::dialog::Size::Compact { width: 80, height: 12 }.area(area)
+            } else {
+                loading::Loading::popup_area(area)
+            };
             self.mouse.dialog = Some(rect);
             theme::clear_popup(f, rect);
 
@@ -3846,17 +3850,18 @@ impl App {
                 )));
                 f.render_widget(
                     Paragraph::new(lines).block(
-                        theme::block()
-                            .borders(Borders::ALL)
-                            .title(format!(" {} · 读取提交历史失败 ", self.log_scope_label()))
-                            .border_style(theme::Theme::danger()),
+                        super::dialog::Dialog::new("读取提交历史失败")
+                            .context(self.log_scope_label())
+                            .accent(theme::Theme::danger())
+                            .block(rect),
                     ),
                     rect,
                 );
             } else {
                 // 与顶栏共用同一份帧计算：别处转起来了，这里必然同步转。
-                let title = format!("{} · 读取提交历史", self.log_scope_label());
-                loading::Loading::new(&title, self.busy_ms())
+                let scope = self.log_scope_label();
+                loading::Loading::new("读取提交历史", self.busy_ms())
+                    .context(&scope)
                     .detail(Some("正在向服务器取提交记录"))
                     .render(f, rect);
             }
@@ -3873,7 +3878,7 @@ impl App {
             self.mouse.dialog = panel.mouse_area();
         }
         if self.mode == Mode::Conflict && self.conflict.is_none() {
-            let rect = theme::centered(area, 60, 25, 30, 8);
+            let rect = loading::Loading::popup_area(area);
             self.mouse.dialog = Some(rect);
             theme::clear_popup(f, rect);
             loading::Loading::new("扫描冲突", self.busy_ms())
@@ -3885,14 +3890,14 @@ impl App {
             // 16 行是硬下限：外框 2 + 4 个字段 ×3 + 凭证 1 + 提示 1。
             // 终端太矮时按百分比算出的高度会把字段压没（内容区归零，
             // 表现为"输入了却看不见"，极容易误判成键盘坏了）。
-            let rect = centered_rect_min(70, 55, 16, area);
+            let rect = super::dialog::Size::Form { min_height: 16 }.area(area);
             panel.render_with_bindings(f, rect, &self.keymap);
             self.mouse.dialog = Some(rect);
         }
 
         if self.mode == Mode::Workflow {
             if let Some(panel) = self.workflow.as_ref() {
-                let rect = centered_rect_min(90, 75, 18, area);
+                let rect = super::dialog::Size::Form { min_height: 18 }.area(area);
                 panel.render_with_bindings(f, rect, &self.keymap);
                 self.mouse.dialog = Some(rect);
             }
@@ -3902,13 +3907,13 @@ impl App {
         if self.mode == Mode::Repo {
             match self.repo.as_mut() {
                 Some(p) => {
-                    let rect = theme::centered(area, 92, 90, 30, 8);
+                    let rect = super::dialog::Size::Browser.area(area);
                     p.render_with_bindings(f, rect, &self.keymap);
                     self.mouse.dialog = Some(rect);
                 }
                 None => {
                     // panel 还没建好（理论上不会），至少别黑屏
-                    let rect = theme::centered(area, 60, 25, 30, 8);
+                    let rect = loading::Loading::popup_area(area);
                     self.mouse.dialog = Some(rect);
                     theme::clear_popup(f, rect);
                     loading::Loading::new("连接仓库", self.busy_ms())
@@ -3920,7 +3925,7 @@ impl App {
 
         if self.mode == Mode::CommitHistory {
             if let Some(panel) = self.commit_history.as_mut() {
-                let rect = theme::centered(area, 92, 88, 30, 10);
+                let rect = super::dialog::Size::Browser.area(area);
                 panel.render_with_bindings(f, rect, &self.keymap);
                 self.mouse.dialog = Some(rect);
             }
@@ -4638,13 +4643,7 @@ fn copy_to_clipboard(text: &str) -> crate::domain::Result<()> {
     })
 }
 
-/// 同 `theme::centered`，但带一个最小高度。
-///
-/// checkout 面板的字段是固定 3 行一块（Border 上下各 1 + 内容 1），
-/// 按百分比算出来的高度在矮终端上会压掉整块 —— 所以这里给下限。
-fn centered_rect_min(percent_x: u16, percent_y: u16, min_h: u16, r: Rect) -> Rect {
-    theme::centered(r, percent_x, percent_y, 30, min_h)
-}
+
 
 #[cfg(test)]
 mod path_tests {
