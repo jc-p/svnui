@@ -102,6 +102,7 @@ pub struct LogPanel {
     detail_view_width: usize,
     /// 仅保留当前版本的排版；重绘只复制可视行，不重复拼接全部改动路径。
     detail_lines: Vec<Line<'static>>,
+    detail_line_widths: Vec<usize>,
     detail_width: usize,
     detail_dirty: bool,
     mouse_columns: [Rect; 2],
@@ -147,6 +148,7 @@ impl LogPanel {
             detail_view_height: 1,
             detail_view_width: 1,
             detail_lines: Vec::new(),
+            detail_line_widths: Vec::new(),
             detail_width: 0,
             detail_dirty: true,
             mouse_columns: [Rect::default(); 2],
@@ -354,6 +356,7 @@ impl LogPanel {
         self.detail_scroll = 0;
         self.detail_h_scroll = 0;
         self.detail_lines.clear();
+        self.detail_line_widths.clear();
         self.detail_width = 0;
         self.detail_dirty = true;
     }
@@ -746,7 +749,8 @@ impl LogPanel {
         } else {
             lines.push(Line::from(Span::styled(" 读取中…", theme::Theme::dim())));
         }
-        self.detail_width = lines.iter().map(Line::width).max().unwrap_or(0);
+        self.detail_line_widths = lines.iter().map(Line::width).collect();
+        self.detail_width = self.detail_line_widths.iter().copied().max().unwrap_or(0);
         self.detail_lines = lines;
         self.detail_dirty = false;
         if self.detail_focused && self.detail_cursor.is_none() {
@@ -772,7 +776,12 @@ impl LogPanel {
             .iter()
             .enumerate()
             .map(|(index, line)| {
-                let mut line = visible_line(line, self.detail_h_scroll, self.detail_view_width);
+                // 公共目录可能远长于文件名；只横移溢出行，短文件名保持可读。
+                // 宽度在构造正文时缓存，重绘不重复测量全部路径。
+                let offset = if self.detail_line_widths[self.detail_scroll + index] > self.detail_view_width {
+                    self.detail_h_scroll
+                } else { 0 };
+                let mut line = visible_line(line, offset, self.detail_view_width);
                 if self.detail_focused && self.selected_path().is_some()
                     && self.detail_cursor == Some(self.detail_scroll + index) {
                     line = line.style(theme::Theme::selected());

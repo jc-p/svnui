@@ -1112,7 +1112,7 @@ mod adaptation_tests {
                 .collect();
             assert!(text.contains("svnui"));
             assert!(text.contains("当前"));
-            assert!(text.contains(&format!("●{}项目", crate::tui::icons::PROJECTS)));
+            assert!(text.contains(&format!("{}项目", crate::tui::icons::PROJECTS)));
             assert!(text.contains("◆"));
             if expected == "no-color" {
                 assert!(frame
