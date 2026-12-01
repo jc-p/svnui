@@ -14,6 +14,8 @@
 //! 3. `output` 负责所有格式化，其他模块不关心终端。
 
 pub mod cache;
+#[cfg(feature = "tui")]
+pub(crate) mod history_cache;
 pub mod config;
 pub mod llm;
 pub mod cli;

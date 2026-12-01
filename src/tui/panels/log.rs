@@ -4,6 +4,7 @@
 //! 所以延迟到选中时再取，避免第一次打开就跑全量 verbose）。
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::sync::Arc;
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     text::{Line, Span},
@@ -28,17 +29,15 @@ pub struct LogPanel {
     visible: Vec<usize>,
     /// 本地过滤词（小写）。设置它会**真的过滤** visible。
     filter: Option<String>,
-    /// 服务端搜索词。只用于标题显示，**不过滤**。
-    ///
-    /// 用 `svn log --search` 时结果已经是服务器筛过的，
-    /// 再本地过滤一遍属于重复劳动，还可能因为大小写差异误杀。
-    /// 但标题得让用户知道"当前看的是搜索结果"，所以单独记一个。
+    /// 已应用的查询词（沿用既有字段名）；后台已在摘要中匹配，只用于高亮。
     server_search: Option<String>,
     /// None 为整个工作副本；路径范围同时显示在标题和空结果状态中。
     path: Option<String>,
+    coverage: Option<String>,
+    history_exhausted: bool,
     state: ListState,
     /// 选中版本的改动文件（懒加载）。
-    detail: Option<Vec<LogPath>>,
+    detail: Option<Arc<Vec<LogPath>>>,
     detail_error: Option<String>,
     /// 正文行游标；只有落在改动路径上时才可打开单项 diff。
     detail_cursor: Option<usize>,
@@ -83,6 +82,8 @@ impl LogPanel {
             filter: None,
             server_search: None,
             path: None,
+            coverage: None,
+            history_exhausted: false,
             state,
             detail: None,
             detail_error: None,
@@ -109,15 +110,14 @@ impl LogPanel {
     /// 搜 message / 作者 / 版本号 —— 找某个提交时最常用这三个。
     pub fn set_filter(&mut self, f: Option<String>) {
         self.filter = f.map(|s| s.to_lowercase()).filter(|s| !s.is_empty());
-        // 两者互斥：本地一过滤，服务端结果就不再是"当前视图"了
+        // 编辑中的查询与已确认查询分开，避免保留旧高亮。
         if self.filter.is_some() {
             self.server_search = None;
         }
         self.rebuild_visible();
     }
 
-    /// 标记"这批结果是服务端搜 `kw` 得来的"。
-    /// 只影响标题，不过滤。
+    /// 记录后台已匹配的关键词；保留方法名以兼容现有调用。
     pub fn set_server_search(&mut self, kw: Option<String>) {
         self.server_search = kw.filter(|s| !s.trim().is_empty());
         self.filter = None;
@@ -130,6 +130,32 @@ impl LogPanel {
 
     pub fn set_path(&mut self, path: Option<String>) {
         self.path = path;
+    }
+
+    pub(crate) fn set_coverage(&mut self, coverage: String, exhausted: bool) {
+        self.coverage = Some(coverage);
+        self.history_exhausted = exhausted;
+    }
+
+    pub(crate) fn history_read_failed(&mut self) {
+        if let Some(coverage) = self.coverage.as_mut() {
+            *coverage = coverage.replace(" · 后台读取中", "");
+            coverage.push_str(" · 更新失败，已保留当前范围");
+        }
+    }
+
+    /// 缓存先显示、增量更新后替换，保留仍存在的选择、详情位置和对比基准。
+    pub(crate) fn replace_entries(&mut self, entries: Vec<LogEntry>) {
+        let previous = self.selected_rev();
+        self.display_dates = entries.iter().map(|entry| format_log_date(&entry.date)).collect();
+        self.entries = entries;
+        self.filter = None;
+        self.visible = (0..self.entries.len()).collect();
+        let selected = previous.and_then(|rev| self.entries.iter().position(|entry| entry.revision == rev))
+            .or_else(|| (!self.entries.is_empty()).then_some(0));
+        self.state.select(selected);
+        if self.selected_rev() != previous { self.on_selection_changed(); }
+        self.detail_dirty = true;
     }
 
     /// 追加更多历史（"加载更多"）。
@@ -225,6 +251,10 @@ impl LogPanel {
     }
 
     pub fn set_detail(&mut self, rev: u64, paths: Vec<LogPath>) {
+        self.set_shared_detail(rev, Arc::new(paths));
+    }
+
+    pub(crate) fn set_shared_detail(&mut self, rev: u64, paths: Arc<Vec<LogPath>>) {
         // 快速切换版本时，上一版本的详情可能后到，不能覆盖当前版本。
         if self.selected_rev() != Some(rev) {
             return;
@@ -639,7 +669,7 @@ impl LogPanel {
             .split(area);
 
         let scope = self.path.as_deref().unwrap_or("整个工作副本");
-        let scope = format!(" {scope}");
+        let scope = format!(" {scope}{}", self.coverage.as_ref().map(|coverage| format!(" · {coverage}")).unwrap_or_default());
         let mark = self
             .mark
             .map(|rev| format!(" · 基准 r{rev} · {} 对比 ", label("history.compare")))
@@ -666,6 +696,9 @@ impl LogPanel {
             .or(self.filter.as_deref())
             .or(self.server_search.as_deref())
             .unwrap_or("");
+        let search_scope = format!("{} · {}",
+            if self.path.is_some() { "当前路径" } else { "整个工作副本" },
+            self.coverage.as_deref().unwrap_or("说明 / 作者 / 修订号"));
         let content = if editing.is_some() || !query.is_empty() {
             let count = if loading {
                 "查询中…".to_owned()
@@ -677,7 +710,7 @@ impl LogPanel {
             let hint = if loading {
                 "正在查询…".to_owned()
             } else if editing.is_some() {
-                "Enter 查询 SVN · Esc 取消".to_owned()
+                "Enter 搜索 · Esc 取消".to_owned()
             } else {
                 format!("{} 修改关键词", label("search"))
             };
@@ -686,11 +719,7 @@ impl LogPanel {
                 query,
                 placeholder: "提交说明、作者或修订号",
                 count: &count,
-                scope: if self.path.is_some() {
-                    "当前路径 · 说明 / 作者 / 修订号"
-                } else {
-                    "整个工作副本 · 说明 / 作者 / 修订号"
-                },
+                scope: &search_scope,
                 hint: &hint,
                 editing: editing.is_some(),
             }
@@ -727,11 +756,6 @@ impl LogPanel {
             1
         };
 
-        let items: Vec<ListItem> = self
-            .visible
-            .iter()
-            .map(|&index| self.timeline_item(index, cols[0].width.saturating_sub(2) as usize))
-            .collect();
         let mut list_block = theme::block()
             .borders(Borders::ALL)
             .title(theme::focus_title(
@@ -753,13 +777,33 @@ impl LogPanel {
             );
         }
         let list_inner = list_block.inner(cols[0]);
+        // 每个节点等高，只构造视口中的条目；全局偏移仍用于鼠标命中与滚动条。
+        let capacity = (list_inner.height as usize / self.timeline_row_height).max(1);
+        let mut start = self.state.offset().min(self.visible.len().saturating_sub(1));
+        if let Some(selected) = self.state.selected() {
+            if selected < start {
+                start = selected;
+            } else if selected >= start + capacity {
+                start = selected + 1 - capacity;
+            }
+        }
+        let end = start.saturating_add(capacity).min(self.visible.len());
+        let items: Vec<ListItem> = self.visible[start..end]
+            .iter()
+            .map(|&index| self.timeline_item(index, cols[0].width.saturating_sub(2) as usize))
+            .collect();
+        let mut viewport_state = ListState::default();
+        viewport_state.select(self.state.selected().map(|selected| selected - start));
         f.render_stateful_widget(
             List::new(items)
                 .block(list_block)
                 .highlight_style(theme::Theme::selected()),
             cols[0],
-            &mut self.state,
+            &mut viewport_state,
         );
+        if list_inner.width > 0 && list_inner.height > 0 {
+            *self.state.offset_mut() = start + viewport_state.offset();
+        }
         if self.visible.len().saturating_mul(self.timeline_row_height) > list_inner.height as usize
         {
             let mut scrollbar = ScrollbarState::new(self.visible.len())
@@ -786,13 +830,18 @@ impl LogPanel {
         let inner = block.inner(cols[1]);
         f.render_widget(block, cols[1]);
         if self.visible.is_empty() {
-            let hint = format!("{} 搜索 · {} 刷新", label("search"), label("refresh"));
+            let hint = if self.coverage.is_some() && !self.history_exhausted {
+                format!("{} 继续更早 · {} 修改关键词 · {} 重查", label("history.more"), label("search"), label("refresh"))
+            } else {
+                format!("{} 搜索 · {} 刷新", label("search"), label("refresh"))
+            };
             let empty_area = if single_pane && !self.detail_focused {
                 list_inner
             } else {
                 inner
             };
-            f.render_widget(theme::empty_state("没有匹配的提交", &[&hint]), empty_area);
+            let title = if self.coverage.is_some() { "当前已检查范围内没有匹配的提交" } else { "没有匹配的提交" };
+            f.render_widget(theme::empty_state(title, &[&hint]), empty_area);
         } else if cols[1].width > 0 && cols[1].height > 0 {
             self.render_detail(f, inner);
         }
@@ -1053,6 +1102,58 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn virtual_timeline_keeps_selection_and_pointer_positions_after_paging_and_resize() {
+        let mut panel = LogPanel::new((1..=2000).rev().map(entry).collect());
+        for _ in 0..1200 {
+            panel.move_down();
+        }
+        for (width, height) in [(180, 30), (80, 12), (60, 20), (240, 60)] {
+            let buffer = draw(&mut panel, width, height);
+            assert!(text(&buffer).contains("r800"));
+            assert_eq!(panel.selected_rev(), Some(800));
+            let area = panel.mouse_columns()[0];
+            let top_revision = panel.entries[panel.visible[panel.state.offset()]].revision;
+            panel.mouse_focus(area.x + 1, area.y + 1, true);
+            assert_eq!(panel.selected_rev(), Some(top_revision));
+            while panel.selected_rev().unwrap() > 800 {
+                panel.move_down();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "只读性能测量；可用 SVNUI_PERF_WC 指向工作副本，远端访问需单独授权"]
+    fn history_render_performance() {
+        use std::{hint::black_box, path::Path, time::{Duration, Instant}};
+        let entries = if let Ok(root) = std::env::var("SVNUI_PERF_WC") {
+            let trust = std::env::var("SVNUI_PERF_TRUST_CERT").as_deref() == Ok("1");
+            let svn = crate::svn::Svn::discover(Path::new(&root), Duration::from_secs(5), trust).unwrap();
+            svn.log_summary_page(100, &[], None, None).unwrap()
+        } else {
+            (1..=2000).rev().map(|rev| {
+                let mut entry = entry(rev);
+                entry.msg = format!("修复大型工作副本的历史查询与详情性能 CFA8-{rev}\n完整说明");
+                entry
+            }).collect()
+        };
+        let mut panel = LogPanel::new(entries);
+        let mut terminal = Terminal::new(TestBackend::new(240, 60)).unwrap();
+        terminal.draw(|f| panel.render(f, f.area())).unwrap();
+        let iterations = 100;
+        let start = Instant::now();
+        for _ in 0..iterations {
+            // 保留旧实现的全部条目构造作为同输入对照，不声称是旧版整帧耗时。
+            black_box(panel.visible.iter().map(|&index| panel.timeline_item(index, 46)).collect::<Vec<_>>());
+        }
+        let all_items_us = start.elapsed().as_micros() / iterations;
+        let start = Instant::now();
+        for _ in 0..iterations {
+            terminal.draw(|f| panel.render(f, f.area())).unwrap();
+        }
+        eprintln!("history_perf entries={} old_all_items_us={} new_full_panel_us={}", panel.len(), all_items_us, start.elapsed().as_micros() / iterations);
     }
 
     fn draw(panel: &mut LogPanel, width: u16, height: u16) -> Buffer {

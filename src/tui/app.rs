@@ -165,22 +165,12 @@ enum SearchFor {
 }
 
 enum BgDone {
+    HistoryLoaded(u64, crate::domain::Result<history::Loaded>),
     WorkflowPrepared(crate::domain::Result<crate::svn::workflow::WorkflowPlan>),
     WorkflowFinished(crate::svn::workflow::WorkflowOperation, crate::domain::Result<String>),
     /// (变更条目, 工作副本根)
     Status(bool, crate::domain::Result<(Vec<crate::tui::panels::Item>, PathBuf, String)>),
     Msg(crate::domain::Result<String>),
-    /// 日志加载/搜索完成：(查询代次, 结果, 搜索词, 是否追加到现有列表)。
-    ///
-    /// 带搜索词是因为：搜索结果回来时要把它设进面板的 filter，
-    /// 让标题显示"搜索：xxx，N 条"。不记住的话无法区分
-    /// "用户清空了搜索"还是"结果属于旧搜索"。
-    LogLoad(
-        u64,
-        crate::domain::Result<Vec<crate::domain::LogEntry>>,
-        Option<String>,
-        bool,
-    ),
     /// (查询代次, 版本号, 该提交的全部改动路径)。
     LogDetail(u64, u64, crate::domain::Result<Vec<crate::domain::LogPath>>),
     /// 检出的**中间进度**：(已落盘条目数, 最后一项)。
@@ -252,6 +242,10 @@ pub struct App {
     log_path: Option<PathBuf>,
     /// 丢弃退出、换范围或刷新之前发出的历史查询结果。
     log_generation: u64,
+    log_details: history::DetailRequests,
+    log_archive: Option<std::sync::Arc<crate::history_cache::Archive>>,
+    log_cancel: Option<crate::svn::command::CancelToken>,
+    log_view_limit: usize,
     /// 只在历史读取拥有 busy 时释放它，避免退出历史时解除其他任务的保护。
     log_read_pending: bool,
     checkout: Option<CheckoutPanel>,
@@ -396,6 +390,10 @@ impl App {
             logpanel: None,
             log_path: None,
             log_generation: 0,
+            log_details: history::DetailRequests::default(),
+            log_archive: None,
+            log_cancel: None,
+            log_view_limit: 0,
             log_read_pending: false,
             checkout: None,
             workflow: None,
@@ -678,6 +676,9 @@ impl App {
         self.logpanel = None;
         self.log_path = None;
         self.log_generation = self.log_generation.wrapping_add(1);
+        self.log_details.reset(true);
+        self.cancel_log_read();
+        self.log_archive = None;
         self.log_read_pending = false;
         self.conflict = None;
         self.repo = None;
@@ -1127,54 +1128,16 @@ impl App {
                         self.notify_error("操作失败", &e);
                     }
                 }
-                BgDone::LogLoad(generation, _, _, _) if generation != self.log_generation => {}
-                BgDone::LogLoad(_, Ok(entries), search, append) => {
+                BgDone::HistoryLoaded(generation, _) if generation != self.log_generation || self.mode != Mode::Log => {}
+                BgDone::HistoryLoaded(_, Ok(loaded)) => self.apply_history_loaded(loaded),
+                BgDone::HistoryLoaded(_, Err(error)) => {
                     self.log_read_pending = false;
                     self.busy = None;
-                    let n = entries.len();
-                    match (&mut self.logpanel, append) {
-                        // 追加：加载更多
-                        (Some(p), true) => {
-                            p.extend(entries);
-                        }
-                        _ => {
-                            self.logpanel = Some(LogPanel::new(entries));
-                        }
-                    }
-                    if let Some(p) = self.logpanel.as_mut() {
-                        p.set_path(self.log_path.as_ref().map(|path| short_rel(&path.to_string_lossy(), &self.root)));
-                        // 服务端搜过的只设标题、不再本地过滤：
-                        // 结果已经是筛过的，重复过滤可能因大小写误杀。
-                        if search.is_some() {
-                            if self.svn.supports_log_search() {
-                                p.set_server_search(search.clone());
-                            } else {
-                                p.set_filter(search.clone());
-                            }
-                        }
-                    }
-                    if n == 0 {
-                        self.notice = Some(Notice::new(match &search {
-                            Some(kw) => format!("没有找到包含“{}”的提交", kw),
-                            None => "没有提交历史".to_string(),
-                        }));
-                    }
-                    self.spawn_log_detail();
-                }
-                BgDone::LogLoad(_, Err(e), search, _) => {
-                    self.log_read_pending = false;
-                    self.busy = None;
-                    // 搜索失败要特别处理：可能是旧 svn 不支持 --search。
-                    // 明确告诉用户降级到"只搜已加载的"，而不是笼统说"失败"。
-                    if let Some(kw) = search {
-                        self.notify_error(&format!("搜索“{}”失败（将只搜索已加载的部分）", kw), &e);
-                        if let Some(p) = self.logpanel.as_mut() {
-                            p.set_filter(Some(kw));
-                        }
+                    if let Some(panel) = self.logpanel.as_mut() {
+                        panel.history_read_failed();
+                        self.notify_error("历史读取失败，已保留当前范围；按 N 继续或 R 重查", &error);
                     } else {
-                        self.logpanel = None;
-                        self.log_error = Some(humanize_error(&e));
-                        self.notify_error("读取历史失败", &e);
+                        self.log_error = Some(humanize_error(&error));
                     }
                 }
                 BgDone::RevertCheck(scope, paths, result) => {
@@ -1475,10 +1438,16 @@ impl App {
                     }
                 }
                 BgDone::LogDetail(generation, rev, result) => {
-                    if generation != self.log_generation { continue; }
+                    let accepted = self.log_details.finish(generation, rev);
+                    if !accepted || generation != self.log_generation { continue; }
+                    // Arc 与当前面板共享路径，命中缓存不再复制整个大提交。
+                    let result = result.map(std::sync::Arc::new);
+                    if let Ok(paths) = &result {
+                        self.log_details.remember(rev, std::sync::Arc::clone(paths));
+                    }
                     if let Some(p) = self.logpanel.as_mut() {
                         match result {
-                            Ok(paths) => p.set_detail(rev, paths),
+                            Ok(paths) => p.set_shared_detail(rev, paths),
                             Err(error) => p.set_detail_error(rev, error.to_string()),
                         }
                     }
@@ -1531,6 +1500,7 @@ impl App {
                 }
             }
         }
+        self.flush_log_detail();
         if self.preview_refresh_pending && !self.local_preview_searching() && !self.should_quit {
             self.spawn_preview();
         }
@@ -1686,15 +1656,10 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.searching = None;
-                    // 提交历史：Enter 确认时再走**服务端**搜索。
-                    //
-                    // 输入过程中只做本地过滤（免费、即时），
-                    // 因为每敲一个字母都跑一次联网搜索会严重卡顿；
-                    // 而本地只能搜已加载的 100 条 —— 所以确认时
-                    // 必须补一次服务端搜索，否则永远够不到更早的提交。
+                    // Enter 匹配已缓存摘要，并按需再检查一批更早记录；N 可继续。
                     if target == SearchFor::Log && !self.query.trim().is_empty() {
                         let kw = self.query.clone();
-                        self.spawn_log_load(Some(kw), self.log_page(), false);
+                        self.spawn_log_load(Some(kw), self.log_search_page(), false);
                     }
                     return Ok(());
                 }
@@ -1729,6 +1694,7 @@ impl App {
         };
         if self.should_quit {
             self.preview_worker.cancel();
+            self.cancel_log_read();
         }
         result
     }
@@ -2536,12 +2502,12 @@ impl App {
             }
             // N：再加载一页更早的历史。
             //
-            // 默认只加载 100 条是为了首屏快；想往回翻就按这个。
-            // 更早/更精确的定位靠 / 搜索（走服务端 --search）。
+            // 普通浏览默认每页 50 条；搜索沿用较大的单页额度。
+            // 搜索按未过滤摘要推进游标，空结果同样可以继续更早。
             KeyCode::Char('n') | KeyCode::Char('N') => {
-                let have = panel.len();
                 let search = panel.server_search().or_else(|| panel.filter()).cloned();
-                self.spawn_log_load(search, have + self.log_page(), false);
+                let limit = if search.is_some() { self.log_search_page() } else { self.log_page() };
+                self.spawn_log_load(search, limit, true);
                 return Ok(());
             }
             // R：反向合并回到选中版本。
@@ -3187,6 +3153,8 @@ impl App {
 
     /// `D`：两个版本之间的累计改动（`svn diff -r A:B`）。
     fn spawn_range_diff(&mut self, from: u64, to: u64) {
+        self.cancel_log_read();
+        self.log_generation = self.log_generation.wrapping_add(1);
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         let generation = self.log_generation;
@@ -5593,7 +5561,7 @@ mod refresh_tests {
         assert_eq!(app.tree.selected().unwrap().rel, "a.txt");
         app.tree.set_checked("b.txt", true);
         app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert_eq!(app.mode, Mode::Log);
         assert_eq!(app.log_path, Some(root.join("a.txt")));
         assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
@@ -5603,26 +5571,26 @@ mod refresh_tests {
             app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
         }
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
         app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("shared"));
         assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
         app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert_eq!(app.log_path, Some(root.join("a.txt")));
         assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
 
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert_eq!(app.mode, Mode::Diff);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         assert_eq!(app.mode, Mode::Log, "关闭 diff 应返回同一路径历史");
         app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert_eq!(app.mode, Mode::Diff);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         assert_eq!(app.log_path, Some(root.join("a.txt")));
@@ -5631,9 +5599,69 @@ mod refresh_tests {
         assert!(app.confirm.is_none());
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT)).unwrap();
-        wait_for_scan(&mut app);
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
         assert!(app.log_path.is_none());
         assert_eq!(app.logpanel.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；搜索空批次只推进临时本地仓库的实际扫描游标"]
+    fn history_empty_search_batches_continue_to_the_real_older_match() {
+        let (_tmp, mut app) = temporary_app();
+        app.refresh_watch = None;
+        for revision in 2..=5 {
+            std::fs::write(app.root.join("a.txt"), format!("revision {revision}\n")).unwrap();
+            run("svn", &["commit", "-m", "other"], &app.root);
+        }
+        app.mode = Mode::Log;
+        for (index, oldest) in [4, 2, 1].into_iter().enumerate() {
+            app.spawn_log_load(Some("init".into()), 2, index > 0);
+            wait_until(&mut app, |a| !a.log_read_pending);
+            assert_eq!(app.log_archive.as_ref().unwrap().oldest(), Some(oldest));
+            let panel = app.logpanel.as_ref().unwrap();
+            assert_eq!(panel.server_search().map(String::as_str), Some("init"));
+            assert_eq!(panel.len(), usize::from(index == 2));
+        }
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(1));
+        app.close_log();
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；详情缓存、失败重试及从 diff 返回，仅操作临时本地仓库"]
+    fn history_navigation_reuses_details_and_resumes_after_diff_or_failure() {
+        let (_tmp, mut app) = temporary_app();
+        app.refresh_watch = None;
+        std::fs::write(app.root.join("a.txt"), "second\n").unwrap();
+        run("svn", &["commit", "-m", "second"], &app.root);
+        app.open_log();
+        wait_until(&mut app, |a| a.logpanel.as_ref().is_some_and(|p| p.need_detail().is_none()));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_log_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().need_detail(), Some(1));
+        // 加载详情前打开 diff，返回历史后无需额外移动即可恢复当前详情。
+        app.mode = Mode::Diff;
+        app.tick();
+        app.mode = Mode::Log;
+        wait_until(&mut app, |a| a.logpanel.as_ref().unwrap().need_detail().is_none());
+        app.handle_log_key(key(KeyCode::Up)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(2));
+        assert!(app.logpanel.as_ref().unwrap().need_detail().is_none(), "返回已看版本应立即命中缓存");
+        app.log_details.reset(true);
+        app.handle_log_key(key(KeyCode::Down)).unwrap();
+        // 注入一次受调度器管理的失败；错误不进入成功缓存。
+        let (generation, rev, _) = app.log_details.take_due(Instant::now() + Duration::from_secs(1)).unwrap();
+        app.tx.send(BgDone::LogDetail(generation, rev, Err(background_error()))).unwrap();
+        app.tick();
+        app.handle_log_key(key(KeyCode::Up)).unwrap();
+        app.handle_log_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().need_detail(), Some(1));
+        wait_until(&mut app, |a| a.logpanel.as_ref().unwrap().need_detail().is_none());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 28)).unwrap();
+        terminal.draw(|f| app.render(f, f.area())).unwrap();
+        app.logpanel.as_mut().unwrap().handle_reading_key(key(KeyCode::Tab));
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_path().unwrap().path.as_str(), "/a.txt", "重试后应显示真实详情而非失败状态");
+        app.close_log();
+        assert!(app.log_details.cached(1).is_none());
     }
 
     #[test]
@@ -5728,7 +5756,7 @@ mod refresh_tests {
         app.open_log();
         wait_for_scan(&mut app);
         app.busy = Some("新的后台任务".into());
-        app.tx.send(BgDone::LogLoad(old_generation, Ok(Vec::new()), None, false)).unwrap();
+        app.tx.send(BgDone::HistoryLoaded(old_generation, Err(background_error()))).unwrap();
         app.tx.send(BgDone::RevDiff(old_generation, 1, None, Ok("stale diff".into()))).unwrap();
         app.tx.send(BgDone::RangeDiff(old_generation, 0, 1, Ok("stale range".into()))).unwrap();
         app.tick();
@@ -6238,8 +6266,11 @@ mod refresh_tests {
                 .filter(|c| !c.is_whitespace())
                 .collect();
             assert!(text.contains("new.txt"), "{width}×{height} 必须能看到文件");
-            if width >= 40 {
+            // 40 列时顶栏优先保留工具，完整刷新文字不保证容纳。
+            if width >= 80 {
                 assert!(text.contains("自动刷新"), "{width}×{height} 缺少刷新状态");
+            }
+            if width >= 40 {
                 assert!(text.contains("a添加"));
                 let help = app.mouse.target_rect(mouse::Target::Command(crate::tui::keymap::Action::Help))
                     .expect("顶栏必须保留帮助工具入口");

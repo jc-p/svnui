@@ -47,6 +47,14 @@ pub struct AuthorLogPage {
     pub scanned: usize,
 }
 
+struct LogQuery<'a> {
+    limit: usize,
+    range: String,
+    search: Option<&'a str>,
+    verbose: bool,
+    cancel: Option<&'a CancelToken>,
+}
+
 /// `status` 的查询选项。
 ///
 /// `Default` 必须手写：派生的默认值会把 `include_unversioned` 设成 false，
@@ -522,17 +530,13 @@ impl Svn {
         })
     }
 
-    /// `svn log`，可选服务端搜索。
-    ///
-    /// `search` 非空时加 `--search`（svn 1.8+，**在服务器端过滤**）。
-    /// 这一条很关键：默认只加载 100 条，靠翻页永远够不到更早的提交；
-    /// 而 `--search` 让服务器在**全部历史**里找，真正解决"找不到了"。
+    /// CLI 的 `svn log --search`：由 SVN 客户端匹配关键词，limit 限制
+    /// 检查的日志数量，不能当作匹配结果数量或全部历史搜索。
     ///
     /// 旧版本 svn 不认识 `--search`，会直接报错；
     /// 调用方负责探测版本并决定是否传入（见 `Svn::supports_log_search`）。
     ///
-    /// 另外 `-v` 只在**不搜索**时加：搜索结果通常很多，
-    /// 全量带 `-v` 会让服务端返回体积翻好几倍，拖慢首屏。
+    /// 只有不搜索时携带改动路径，保留原有 CLI 的输出契约。
     /// 需要改动文件时再按版本单独查（`log_rev(rev, true)`）。
     pub fn log_search(
         &self,
@@ -540,24 +544,87 @@ impl Svn {
         paths: &[PathBuf],
         search: Option<&str>,
     ) -> Result<Vec<LogEntry>> {
+        let verbose = search.filter(|s| !s.trim().is_empty()).is_none();
+        self.log_page_inner(paths, LogQuery { limit, range: "HEAD:0".into(), search, verbose, cancel: None })
+    }
+
+    /// TUI 摘要分页不携带改动路径；before 为排他的修订号游标。
+    /// 普通 CLI 的 log/log_search 保留原来的 verbose 契约。
+    pub fn log_summary_page(
+        &self,
+        limit: usize,
+        paths: &[PathBuf],
+        search: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<Vec<LogEntry>> {
+        if before.is_some_and(|rev| rev <= 1) {
+            return Ok(Vec::new());
+        }
+        let range = before.map_or_else(|| "HEAD:0".into(), |rev| format!("{}:0", rev - 1));
+        self.log_page_inner(paths, LogQuery { limit, range, search, verbose: false, cancel: None })
+    }
+
+    /// 不使用 --search：始终返回实际检查过的一批摘要，由历史层匹配并推进游标。
+    pub(crate) fn log_summary_range(
+        &self,
+        limit: usize,
+        paths: &[PathBuf],
+        before: Option<u64>,
+        after: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<LogEntry>> {
+        if before.is_some_and(|rev| rev <= 1) || after == Some(u64::MAX) {
+            return Ok(Vec::new());
+        }
+        let range = match (before, after) {
+            (Some(rev), _) => format!("{}:0", rev - 1),
+            // 包含边界再移除：没有新提交时 HEAD 可能正好等于 rev，
+            // 直接使用 rev+1 会查询尚不存在的版本并报错。
+            (_, Some(rev)) => format!("HEAD:{rev}"),
+            _ => "HEAD:0".into(),
+        };
+        let mut entries = self.log_page_inner(paths, LogQuery { limit, range, search: None, verbose: false, cancel: Some(cancel) })?;
+        if before.is_none() {
+            if let Some(after) = after { entries.retain(|entry| entry.revision > after); }
+        }
+        Ok(entries)
+    }
+
+    fn log_page_inner(
+        &self,
+        paths: &[PathBuf],
+        query: LogQuery<'_>,
+    ) -> Result<Vec<LogEntry>> {
         let owned = self.history_targets(paths)?;
-        let lim = limit.to_string();
+        let lim = query.limit.to_string();
         // 必须显式给 `-r`：不写时 svn 从「工作副本 revision」往回列，
         // 而刚提交过的工作副本是混合 revision（提交过的文件是新号、
         // 其余还是旧号），svn 取**最小的那个**当起点 —— 刚提交的条目
         // 就不在列表里，表现是"提交完了看历史还是旧的"。
-        let mut args: Vec<&str> = vec!["log", "--xml", "-r", "HEAD:0", "-l", &lim];
-        if let Some(kw) = search.filter(|s| !s.trim().is_empty()) {
+        let mut args: Vec<&str> = vec!["log", "--xml", "-r", &query.range, "-l", &lim];
+        if let Some(kw) = query.search.filter(|s| !s.trim().is_empty()) {
             args.push("--search");
             args.push(kw);
-        } else {
+        } else if query.verbose {
             args.push("-v");
         }
         for p in &owned {
             args.push(p.as_str());
         }
-        let out = run(&self.exe, &args, &self.root, &self.opts(true))?;
+        let out = match query.cancel {
+            Some(cancel) => super::command::run_cancellable(&self.exe, &args, &self.root, &self.opts(true), cancel)?,
+            None => run(&self.exe, &args, &self.root, &self.opts(true))?,
+        };
         super::parser::parse_log_xml(&out.stdout)
+    }
+
+    /// 本地工作副本 info 同时识别 switched 路径；缓存不能仅靠磁盘路径复用。
+    pub(crate) fn history_info(&self, paths: &[PathBuf], cancel: &CancelToken) -> Result<RepoInfo> {
+        let owned = self.history_targets(paths)?;
+        let mut args = vec!["info", "--xml"];
+        args.extend(owned.iter().map(String::as_str));
+        let out = super::command::run_cancellable(&self.exe, &args, &self.root, &self.opts(false), cancel)?;
+        super::parser::parse_info_xml(&out.stdout, &self.root.to_string_lossy())
     }
 
     /// 是否支持 `svn log --search`（1.8+）。
@@ -573,6 +640,23 @@ impl Svn {
     /// `-r N` 显示该版本的日志条目。svn 没有 git 那种 cherry-pick 语义，
     /// 用 `-r` 更接近用户按版本号查日志的预期。
     pub fn log_rev(&self, rev: &str, verbose: bool) -> Result<Vec<LogEntry>> {
+        self.log_rev_inner(rev, verbose, None)
+    }
+
+    pub(crate) fn log_rev_cancellable(
+        &self,
+        rev: u64,
+        cancel: &CancelToken,
+    ) -> Result<Vec<LogEntry>> {
+        self.log_rev_inner(&rev.to_string(), true, Some(cancel))
+    }
+
+    fn log_rev_inner(
+        &self,
+        rev: &str,
+        verbose: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<LogEntry>> {
         let mut args: Vec<String> = vec!["log".into(), "--xml".into()];
         // ⚠️ --xml 必须加：下面用 parse_log_xml 解析。
         //    不加的话 svn 输出纯文本（------ 分隔线那种），
@@ -584,7 +668,12 @@ impl Svn {
         args.push("-r".into());
         args.push(rev.to_string());
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let out = run(&self.exe, &refs, &self.root, &self.opts(false))?;
+        let out = match cancel {
+            Some(cancel) => super::command::run_cancellable(
+                &self.exe, &refs, &self.root, &self.opts(false), cancel,
+            )?,
+            None => run(&self.exe, &refs, &self.root, &self.opts(false))?,
+        };
         super::parser::parse_log_xml(&out.stdout)
     }
 

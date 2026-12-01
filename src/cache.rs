@@ -392,7 +392,7 @@ fn head_root(head: &str) -> Option<String> {
     Some(value.to_string())
 }
 
-fn hash_path(root: &Path) -> String {
+pub(crate) fn hash_path(root: &Path) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in root.to_string_lossy().as_bytes() {
         h ^= *b as u64;
@@ -401,7 +401,7 @@ fn hash_path(root: &Path) -> String {
     format!("{h:016x}")
 }
 
-fn cache_dir() -> Option<PathBuf> {
+pub(crate) fn cache_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("SVNR_CACHE_DIR") {
         return Some(PathBuf::from(d));
     }

@@ -58,6 +58,18 @@ fn file_and_directory_history_keep_search_pagination_and_diff_scoped() {
             .collect::<Vec<_>>()
     };
     assert_eq!(revisions(&[], 50, None), vec![4, 3, 2, 1]);
+    // TUI 摘要不下载路径；CLI 的完整历史仍带路径。
+    assert!(!svn.log(1, &[]).unwrap()[0].paths.is_empty());
+    let first_page = svn.log_summary_page(2, &[], None, None).unwrap();
+    assert_eq!(first_page.iter().map(|entry| entry.revision).collect::<Vec<_>>(), vec![4, 3]);
+    assert!(first_page.iter().all(|entry| entry.paths.is_empty()));
+    let next_page = svn.log_summary_page(2, &[], None, Some(3)).unwrap();
+    assert_eq!(next_page.iter().map(|entry| entry.revision).collect::<Vec<_>>(), vec![2, 1]);
+    assert!(svn.log_summary_page(2, &[], None, Some(1)).unwrap().is_empty());
+    assert!(svn.log_summary_page(2, &[], None, Some(0)).unwrap().is_empty());
+    let scoped = svn.log_summary_page(1, std::slice::from_ref(&file), Some("MATCH"), Some(2)).unwrap();
+    assert_eq!(scoped[0].revision, 1);
+    assert!(scoped[0].paths.is_empty());
     assert_eq!(revisions(std::slice::from_ref(&file), 1, None), vec![2]);
     assert_eq!(revisions(std::slice::from_ref(&file), 50, None), vec![2, 1]);
     assert_eq!(

@@ -195,8 +195,9 @@ mod tests {
     }
 
     fn shortcut(app: &mut App, ch: char) {
-        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)).unwrap();
-        key(app, KeyCode::Char(ch));
+        // 当前内置键位为 Ctrl+B/T/E；Ctrl+X 双键前缀已在 1.0.5 移除。
+        let ch = if ch == 'm' { 'e' } else { ch };
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)).unwrap();
     }
 
     fn submit(app: &mut App) {

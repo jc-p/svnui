@@ -265,13 +265,21 @@ impl Default for PreviewConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LogConfig {
-    /// 首次加载多少条日志。`svn log` 是联网操作，多了要等服务器。
+    /// 普通浏览每批多少条日志；搜索每批至少检查 100 条摘要。
     pub page_size: usize,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { page_size: 100 }
+        Self { page_size: 50 }
+    }
+}
+
+impl LogConfig {
+    /// 浏览优先缩短等待；搜索放宽批量大小，不代表已检查全部历史。
+    pub(crate) fn page_limit(&self, searching: bool) -> usize {
+        let limit = if searching { self.page_size.max(100) } else { self.page_size };
+        limit.clamp(10, 2000)
     }
 }
 
@@ -397,8 +405,8 @@ pager = "auto"
 
 # ── 日志 ─────────────────────────────────────────────
 [log]
-# 首次加载多少条。svn log 是联网操作，多了要等服务器。
-page_size = 100
+# 普通浏览每批 50 条；搜索每批至少检查 100 条，N 可继续更早。
+page_size = 50
 
 # ── 项目登记 ─────────────────────────────────────────
 # 可以重复多段，也可以一段都不写 —— 打开过的仓库会被自动记住。
@@ -556,8 +564,24 @@ mod tests {
             c.ui.mouse,
             "新界面默认支持鼠标，显式 false 仍可恢复终端拖选"
         );
-        assert_eq!(c.log.page_size, 100);
+        assert_eq!(c.log.page_size, 50);
         assert_eq!(c.ui.theme, "catppuccin");
+    }
+
+    #[test]
+    fn 历史浏览默认五十条且仅搜索放宽上限() {
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.log.page_limit(false), 50);
+        assert_eq!(default.log.page_limit(true), 100);
+        let template: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert_eq!(template.log.page_limit(false), 50);
+        let old: Config = toml::from_str("[log]\npage_size = 100\n").unwrap();
+        assert_eq!(old.log.page_limit(false), 100, "显式配置继续生效");
+        for (page_size, browse, search) in [(0, 10, 100), (30, 30, 100), (200, 200, 200), (usize::MAX, 2000, 2000)] {
+            let log = LogConfig { page_size };
+            assert_eq!(log.page_limit(false), browse);
+            assert_eq!(log.page_limit(true), search);
+        }
     }
 
     #[test]

@@ -123,7 +123,7 @@ impl App {
                     panel.set_filter(None);
                     panel.set_server_search(None);
                 }
-                // 服务器结果只是一个子集。清空后走原来的无关键词查询，保持路径范围并淘汰迟到结果。
+                // 已匹配结果只是摘要的子集。清空后恢复缓存范围并淘汰迟到结果。
                 if reload {
                     self.spawn_log_load(None, self.log_page(), false);
                 }
@@ -181,11 +181,11 @@ mod tests {
     }
     fn settle(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(8);
-        while app.is_busy() && Instant::now() < deadline {
+        while (app.is_busy() || app.log_read_pending) && Instant::now() < deadline {
             app.tick();
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(!app.is_busy());
+        assert!(!app.is_busy() && !app.log_read_pending);
     }
 
     #[test]
@@ -329,12 +329,7 @@ mod tests {
         );
         assert!(app.log_generation != generation);
         app.tx
-            .send(BgDone::LogLoad(
-                generation,
-                Ok(vec![stale]),
-                Some("stale".into()),
-                false,
-            ))
+            .send(BgDone::HistoryLoaded(generation, Err(background_error())))
             .unwrap();
         settle(&mut app);
         assert_eq!(app.log_path, Some(path));

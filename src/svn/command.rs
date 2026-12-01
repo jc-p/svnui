@@ -78,6 +78,17 @@ pub fn run(exe: &Path, args: &[&str], cwd: &Path, opts: &RunOpts) -> Result<RawO
     execute(exe, args, cwd, opts, None, false, None, None).map(|r| r.output)
 }
 
+/// 历史详情允许取消过时请求，但 XML 仍须完整，不能走允许截断的预览入口。
+pub(crate) fn run_cancellable(
+    exe: &Path,
+    args: &[&str],
+    cwd: &Path,
+    opts: &RunOpts,
+    cancel: &CancelToken,
+) -> Result<RawOutput> {
+    execute(exe, args, cwd, opts, None, false, Some(cancel), None).map(|r| r.output)
+}
+
 /// 只读预览入口：允许正文截断，支持取消；普通 CLI diff 仍要求完整输出。
 pub fn run_preview(
     exe: &Path,
@@ -690,6 +701,47 @@ fn map_spawn_err(e: io::Error) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_xml_keeps_complete_output_beyond_preview_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RunOpts { global: Vec::new(), ..RunOpts::default() };
+        let output = run_cancellable(
+            Path::new("/bin/sh"),
+            &["-c", "printf '<log>'; head -c 3145728 /dev/zero | tr '\\000' 'x'; printf '</log>'"],
+            dir.path(), &opts, &CancelToken::default(),
+        ).unwrap();
+        assert!(output.stdout.len() > MAX_PREVIEW_BYTES);
+        assert!(output.stdout.starts_with("<log>"));
+        assert!(output.stdout.ends_with("</log>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_complete_xml_reaps_the_running_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_owned();
+        let cancel = CancelToken::default();
+        let worker_cancel = cancel.clone();
+        let worker = std::thread::spawn(move || {
+            run_cancellable(
+                Path::new("/bin/sh"), &["-c", "echo $$ > child.pid; exec sleep 30"],
+                &cwd, &RunOpts { global: Vec::new(), ..RunOpts::default() }, &worker_cancel,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dir.path().join("child.pid").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // 无论启动是否成功，都先取消并回收测试持有的任务，不能遗留子进程。
+        cancel.cancel();
+        assert!(matches!(worker.join().unwrap(), Err(Error::Cancelled)));
+        let pid = std::fs::read_to_string(dir.path().join("child.pid")).unwrap();
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success();
+        assert!(!alive);
+    }
 
     #[test]
     fn capture_exact_limit_and_utf8_boundary() {
