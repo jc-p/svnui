@@ -644,7 +644,7 @@ impl HelpPanel {
     }
 
     pub(crate) fn popup_area(area: Rect) -> Rect {
-        let mut popup = theme::centered(area, 86, 84, 30, 8);
+        let mut popup = crate::tui::dialog::Size::Browser.area(area);
         for (origin, size, limit) in [
             (&mut popup.x, &mut popup.width, 112),
             (&mut popup.y, &mut popup.height, 28),
@@ -703,11 +703,9 @@ impl HelpPanel {
         } else {
             " ↑↓ 选择 · Enter 阅读 · Ctrl+U 清空 · Esc 关闭 "
         };
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(" 命令与帮助 ")
-            .title_bottom(footer)
-            .border_style(theme::Theme::border_active());
+        let block = crate::tui::dialog::Dialog::new("命令与帮助")
+            .block(area)
+            .title_bottom(footer);
         let inner = block.inner(area);
         f.render_widget(block, area);
         self.search_area = Rect::default();

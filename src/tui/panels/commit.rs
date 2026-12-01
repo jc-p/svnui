@@ -338,9 +338,7 @@ impl CommitPanel {
                     .style(theme::Theme::caution())
                     .wrap(ratatui::widgets::Wrap { trim: false })
                     .block(
-                        theme::block()
-                            .borders(Borders::ALL)
-                            .title(format!(" {} 提交 ", icons::COMMIT)),
+                        crate::tui::dialog::Dialog::new(format!("{} 提交", icons::COMMIT)).block(pop),
                     ),
                 pop,
             );
@@ -348,13 +346,9 @@ impl CommitPanel {
         }
 
         let n = self.files.len();
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(Span::styled(
-                format!(" {} 提交（{} 个文件） ", icons::COMMIT, n),
-                theme::Theme::title(),
-            )))
-            .border_style(theme::Theme::border_active());
+        let block = crate::tui::dialog::Dialog::new(format!("{} 提交", icons::COMMIT))
+            .metadata(format!("{n} 个文件"))
+            .block(pop);
 
         let inner = block.inner(pop);
         f.render_widget(block, pop);
@@ -502,7 +496,7 @@ fn editor_rect(area: Rect) -> Rect {
             area.height.saturating_sub(3),
         )
     } else {
-        theme::centered(area, 64, 86, 60, 12)
+        crate::tui::dialog::Size::Form { min_height: 12 }.area(area)
     }
 }
 

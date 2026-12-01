@@ -451,10 +451,7 @@ pub struct Theme;
 
 /// 统一弹层关闭控件；只绘制和返回命中矩形，取消语义由宿主决定。
 pub(crate) fn close_button(f: &mut Frame, area: Rect) -> Option<Rect> {
-    if area.width < 8 || area.height < 3 {
-        return None;
-    }
-    let close = Rect::new(area.right() - 5, area.y, 3, 1);
+    let close = super::dialog::close_area(area)?;
     f.render_widget(Paragraph::new(" × ").style(Theme::keycap()), close);
     Some(close)
 }

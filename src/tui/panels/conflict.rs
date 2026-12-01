@@ -289,25 +289,20 @@ impl ConflictPanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect, root: &std::path::Path) {
-        let pop = theme::centered(area, 85, 85, 40, 10);
+        let pop = crate::tui::dialog::Size::Browser.area(area);
         self.mouse_area = Some(pop);
         theme::clear_popup(f, pop);
 
         let n = self.files.len();
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(Span::styled(
-                format!(" {} 解决冲突（{} 个） ", icons::WARNING, n),
-                theme::Theme::danger_bold(),
-            )))
+        let block = crate::tui::dialog::Dialog::new(format!("{} 解决冲突", icons::WARNING))
+            .accent(theme::Theme::danger_bold())
+            .metadata(format!("{n} 个"))
+            .block(pop)
             // 返回入口独占外层底边，避免被窄阅读栏的操作提示截掉。
             .title_bottom(
                 Line::from(Span::styled(" Esc 返回 ", theme::Theme::dim()))
                     .alignment(Alignment::Right),
-            )
-            // 边框只上色不加粗：加粗会把整圈圆角线糊成一坨，
-            // 危险感由标题的加粗红字承担就够了。
-            .border_style(theme::Theme::danger());
+            );
 
         let inner = block.inner(pop);
         f.render_widget(block, pop);

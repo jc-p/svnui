@@ -516,9 +516,16 @@ impl PreviewPanel {
             theme::clear(f, area);
         }
 
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(format!(" {} {} （Esc 返回）", self.kind.icon(), self.title))
+        let name = match self.kind {
+            Kind::Diff => "差异对比",
+            Kind::File => "文件预览",
+            Kind::Notice => "通知",
+            Kind::Image => "图片预览",
+            Kind::Blame => "逐行追溯",
+        };
+        let block = crate::tui::dialog::Dialog::new(format!("{} {name}", self.kind.icon()))
+            .context(&self.title)
+            .block(area)
             .title_bottom(if self.reader.is_searching() {
                 Line::from("")
             } else if self.image.is_some() {
@@ -538,8 +545,7 @@ impl PreviewPanel {
                     bindings.label_in("navigation.right", context)
                 ))
                 .alignment(Alignment::Right)
-            })
-            .border_style(theme::Theme::border_active());
+            });
 
         self.paint(f, area, block, bindings, context);
     }

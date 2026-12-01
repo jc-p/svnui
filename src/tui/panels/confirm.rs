@@ -16,7 +16,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{List, ListItem, Paragraph, Wrap},
     Frame,
 };
 
@@ -451,28 +451,22 @@ impl ConfirmPanel {
         let workflow = matches!(self.action, ConfirmAction::Workflow(_));
         let detailed = adding || reverting || workflow;
         let pop = if detailed {
-            theme::centered(area, 90, 90, 30, 8)
+            crate::tui::dialog::Size::Browser.area(area)
         } else {
-            theme::centered(area, 70, 80, 30, 8)
+            let height = self.items.len()
+                .saturating_add(self.toggles.len() + 7)
+                .clamp(8, 18) as u16;
+            crate::tui::dialog::Size::Compact { width: 72, height }.area(area)
         };
         theme::clear_popup(f, pop);
         self.mouse_area = Some(pop);
 
         let accent = self.accent();
         // 危险级写进标题：`svn rm` 关掉「保留本地文件」时这里从「中危」变「高危·不可撤销」。
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(vec![
-                Span::styled(
-                    format!(" {} {} ", icons::WARNING, self.title),
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("[{}] ", self.danger().label()),
-                    Style::default().fg(accent),
-                ),
-            ]))
-            .border_style(Style::default().fg(accent));
+        let block = crate::tui::dialog::Dialog::new(format!("{} {}", icons::WARNING, self.title))
+            .accent(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+            .badge(self.danger().label(), Style::default().fg(accent))
+            .block(pop);
 
         let inner = block.inner(pop);
         f.render_widget(block, pop);

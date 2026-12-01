@@ -6,10 +6,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::sync::Arc;
 use ratatui::{
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     text::{Line, Span},
     widgets::{
-        Borders, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+        List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
     },
     Frame,
 };
@@ -720,10 +720,16 @@ impl LogPanel {
                         format!(" 本次提交的全部改动文件（{}）", paths.len()),
                         theme::Theme::props(),
                     )));
+                    let directory = common_directory(paths);
+                    if !directory.is_empty() {
+                        lines.push(Line::from(Span::styled(
+                            format!(" 公共目录  {directory}"),
+                            theme::Theme::dim(),
+                        )));
+                    }
+                    // 展示可省略公共目录，游标仍按原始 paths 下标打开完整路径。
                     self.detail_paths_start = Some(lines.len());
-                    lines.extend(paths.iter().map(|path| {
-                        colorize_path(&format!(" {} {}", path.action, path.path))
-                    }));
+                    lines.extend(paths.iter().map(|path| colorize_path(path, directory)));
                 }
                 Some(_) => lines.push(Line::from(Span::styled(
                     " 该版本没有文件改动记录",
@@ -835,38 +841,19 @@ impl LogPanel {
                 .unwrap_or("未绑定")
                 .to_string()
         };
+        let scope = self.path.as_deref().unwrap_or("整个工作副本");
+        let context = self.coverage.as_ref().map_or_else(|| scope.to_owned(), |coverage| format!("{scope} · {coverage}"));
+        let mut dialog = crate::tui::dialog::Dialog::new("提交历史").context(context);
+        if let Some(rev) = self.mark {
+            dialog = dialog.badge(format!("基准 r{rev}"), theme::Theme::caution());
+        }
+        let block = dialog.block(area);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
         let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(0),
-                Constraint::Length(1),
-            ])
-            .split(area);
-
-        let scope = self.path.as_deref().unwrap_or("整个工作副本");
-        let scope = format!(" {scope}{}", self.coverage.as_ref().map(|coverage| format!(" · {coverage}")).unwrap_or_default());
-        let mark = self
-            .mark
-            .map(|rev| format!(" · 基准 r{rev} · {} 对比 ", label("history.compare")))
-            .unwrap_or_default();
-        // 外层鼠标关闭按钮位于第一行右侧，长范围/搜索词不能占用其位置。
-        let header = Rect {
-            width: rows[0].width.saturating_sub(if area.width >= 8 && area.height >= 3 { 5 } else { 0 }),
-            ..rows[0]
-        };
-        let mark_width = theme::display_width(&mark);
-        let scope_width = (header.width as usize).saturating_sub(mark_width);
-        f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(theme::fit(&scope, scope_width), theme::Theme::dim()),
-                Span::styled(
-                    theme::fit(&mark, header.width as usize),
-                    theme::Theme::caution(),
-                ),
-            ])),
-            header,
-        );
+            .constraints([Constraint::Min(0), Constraint::Length(1)])
+            .split(inner);
 
         let query = editing
             .or(self.filter.as_deref())
@@ -900,7 +887,7 @@ impl LogPanel {
                 hint: &hint,
                 editing: editing.is_some(),
             }
-            .render_with_button(f, rows[1], Some(SearchButton {
+            .render_with_button(f, rows[0], Some(SearchButton {
                 icon: icons::CALENDAR,
                 active: self.dates_active,
             }));
@@ -909,7 +896,7 @@ impl LogPanel {
         };
 
         // 详情与路径继续共用同一条阅读游标；窄屏用原有 Tab 在两栏间切换。
-        let single_pane = area.width < 72;
+        let single_pane = inner.width < 72;
         let cols = if single_pane {
             if self.detail_focused {
                 [Rect::default(), content]
@@ -924,9 +911,13 @@ impl LogPanel {
             };
             let split = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(left_width), Constraint::Min(0)])
+                .constraints([
+                    Constraint::Length(left_width),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
                 .split(content);
-            [split[0], split[1]]
+            [split[0], split[2]]
         };
         self.mouse_columns = cols;
         self.timeline_row_height = if !single_pane && area.width >= 100 && content.height >= 12 {
@@ -935,26 +926,10 @@ impl LogPanel {
             1
         };
 
-        let mut list_block = theme::block()
-            .borders(Borders::ALL)
-            .title(theme::focus_title(
-                format!("{} 提交历史", icons::HISTORY),
-                !self.detail_focused,
-            ))
-            .border_style(if self.detail_focused {
-                theme::Theme::border()
-            } else {
-                theme::Theme::border_active()
-            });
-        if cols[0].width >= 28 {
-            list_block = list_block.title_top(
-                Line::from(Span::styled(
-                    format!(" {} 条 ", self.visible.len()),
-                    theme::Theme::dim(),
-                ))
-                .alignment(Alignment::Right),
-            );
-        }
+        let list_block = crate::tui::dialog::Dialog::new(format!("{} 版本", icons::HISTORY))
+            .pane(!self.detail_focused)
+            .metadata(format!("{} 条", self.visible.len()))
+            .block(cols[0]);
         let list_inner = list_block.inner(cols[0]);
         // 每个节点等高，只构造视口中的条目；全局偏移仍用于鼠标命中与滚动条。
         let capacity = (list_inner.height as usize / self.timeline_row_height).max(1);
@@ -997,15 +972,9 @@ impl LogPanel {
             self.capture_scroll_rail(f, ScrollBar::Timeline, rail, self.visible.len().saturating_sub(capacity), self.state.offset());
         }
 
-        let title = " 提交详情 ";
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(theme::focus_title(title, self.detail_focused))
-            .border_style(if self.detail_focused {
-                theme::Theme::border_active()
-            } else {
-                theme::Theme::border()
-            });
+        let block = crate::tui::dialog::Dialog::new("提交详情")
+            .pane(self.detail_focused)
+            .block(cols[1]);
         let inner = block.inner(cols[1]);
         f.render_widget(block, cols[1]);
         if self.visible.is_empty() {
@@ -1069,9 +1038,18 @@ impl LogPanel {
         };
         let hints = [full, compact, minimal]
             .into_iter()
-            .find(|hint| theme::display_width(hint) <= rows[2].width as usize)
+            .find(|hint| theme::display_width(hint) <= rows[1].width as usize)
             .unwrap_or_default();
-        f.render_widget(Paragraph::new(hints).style(theme::Theme::dim()), rows[2]);
+        let mut spans = vec![Span::raw(" ")];
+        for (index, hint) in hints.trim().split(['|', '·']).enumerate() {
+            if index > 0 {
+                spans.push(Span::styled(" · ", theme::Theme::dim()));
+            }
+            let (key, description) = hint.trim().split_once(' ').unwrap_or((hint.trim(), ""));
+            spans.push(Span::styled(key.to_owned(), theme::Theme::hotkey()));
+            spans.push(Span::styled(format!(" {description}"), theme::Theme::dim()));
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), rows[1]);
     }
 
     /// 可见节点只使用已有元数据；选中背景与基准标记表达不同状态。
@@ -1240,17 +1218,46 @@ fn visible_line(line: &Line<'_>, offset: usize, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `-v` 输出形如 `   M /trunk/src/a.txt`，按动作字母着色。
-fn colorize_path(l: &str) -> Line<'static> {
-    let t = l.trim_start();
-    let style = match t.chars().next() {
-        Some('A') => theme::Theme::added(),
-        Some('D') => theme::Theme::deleted(),
-        Some('M') => theme::Theme::modified(),
-        Some('R') => theme::Theme::structural(),
+/// 只折叠较长的目录前缀，按 `/` 边界比较，避免把相似文件名误认为目录。
+fn common_directory(paths: &[LogPath]) -> &str {
+    let Some(first) = paths.first().filter(|_| paths.len() > 1) else {
+        return "";
+    };
+    let first = first.path.as_str();
+    let mut end = first.rfind('/').map_or(0, |index| index + 1);
+    for path in &paths[1..] {
+        while end > 0 && !path.path.as_str().starts_with(&first[..end]) {
+            end = first[..end - 1].rfind('/').map_or(0, |index| index + 1);
+        }
+    }
+    let directory = &first[..end];
+    if theme::display_width(directory) >= 24 {
+        directory
+    } else {
+        ""
+    }
+}
+
+/// 状态色只标记动作，目录弱化，文件名保持清晰，避免长路径整行抢占注意力。
+fn colorize_path(path: &LogPath, directory: &str) -> Line<'static> {
+    let style = match path.action {
+        'A' => theme::Theme::added(),
+        'D' => theme::Theme::deleted(),
+        'M' => theme::Theme::modified(),
+        'R' => theme::Theme::structural(),
         _ => theme::Theme::dim(),
     };
-    Line::from(Span::styled(l.to_string(), style))
+    let relative = path
+        .path
+        .as_str()
+        .strip_prefix(directory)
+        .unwrap_or(path.path.as_str());
+    let split = relative.rfind('/').map_or(0, |index| index + 1);
+    Line::from(vec![
+        Span::styled(format!(" {} ", path.action), style),
+        Span::styled(relative[..split].to_owned(), theme::Theme::dim()),
+        Span::styled(relative[split..].to_owned(), theme::Theme::body()),
+    ])
 }
 
 fn format_log_date(raw: &str) -> String {
@@ -1417,10 +1424,76 @@ mod tests {
         panel.set_detail(
             10,
             (0..155)
-                .map(|index| LogPath::new('M', format!("/trunk/{}尾部{index:03}.sql", "中文目录/".repeat(12))))
+                // 不同分组无法折叠长目录，继续覆盖横向滚动的原始回归场景。
+                .map(|index| {
+                    LogPath::new(
+                        'M',
+                        format!("/trunk/分组{}/{}尾部{index:03}.sql", index % 2, "中文目录/".repeat(12)),
+                    )
+                })
                 .collect(),
         );
         panel
+    }
+
+    #[test]
+    fn shared_directory_is_shown_once_without_changing_selected_svn_paths() {
+        let directory = "/trunk/doc/发行包/客户版本/安装脚本/";
+        let paths = vec![
+            LogPath::new('A', format!("{directory}新增.sql")),
+            LogPath::new('M', format!("{directory}修改.sql")),
+        ];
+        let mut panel = LogPanel::new(vec![entry(10)]);
+        panel.set_detail(10, paths.clone());
+        let buffer = draw(&mut panel, 120, 24);
+        let rendered = text(&buffer);
+        assert!(rendered.contains("公共目录"));
+        assert!(rendered.contains("A新增.sql"));
+        assert!(rendered.contains("M修改.sql"));
+        let lines = panel
+            .detail_lines
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(lines.matches(directory).count(), 1);
+        let columns = panel.mouse_columns();
+        assert_eq!(columns[1].x, columns[0].right() + 1);
+        panel.handle_reading_key(key(KeyCode::Tab));
+        assert_eq!(panel.selected_path().unwrap().path, paths[0].path);
+        panel.handle_reading_key(key(KeyCode::Down));
+        assert_eq!(panel.selected_path().unwrap().path, paths[1].path);
+    }
+
+    #[test]
+    fn shared_directory_requires_complete_segments_and_multiple_files() {
+        let prefix = "/trunk/很长的公共目录名称/";
+        assert_eq!(common_directory(&[]), "");
+        assert_eq!(
+            common_directory(&[LogPath::new('M', format!("{prefix}a.sql"))]),
+            ""
+        );
+        assert_eq!(
+            common_directory(&[
+                LogPath::new('M', format!("{prefix}相似文件a.sql")),
+                LogPath::new('M', format!("{prefix}相似文件b.sql")),
+            ]),
+            prefix
+        );
+        assert_eq!(
+            common_directory(&[
+                LogPath::new('M', format!("{prefix}a.sql")),
+                LogPath::new('D', "/branches/其他目录/b.sql"),
+            ]),
+            ""
+        );
+        assert_eq!(
+            common_directory(&[
+                LogPath::new('A', "/trunk/a.sql"),
+                LogPath::new('M', "/trunk/b.sql"),
+            ]),
+            ""
+        );
     }
 
     #[test]
@@ -1701,7 +1774,8 @@ mod tests {
         let path = "很长的查询目录/".repeat(30);
         panel.set_path(Some(path.clone()));
         let buffer = draw(&mut panel, 180, 24);
-        assert!((175..180).all(|x| buffer[(x, 0)].symbol() == " "));
+        assert!((175..179).all(|x| matches!(buffer[(x, 0)].symbol(), " " | "─")));
+        assert_eq!(buffer[(179, 0)].symbol(), "╮");
         assert_eq!(panel.path.as_deref(), Some(path.as_str()));
     }
 
@@ -1838,7 +1912,11 @@ mod tests {
     #[test]
     fn timeline_pointer_uses_nodes_after_scroll_and_ignores_unpainted_remainder() {
         let mut panel = LogPanel::new((71..=100).rev().map(entry).collect());
-        let buffer = draw(&mut panel, 180, 21);
+        let (height, buffer) = (21..27).find_map(|height| {
+            let buffer = draw(&mut panel, 180, height);
+            let inner = panel.mouse_columns()[0].inner(ratatui::layout::Margin::new(1, 1));
+            (panel.timeline_row_height == 2 && inner.height % 2 > 0).then_some((height, buffer))
+        }).expect("需要包含不完整节点尾行的窗口");
         let list = panel.mouse_columns()[0];
         let inner = list.inner(ratatui::layout::Margin::new(1, 1));
         assert_eq!(panel.timeline_row_height, 2);
@@ -1850,7 +1928,7 @@ mod tests {
 
         panel.state.select(Some(20));
         panel.on_selection_changed();
-        draw(&mut panel, 180, 21);
+        draw(&mut panel, 180, height);
         let offset = panel.state.offset();
         assert!(offset > 0);
         for line in 0..2 {
@@ -1867,7 +1945,7 @@ mod tests {
         assert!(!list.contains("r10"));
         assert!(list.contains("完整的提交说明"));
         assert!(list.contains("Tab详情") && list.contains("Esc返回"));
-        assert_eq!(panel.mouse_columns()[0].width, 60);
+        assert_eq!(panel.mouse_columns()[0].width, 58, "两侧各留一列外框");
         assert_eq!(panel.mouse_columns()[1], Rect::default());
         panel.handle_reading_key(key(KeyCode::Tab));
         draw(&mut panel, 60, 18);
@@ -1878,7 +1956,7 @@ mod tests {
             panel.detail_scroll,
             panel.detail_h_scroll,
         );
-        assert_eq!(panel.mouse_columns()[1].width, 60);
+        assert_eq!(panel.mouse_columns()[1].width, 58, "详情使用外框内的完整宽度");
         panel.handle_reading_key(key(KeyCode::Esc));
         draw(&mut panel, 60, 18);
         panel.handle_reading_key(key(KeyCode::Tab));

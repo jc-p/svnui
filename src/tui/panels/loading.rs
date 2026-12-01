@@ -26,11 +26,14 @@
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     text::{Line, Span},
-    widgets::{Borders, Paragraph},
+    widgets::{Paragraph, Wrap},
     Frame,
 };
 
-use crate::tui::theme;
+use crate::tui::{
+    dialog::{Dialog, Size},
+    theme,
+};
 
 /// spinner 的帧序列。
 ///
@@ -81,16 +84,27 @@ pub struct Loading<'a> {
     ms: u128,
     /// 补充信息，比如检出的"正在落盘第几项"。
     detail: Option<&'a str>,
+    context: Option<&'a str>,
     /// 是否显示计时。
     with_elapsed: bool,
 }
 
 impl<'a> Loading<'a> {
+    /// 等待状态只有少量文字，避免随终端尺寸扩张成空白大面板。
+    pub(crate) fn popup_area(area: Rect) -> Rect {
+        Size::Compact {
+            width: 72,
+            height: 9,
+        }
+        .area(area)
+    }
+
     pub fn new(label: &'a str, ms: u128) -> Self {
         Self {
             label,
             ms,
             detail: None,
+            context: None,
             with_elapsed: true,
         }
     }
@@ -98,6 +112,11 @@ impl<'a> Loading<'a> {
     /// 补一行细节（如 `1284 项 …A8/xxx.c`）。
     pub fn detail(mut self, d: Option<&'a str>) -> Self {
         self.detail = d;
+        self
+    }
+
+    pub(crate) fn context(mut self, context: &'a str) -> Self {
+        self.context = Some(context);
         self
     }
     /// 拼成一行，给顶栏这类条状区域。
@@ -137,34 +156,51 @@ impl<'a> Loading<'a> {
     /// 给"整屏只剩等待"的场景（比如还没有工作副本、正在拉大仓库）。
     /// `Clear` 不在这里画 —— 调用方才知道底下盖着什么。
     pub fn render(&self, f: &mut Frame, area: Rect) {
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(Span::styled(
-                format!(" {} ", self.label),
-                theme::Theme::title(),
-            )))
-            .border_style(theme::Theme::border_active());
+        let mut dialog = Dialog::new(self.label);
+        if let Some(context) = self.context {
+            dialog = dialog.context(context);
+        }
+        let block = dialog.block(area);
 
         let inner = block.inner(area);
         f.render_widget(block, area);
 
-        // 三行：动画 / 细节 / 提示。细节可能没有，就留空。
+        let detail = self
+            .detail
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or("正在处理，请稍候");
+        let hint = "进行中，请稍候（Esc 不会中断已启动的操作）";
+        let width = usize::from(inner.width.max(1));
+        let detail_height = theme::display_width(detail).div_ceil(width).min(2) as u16;
+        let hint_height = theme::display_width(hint).div_ceil(width).min(2) as u16;
+        let height = (3 + detail_height + hint_height).min(inner.height);
+        let body = Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(height) / 2,
+            inner.width,
+            height,
+        );
+        // 内容整体居中；状态、说明和辅助提示之间各留一行。
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Length(1),
-                Constraint::Min(0),
+                Constraint::Length(detail_height),
+                Constraint::Length(1),
+                Constraint::Length(hint_height),
             ])
-            .split(inner);
+            .split(body);
 
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(format!(" {} ", frame(self.ms)), theme::Theme::props()),
-                Span::styled(slide(self.ms), theme::Theme::props()),
+                Span::styled(
+                    format!(" {}  处理中", frame(self.ms)),
+                    theme::Theme::props(),
+                ),
                 Span::styled(
                     if self.with_elapsed {
-                        format!("  {:.1}s", self.ms as f64 / 1000.0)
+                        format!("  ·  已耗时 {:.1}s", self.ms as f64 / 1000.0)
                     } else {
                         String::new()
                     },
@@ -175,20 +211,74 @@ impl<'a> Loading<'a> {
             rows[0],
         );
 
-        let detail = self.detail.unwrap_or("");
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(detail, theme::Theme::text())))
+                .wrap(Wrap { trim: true })
                 .alignment(Alignment::Center),
-            rows[1],
+            rows[2],
         );
 
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " 进行中，请稍候（Esc 不会中断已启动的操作） ",
-                theme::Theme::dim(),
-            )))
-            .alignment(Alignment::Center),
-            rows[2],
+            Paragraph::new(Line::from(Span::styled(hint, theme::Theme::dim())))
+                .wrap(Wrap { trim: true })
+                .alignment(Alignment::Center),
+            rows[4],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn popup_stays_compact_and_centered_inside_offset_viewports() {
+        for (width, height) in [(0, 0), (1, 1), (30, 5), (64, 18), (160, 44)] {
+            let viewport = Rect::new(3, 2, width, height);
+            let popup = Loading::popup_area(viewport);
+            assert_eq!(popup.intersection(viewport), popup);
+            assert!(popup.width <= 72 && popup.height <= 9);
+            assert!(viewport.right() - popup.right() >= popup.x - viewport.x);
+            assert!(viewport.bottom() - popup.bottom() >= popup.y - viewport.y);
+        }
+    }
+
+    #[test]
+    fn loading_centers_content_and_keeps_timer_detail_and_escape_hint() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let frame = terminal
+            .draw(|frame| {
+                Loading::new("读取提交历史", 30_000)
+                    .detail(Some("正在向服务器取提交记录"))
+                    .render(frame, frame.area());
+            })
+            .unwrap();
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(text.contains("30.0s"));
+        assert!(text.contains("正在向服务器取提交记录"));
+        assert!(text.contains("Esc不会中断已启动的操作"));
+        assert!((6..14).any(|y| (1..79).any(|x| frame.buffer[(x, y)].symbol() == "处")));
+        assert!((1..5).all(|y| (1..79).all(|x| frame.buffer[(x, y)].symbol() == " ")));
+    }
+
+    #[test]
+    fn loading_renders_in_tiny_and_narrow_viewports() {
+        for (width, height) in [(0, 0), (1, 1), (12, 3), (30, 9)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    Loading::new("读取提交历史", 0)
+                        .detail(Some("正在向服务器取提交记录"))
+                        .render(frame, frame.area());
+                })
+                .unwrap();
+        }
     }
 }

@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     layout::{Margin, Rect},
     text::Line,
-    widgets::{Borders, Paragraph},
+    widgets::Paragraph,
     Frame,
 };
 
@@ -163,9 +163,9 @@ impl LogDatePanel {
             height,
         );
         theme::clear_popup(f, rect);
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(" 搜索提交日志 · 时间范围 ");
+        let block = crate::tui::dialog::Dialog::new("时间范围")
+            .context("搜索提交日志")
+            .block(rect);
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         let body = inner.inner(Margin::new(1, 0));

@@ -4,6 +4,7 @@
 //! 恢复终端状态（包括 panic）。
 
 pub mod app;
+mod dialog;
 mod icons;
 mod image_support;
 mod keymap;

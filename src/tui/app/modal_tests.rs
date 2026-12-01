@@ -108,6 +108,8 @@ fn modal_log_and_repo_preserve_main_context_at_multiple_sizes() {
         app.busy = Some("读取历史".into());
         let text = screen(&mut app, width, height);
         assert_base_visible(&text, app.mode, width, height);
+        let popup = app.mouse.dialog.unwrap();
+        assert!(popup.width <= 72 && popup.height <= 9, "历史加载框应保持紧凑");
         assert!(text
             .chars()
             .filter(|ch| !ch.is_whitespace())
@@ -410,7 +412,7 @@ fn modal_backdrop_preserves_text_without_dimming_the_current_dialog() {
     assert!(text.contains(HISTORY_MARK));
 
     let area = Rect::new(0, 0, 120, 30);
-    let dialog = theme::centered(area, 92, 88, 30, 8);
+    let dialog = crate::tui::dialog::Size::Browser.area(area);
     let mut expected_terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     let mut expected_panel = log_panel();
     let expected = expected_terminal
