@@ -7,6 +7,7 @@ use std::path::Path;
 
 pub(crate) const FOLDER: &str = "\u{f024b}"; // nf-md-folder
 pub(crate) const FILE: &str = "\u{f15b}"; // nf-fa-file
+pub(crate) const CALENDAR: &str = "\u{f073}"; // nf-fa-calendar
 pub(crate) const HISTORY: &str = "\u{f02da}"; // nf-md-history
 pub(crate) const REPOSITORY: &str = "\u{f0ccf}"; // nf-md-source_repository
 pub(crate) const PROJECTS: &str = "\u{f0253}"; // nf-md-folder_multiple

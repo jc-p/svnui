@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::{
     domain::{Error, LogEntry, Result},
     history_cache::{Archive, HistoryCache},
+    history_dates::DateRange,
     svn::{command::CancelToken, Svn},
 };
 
@@ -22,6 +23,7 @@ pub(super) struct Request {
     pub paths: Vec<std::path::PathBuf>,
     pub previous: Option<Arc<Archive>>,
     pub search: Option<String>,
+    pub dates: DateRange,
     pub batch_size: usize,
     pub view_limit: usize,
     pub append: bool,
@@ -37,7 +39,11 @@ impl Loaded {
         refreshing: bool,
         warning: Option<&str>,
     ) -> Self {
-        let selected = archive.select(request.search.as_deref(), request.view_limit);
+        let selected = archive.select_in(
+            request.search.as_deref(),
+            request.view_limit,
+            &request.dates,
+        );
         let entries = selected.entries;
         let matched = selected.total;
         let range = match (archive.newest(), archive.oldest()) {
@@ -45,11 +51,15 @@ impl Loaded {
             _ => "空范围".into(),
         };
         let extent = if archive.exhausted {
-            "已到该路径历史起点"
+            if request.dates.start.is_some() {
+                "已到所选日期范围起点"
+            } else {
+                "已到该路径历史起点"
+            }
         } else {
             "N 继续更早"
         };
-        let mut status = if request.search.is_some() {
+        let mut status = if request.search.is_some() || !request.dates.is_empty() {
             format!(
                 "已检查 {} 条 · {range} · 匹配 {matched} 条 · {extent}",
                 archive.entries.len()
@@ -89,10 +99,13 @@ pub(super) fn run(request: Request, mut cached: impl FnMut(Loaded)) -> Result<Lo
         .history_info(&request.paths, &request.cancel)
         .ok()
         .and_then(|info| {
-            request
-                .cache_dir
-                .as_ref()
-                .map(|dir| HistoryCache::in_dir(dir, &request.svn.root, scope, &info))
+            request.cache_dir.as_ref().map(|dir| {
+                if request.dates.is_empty() {
+                    HistoryCache::in_dir(dir, &request.svn.root, scope, &info)
+                } else {
+                    HistoryCache::for_dates(dir, &request.svn.root, scope, &info, &request.dates)
+                }
+            })
         });
     let mut warning = cache.is_none().then_some("本地缓存不可用");
     let previous = if request.force {
@@ -115,29 +128,37 @@ pub(super) fn run(request: Request, mut cached: impl FnMut(Loaded)) -> Result<Lo
     }
     let mut archive = previous.unwrap_or_default();
     let extend_older = request.append || request.search.is_some();
-    let enough_cached = if request.search.is_some() {
-        archive.has_matches(request.search.as_deref(), request.view_limit)
-    } else {
-        archive.entries.len() >= request.view_limit
-    };
+    let enough_cached = archive.has_matches_in(
+        request.search.as_deref(),
+        request.view_limit,
+        &request.dates,
+    );
     if extend_older && (archive.exhausted || enough_cached) {
         return Ok(Loaded::new(archive, &request, false, warning));
     }
+    let (upper, lower) = request.dates.revision_bounds();
     let entries = request.svn.log_summary_range(
         request.batch_size,
         &request.paths,
         if extend_older { archive.oldest() } else { None },
         if extend_older { None } else { archive.newest() },
+        Some((&upper, &lower)),
         &request.cancel,
     )?;
     check_cancel()?;
     // HEAD 未变化时复用原摘要，不复制全部正文，也不重写同一份磁盘缓存。
     let changed = !entries.is_empty() || extend_older || archive.entries.is_empty();
     if changed {
+        let reached_start = entries
+            .iter()
+            .any(|entry| request.dates.reached_start(&entry.date));
         if extend_older {
             Arc::make_mut(&mut archive).append(entries, request.batch_size);
         } else {
             Arc::make_mut(&mut archive).refresh(entries, request.batch_size);
+        }
+        if reached_start {
+            Arc::make_mut(&mut archive).exhausted = true;
         }
         if let Some(cache) = cache {
             if cache.store(&archive).is_err() {
@@ -212,6 +233,7 @@ mod tests {
             paths: Vec::new(),
             previous,
             search: search.map(str::to_owned),
+            dates: DateRange::default(),
             batch_size: 2,
             view_limit: 10,
             append,
@@ -219,6 +241,170 @@ mod tests {
             cancel: CancelToken::default(),
             cache_dir: Some(dir.join("cache")),
         }
+    }
+
+    fn dated_fixture() -> (tempfile::TempDir, Svn, DateRange) {
+        use time::{format_description::well_known::Rfc3339, Duration as TimeDuration};
+        let (dir, svn) = fixture();
+        let dates = DateRange::parse("2026-03-01", "2026-03-02").unwrap();
+        let (upper, lower) = dates.revision_bounds();
+        let instant = |bound: &str| {
+            OffsetDateTime::parse(bound.trim_matches(['{', '}']), &Rfc3339).unwrap()
+                + TimeDuration::microseconds(1)
+        };
+        use time::OffsetDateTime;
+        let start = instant(&lower);
+        let end = instant(&upper);
+        let stamps = [
+            start - TimeDuration::days(2),
+            start - TimeDuration::microseconds(1),
+            start,
+            start + TimeDuration::hours(12),
+            end - TimeDuration::microseconds(1),
+            end,
+        ];
+        for (revision, stamp) in stamps.into_iter().enumerate() {
+            let text = format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+                stamp.year(),
+                u8::from(stamp.month()),
+                stamp.day(),
+                stamp.hour(),
+                stamp.minute(),
+                stamp.second(),
+                stamp.microsecond()
+            );
+            let file = dir.path().join("date.txt");
+            std::fs::write(&file, text).unwrap();
+            let output = Command::new("svnadmin")
+                .args([
+                    "setrevprop",
+                    "repo",
+                    "-r",
+                    &revision.to_string(),
+                    "svn:date",
+                    "date.txt",
+                ])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        (dir, svn, dates)
+    }
+
+    #[test]
+    fn real_date_range_pages_include_both_days_without_crossing_the_lower_bound() {
+        let (dir, svn, dates) = dated_fixture();
+        let mut req = request(&svn, dir.path(), None, None, false);
+        req.dates = dates.clone();
+        let first = run(req, |_| {}).unwrap();
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| entry.revision)
+                .collect::<Vec<_>>(),
+            vec![4, 3]
+        );
+        assert!(!first.archive.exhausted);
+        let mut req = request(&svn, dir.path(), Some(first.archive), None, true);
+        req.dates = dates.clone();
+        let next = run(req, |_| {}).unwrap();
+        assert_eq!(
+            next.entries
+                .iter()
+                .map(|entry| entry.revision)
+                .collect::<Vec<_>>(),
+            vec![4, 3, 2]
+        );
+        assert_eq!(
+            next.archive.oldest(),
+            Some(1),
+            "保留下界锚点推进游标，但不能显示范围外提交"
+        );
+        assert!(next.archive.exhausted);
+        assert!(next.status.contains("已到所选日期范围起点"));
+        let mut req = request(&svn, dir.path(), Some(next.archive), Some("needle"), true);
+        req.dates = dates;
+        let done = run(req, |_| {}).unwrap();
+        assert!(
+            done.entries.is_empty(),
+            "r1 在日期范围之外，关键词也不能把它带回来"
+        );
+        assert!(done.archive.exhausted);
+    }
+
+    #[test]
+    fn real_date_only_search_supports_open_ends_empty_future_and_cached_refresh() {
+        let (dir, svn, _) = dated_fixture();
+        for (start, end, revisions) in [
+            ("", "2026-03-02", vec![4, 3, 2, 1]),
+            ("2026-03-01", "", vec![5, 4, 3, 2]),
+            ("2030-01-01", "", vec![]),
+            ("", "2000-01-01", vec![]),
+        ] {
+            let mut req = request(&svn, dir.path(), None, None, false);
+            req.dates = DateRange::parse(start, end).unwrap();
+            req.batch_size = 10;
+            let first = run(req, |_| {}).unwrap();
+            assert_eq!(
+                first
+                    .entries
+                    .iter()
+                    .map(|entry| entry.revision)
+                    .collect::<Vec<_>>(),
+                revisions,
+                "{start} {end}"
+            );
+            assert!(first.archive.exhausted);
+            let mut req = request(&svn, dir.path(), None, None, false);
+            req.dates = DateRange::parse(start, end).unwrap();
+            req.batch_size = 10;
+            let mut cached = false;
+            let refreshed = run(req, |_| cached = true).unwrap();
+            assert!(cached);
+            assert_eq!(
+                refreshed
+                    .entries
+                    .iter()
+                    .map(|entry| entry.revision)
+                    .collect::<Vec<_>>(),
+                revisions
+            );
+        }
+    }
+
+    #[test]
+    fn real_date_caches_are_isolated_from_unrestricted_history_and_from_other_dates() {
+        let (dir, svn, dates) = dated_fixture();
+        let all = run(request(&svn, dir.path(), None, None, false), |_| {}).unwrap();
+        assert_eq!(all.entries[0].revision, 5);
+        let mut req = request(&svn, dir.path(), None, Some("other"), false);
+        req.dates = dates;
+        req.batch_size = 10;
+        let bounded = run(req, |_| panic!("新日期范围不能命中不限日期缓存")).unwrap();
+        assert_eq!(
+            bounded
+                .entries
+                .iter()
+                .map(|entry| entry.revision)
+                .collect::<Vec<_>>(),
+            vec![4, 3, 2]
+        );
+        let mut req = request(&svn, dir.path(), None, None, false);
+        req.dates = DateRange::parse("2026-03-01", "2026-03-01").unwrap();
+        run(req, |_| panic!("不同日期不能共用范围缓存")).unwrap();
+        let mut old_cache = Vec::new();
+        run(request(&svn, dir.path(), None, None, false), |loaded| {
+            old_cache = loaded.entries.iter().map(|entry| entry.revision).collect();
+        })
+        .unwrap();
+        assert_eq!(old_cache, vec![5, 4], "清空日期后继续使用原缓存");
     }
 
     #[test]

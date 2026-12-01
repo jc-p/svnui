@@ -143,6 +143,8 @@ impl App {
         self.log_path = None;
         self.logpanel = None;
         self.log_archive = None;
+        self.log_dates = None;
+        self.log_period = crate::history_dates::DateRange::default();
         self.mode = Mode::Log;
         self.spawn_log_load(None, self.log_page(), false);
     }
@@ -160,6 +162,8 @@ impl App {
         self.log_path = Some(node.abs.clone());
         self.logpanel = None;
         self.log_archive = None;
+        self.log_dates = None;
+        self.log_period = crate::history_dates::DateRange::default();
         self.mode = Mode::Log;
         self.spawn_log_load(None, self.log_page(), false);
     }
@@ -188,12 +192,58 @@ impl App {
         self.logpanel = None;
         self.log_archive = None;
         self.log_path = None;
+        self.log_dates = None;
+        self.log_period = crate::history_dates::DateRange::default();
         self.log_error = None;
         if self.log_read_pending {
             self.busy = None;
             self.log_read_pending = false;
         }
         self.mode = Mode::Browse;
+    }
+
+    pub(super) fn open_log_dates(&mut self) {
+        if self.mode != Mode::Log { return; }
+        self.keymap.cancel_pending();
+        self.log_dates = Some(crate::tui::panels::log_dates::LogDatePanel::new(&self.log_period));
+        self.invalidate_mouse_layout();
+    }
+
+    pub(super) fn apply_log_date_action(&mut self, action: crate::tui::panels::log_dates::DateAction) {
+        use crate::tui::panels::log_dates::DateAction;
+        match action {
+            DateAction::Keep => {},
+            DateAction::Cancel => {
+                self.log_dates = None;
+                self.invalidate_mouse_layout();
+            }
+            DateAction::Apply(dates) => {
+                self.log_dates = None;
+                self.invalidate_mouse_layout();
+                if dates == self.log_period { return; }
+                let search = if self.searching == Some(super::SearchFor::Log) {
+                    // 从搜索框旁打开日期时，使用正在编辑的关键词组合查询。
+                    (!self.query.trim().is_empty()).then(|| self.query.clone())
+                } else {
+                    self.logpanel.as_ref().and_then(|panel| panel.server_search().or(panel.filter())).cloned()
+                };
+                self.searching = None;
+                self.log_period = dates;
+                self.log_archive = None;
+                self.log_view_limit = 0;
+                // 清空旧范围显示并启动新代次；旧线程的缓存/最终结果不能回填。
+                self.logpanel = Some(crate::tui::panels::log::LogPanel::new(Vec::new()));
+                let path = self.log_path.as_ref().map(|path| short_rel(&path.to_string_lossy(), &self.root));
+                if let Some(panel) = self.logpanel.as_mut() {
+                    panel.set_path(path);
+                    panel.set_dates(&self.log_period);
+                    panel.set_server_search(search.clone());
+                }
+                self.log_error = None;
+                let limit = if search.is_some() { self.log_search_page() } else { self.log_page() };
+                self.spawn_log_load(search, limit, false);
+            }
+        }
     }
 
     /// 查询词只匹配本地摘要；下一批游标始终来自未过滤的历史范围。
@@ -224,6 +274,7 @@ impl App {
             paths: self.log_paths(),
             previous: self.log_archive.clone(),
             search,
+            dates: self.log_period.clone(),
             batch_size: limit,
             view_limit,
             append,
@@ -262,6 +313,7 @@ impl App {
             .map(|path| short_rel(&path.to_string_lossy(), &self.root));
         if let Some(panel) = self.logpanel.as_mut() {
             panel.set_path(path);
+            panel.set_dates(&self.log_period);
             // 历史读取线程已经完成本地匹配，此处只记录查询词用于高亮与继续搜索。
             panel.set_server_search(loaded.search);
             if self.searching == Some(super::SearchFor::Log) {
@@ -358,6 +410,112 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn date_app() -> (tempfile::TempDir, App) {
+        let (dir, mut app) = super::super::refresh_tests::temporary_app();
+        app.refresh_watch = None;
+        app.mode = Mode::Log;
+        app.log_path = Some(app.root.join("a.txt"));
+        let mut panel = crate::tui::panels::log::LogPanel::new(vec![crate::domain::LogEntry {
+            revision: 1, author: "reader".into(), date: "2026-03-01T00:00:00Z".into(), msg: "init".into(), paths: Vec::new(),
+        }]);
+        panel.set_path(Some("a.txt".into()));
+        panel.set_server_search(Some("init".into()));
+        app.logpanel = Some(panel);
+        app.notice = None;
+        app.notice_panel = None;
+        (dir, app)
+    }
+
+    fn date_key(app: &mut App, code: crossterm::event::KeyCode) {
+        app.handle_key(crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)).unwrap();
+    }
+
+    #[test]
+    fn date_popup_cancels_draft_and_blocks_underlying_keys_and_paste() {
+        use crossterm::event::KeyCode;
+        let (_dir, mut app) = date_app();
+        let generation = app.log_generation;
+        date_key(&mut app, KeyCode::Char('t'));
+        assert!(app.log_dates.is_some());
+        app.handle_paste("2026-03-01".into());
+        date_key(&mut app, KeyCode::Char('N'));
+        date_key(&mut app, KeyCode::Char('/'));
+        assert_eq!(app.log_generation, generation);
+        assert!(app.searching.is_none());
+        date_key(&mut app, KeyCode::Esc);
+        assert!(app.log_dates.is_none());
+        assert!(app.log_period.is_empty());
+        assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("init"));
+        assert_eq!(app.mode, Mode::Log);
+    }
+
+    #[test]
+    fn date_button_preserves_a_keyword_draft_and_applies_it_with_dates() {
+        use crossterm::event::KeyCode;
+        let (_dir, mut app) = date_app();
+        app.edit_search(crate::tui::search_bar::SearchTarget::History).unwrap();
+        app.query = "draft keyword".into();
+        app.dispatch_action(crate::tui::keymap::Action::HistoryDates).unwrap();
+        assert_eq!(app.searching, Some(super::super::SearchFor::Log));
+        date_key(&mut app, KeyCode::Esc);
+        assert_eq!(app.query, "draft keyword");
+        assert_eq!(app.searching, Some(super::super::SearchFor::Log));
+        app.dispatch_action(crate::tui::keymap::Action::HistoryDates).unwrap();
+        app.handle_paste("2030-03-01".into());
+        date_key(&mut app, KeyCode::Tab);
+        app.handle_paste("2030-03-02".into());
+        date_key(&mut app, KeyCode::Enter);
+        assert!(app.searching.is_none());
+        assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("draft keyword"));
+        app.close_log();
+    }
+
+    #[test]
+    fn applying_dates_resets_cursor_preserves_scope_and_keyword_and_rejects_old_results() {
+        use crossterm::event::KeyCode;
+        let (_dir, mut app) = date_app();
+        let old_generation = app.log_generation;
+        let old_cancel = CancelToken::default();
+        app.log_cancel = Some(old_cancel.clone());
+        app.log_archive = Some(Arc::new(crate::history_cache::Archive::default()));
+        app.log_view_limit = 500;
+        date_key(&mut app, KeyCode::Char('t'));
+        app.handle_paste("2030-03-01".into());
+        date_key(&mut app, KeyCode::Tab);
+        app.handle_paste("2030-03-02".into());
+        date_key(&mut app, KeyCode::Enter);
+        assert!(app.log_dates.is_none());
+        assert!(old_cancel.is_cancelled());
+        assert!(app.log_generation > old_generation);
+        assert!(app.log_archive.is_none());
+        assert_eq!(app.log_view_limit, 0, "应用时立即清空旧范围的展示游标");
+        assert_eq!(app.log_period, crate::history_dates::DateRange::parse("2030-03-01", "2030-03-02").unwrap());
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("init"));
+        let archive = Arc::new(crate::history_cache::Archive::default());
+        app.tx.send(BgDone::HistoryLoaded(old_generation, Ok(Loaded {
+            archive, entries: vec![], search: Some("stale".into()), view_limit: 999,
+            status: "stale".into(), refreshing: false,
+        }))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.log_read_pending && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.log_read_pending);
+        assert_eq!(app.log_view_limit, app.log_search_page());
+        assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("init"));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 0);
+        let dates = app.log_period.clone();
+        app.clear_search(crate::tui::search_bar::SearchTarget::History);
+        assert_eq!(app.log_period, dates, "清空关键词保留日期");
+        app.reload_log();
+        assert_eq!(app.log_period, dates, "刷新保留日期");
+        app.close_log();
+        assert!(app.log_period.is_empty());
+        assert!(app.log_dates.is_none());
+    }
 
     #[test]
     fn rapid_navigation_only_requests_the_settled_revision() {

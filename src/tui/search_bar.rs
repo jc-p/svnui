@@ -22,6 +22,12 @@ pub(crate) struct SearchLayout {
     pub body: Rect,
     pub input: Option<Rect>,
     pub clear: Option<Rect>,
+    pub button: Option<Rect>,
+}
+
+pub(crate) struct SearchButton<'a> {
+    pub icon: &'a str,
+    pub active: bool,
 }
 
 pub(crate) struct SearchBar<'a> {
@@ -55,13 +61,24 @@ impl SearchBar<'_> {
             body: Rect::new(area.x, area.y + height, area.width, area.height - height),
             input: (!input.is_empty()).then_some(input),
             clear: (input.width >= 12).then(|| Rect::new(input.right() - 3, input.y, 3, 1)),
+            button: None,
         }
     }
 
     pub fn render(&self, f: &mut Frame, area: Rect) -> SearchLayout {
+        self.render_with_button(f, area, None)
+    }
+
+    /// 附加按钮与关键词、清空按钮分别分配命中区，避免点击按钮进入文字编辑。
+    pub fn render_with_button(
+        &self,
+        f: &mut Frame,
+        area: Rect,
+        button: Option<SearchButton<'_>>,
+    ) -> SearchLayout {
         let mut layout = Self::layout(area);
         let height = layout.body.y - area.y;
-        let Some(input) = layout.input else {
+        let Some(mut input) = layout.input else {
             return layout;
         };
         let border_style = if self.editing {
@@ -91,6 +108,21 @@ impl SearchBar<'_> {
                 );
             }
             f.render_widget(block, Rect::new(area.x, area.y, area.width, 3));
+        }
+        if let Some(button) = button.filter(|_| input.width >= 6) {
+            let hit = Rect::new(input.right() - 3, input.y, 3, 1);
+            input.width -= 3;
+            layout.input = Some(input);
+            layout.button = Some(hit);
+            layout.clear = (input.width >= 12).then(|| Rect::new(input.right() - 3, input.y, 3, 1));
+            f.render_widget(
+                Paragraph::new(format!(" {} ", button.icon)).style(if button.active {
+                    theme::Theme::input_active()
+                } else {
+                    theme::Theme::hotkey()
+                }),
+                hit,
+            );
         }
         let clear_width = u16::from(layout.clear.is_some()) * 3;
         let content = Rect::new(input.x, input.y, input.width.saturating_sub(clear_width), 1);
@@ -168,6 +200,46 @@ fn tail(text: &str, width: usize) -> &str {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn date_button_is_visible_with_empty_query_and_separate_from_input_and_clear() {
+        for query in ["", "中文关键词TAIL"] {
+            for width in [12, 24, 80] {
+                let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+                terminal
+                    .draw(|f| {
+                        let layout = SearchBar {
+                            label: "搜索历史",
+                            query,
+                            placeholder: "关键词",
+                            count: "0 条",
+                            scope: "不限时间",
+                            hint: "t 时间范围",
+                            editing: !query.is_empty(),
+                        }
+                        .render_with_button(
+                            f,
+                            f.area(),
+                            Some(SearchButton {
+                                icon: icons::CALENDAR,
+                                active: false,
+                            }),
+                        );
+                        let button = layout.button.unwrap();
+                        assert!(button.intersection(layout.input.unwrap()).is_empty());
+                        assert!(button.intersection(layout.body).is_empty());
+                        if let Some(clear) = layout.clear {
+                            assert!(button.intersection(clear).is_empty());
+                        }
+                        assert_eq!(
+                            f.buffer_mut()[(button.x + 1, button.y)].symbol(),
+                            icons::CALENDAR
+                        );
+                    })
+                    .unwrap();
+            }
+        }
+    }
 
     #[test]
     fn search_layout_keeps_body_and_input_disjoint_at_every_size() {

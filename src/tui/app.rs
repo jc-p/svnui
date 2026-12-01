@@ -148,12 +148,12 @@ impl SortMode {
 /// 搜索输入用在哪。
 /// 正在拖拽哪个面板的哪根滚动条。
 ///
-/// 要区分 preview / diff 两块面板：全屏 diff 打开时两块同时存在，
-/// 但只有 diff 是可见的，拖错一块等于"拖了看不见的东西"。
+/// 历史、预览和全屏 diff 可以同时保留状态；拖拽只更新当前可见的面板。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DragBar {
     Preview(BarHit),
     Diff(BarHit),
+    History(crate::tui::panels::log::ScrollDrag),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -238,6 +238,8 @@ pub struct App {
     preview_focused: bool,
     image_picker: ImageSupport,
     logpanel: Option<LogPanel>,
+    log_dates: Option<crate::tui::panels::log_dates::LogDatePanel>,
+    log_period: crate::history_dates::DateRange,
     /// 打开历史时锁定；None 表示整个工作副本，不受树上勾选影响。
     log_path: Option<PathBuf>,
     /// 丢弃退出、换范围或刷新之前发出的历史查询结果。
@@ -388,6 +390,8 @@ impl App {
             preview_focused: false,
             image_picker,
             logpanel: None,
+            log_dates: None,
+            log_period: crate::history_dates::DateRange::default(),
             log_path: None,
             log_generation: 0,
             log_details: history::DetailRequests::default(),
@@ -674,6 +678,8 @@ impl App {
         self.local_preview_fullscreen = false;
         self.preview_refresh_pending = false;
         self.logpanel = None;
+        self.log_dates = None;
+        self.log_period = crate::history_dates::DateRange::default();
         self.log_path = None;
         self.log_generation = self.log_generation.wrapping_add(1);
         self.log_details.reset(true);
@@ -1025,9 +1031,19 @@ impl App {
 
     /// 跟着鼠标更新滚动位置。
     fn drag_to(&mut self, bar: DragBar, x: u16, y: u16) {
+        if let DragBar::History(drag) = bar {
+            if self.mode != Mode::Log || self.show_help || self.show_notice || self.log_dates.is_some() {
+                self.drag = None;
+                return;
+            }
+            if let Some(panel) = self.logpanel.as_mut() { panel.scroll_drag_to(drag, x, y); }
+            self.spawn_log_detail();
+            return;
+        }
         let target = match bar {
             DragBar::Diff(_) => self.diff.as_mut(),
             DragBar::Preview(_) => self.preview.as_mut(),
+            DragBar::History(_) => None,
         };
         if let Some(p) = target {
             match bar {
@@ -1037,6 +1053,7 @@ impl App {
                 DragBar::Diff(BarHit::Horizontal) | DragBar::Preview(BarHit::Horizontal) => {
                     p.drag_h(x)
                 }
+                DragBar::History(_) => {}
             }
         }
     }
@@ -1537,6 +1554,10 @@ impl App {
             return;
         }
         if text.is_empty() {
+            return;
+        }
+        if let Some(panel) = self.log_dates.as_mut().filter(|_| self.mode == Mode::Log) {
+            panel.paste(&text);
             return;
         }
         if self.local_preview_searching() {
@@ -2446,6 +2467,10 @@ impl App {
     }
 
     fn handle_log_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
+        if key.code == KeyCode::Char('t') {
+            self.open_log_dates();
+            return Ok(());
+        }
         // 详情阅读不发起 SVN 请求，后台加载时也应能切换焦点和滚动。
         if self.logpanel.as_mut().is_some_and(|panel| panel.handle_reading_key(key)) {
             return Ok(());
@@ -3841,7 +3866,7 @@ impl App {
                 }
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    " R 重试    Esc 返回",
+                    format!(" R 重试    {} 时间范围    Esc 返回", self.keymap.label_in("history.dates", super::keymap::Context::Log)),
                     theme::Theme::title(),
                 )));
                 f.render_widget(
@@ -3856,8 +3881,9 @@ impl App {
             } else {
                 // 与顶栏共用同一份帧计算：别处转起来了，这里必然同步转。
                 let title = format!("{} · 读取提交历史", self.log_scope_label());
+                let detail = format!("正在向服务器取提交记录 · {} · {} 时间范围", self.log_period.label(), self.keymap.label_in("history.dates", super::keymap::Context::Log));
                 loading::Loading::new(&title, self.busy_ms())
-                    .detail(Some("正在向服务器取提交记录"))
+                    .detail(Some(&detail))
                     .render(f, rect);
             }
         }
@@ -3923,6 +3949,12 @@ impl App {
                 let rect = theme::centered(area, 92, 88, 30, 10);
                 panel.render_with_bindings(f, rect, &self.keymap);
                 self.mouse.dialog = Some(rect);
+            }
+        }
+        if self.mode == Mode::Log {
+            if let Some(panel) = self.log_dates.as_mut() {
+                if !self.show_help && !self.show_notice { theme::modal_mask(f, area); }
+                self.mouse.dialog = Some(panel.render(f, area));
             }
         }
         if self.show_help {

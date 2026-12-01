@@ -18,6 +18,13 @@ impl App {
         }
         self.clear_tree_click();
         self.sync_notice();
+        if !self.show_help && !self.show_notice && self.mode == Mode::Log {
+            if let Some(panel) = self.log_dates.as_mut() {
+                let action = panel.handle_key(key);
+                self.apply_log_date_action(action);
+                return Ok(());
+            }
+        }
         let context = self.key_context();
         let text_input = matches!(
             context,
@@ -49,6 +56,9 @@ impl App {
 
     /// 鼠标与按键在解析之后共用动作入口，不把鼠标重新解释成用户自定义按键。
     pub(super) fn dispatch_action(&mut self, action: Action) -> crate::domain::Result<()> {
+        if self.log_dates.is_some() && !self.show_help && !self.show_notice {
+            return Ok(());
+        }
         let context = self.key_context();
         self.keymap.cancel_pending();
         if self.show_help && !matches!(action, Action::Help | Action::Notice) {
@@ -71,6 +81,11 @@ impl App {
             return self.handle_help_key(KeyEvent::new(code, KeyModifiers::NONE));
         }
         match action.id() {
+            "history.dates" => {
+                // 搜索框按钮直接打开日期，不把快捷键 t 写进正在编辑的关键词。
+                self.open_log_dates();
+                Ok(())
+            }
             "commit.clear" => {
                 if self.mode == Mode::Commit {
                     if let Some(panel) = self.commit.as_mut() {

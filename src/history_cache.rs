@@ -8,7 +8,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{LogEntry, RepoInfo};
+use crate::{
+    domain::{LogEntry, RepoInfo},
+    history_dates::DateRange,
+};
 
 const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -87,6 +90,38 @@ impl Archive {
         selected
     }
 
+    pub fn select_in(&self, query: Option<&str>, limit: usize, dates: &DateRange) -> Selection {
+        if dates.is_empty() {
+            return self.select(query, limit);
+        }
+        let mut selection = Selection {
+            entries: Vec::new(),
+            total: 0,
+        };
+        for entry in self
+            .matching_entries(query)
+            .filter(|entry| dates.contains(&entry.date))
+        {
+            selection.total += 1;
+            if selection.entries.len() < limit {
+                selection.entries.push(entry.clone());
+            }
+        }
+        selection
+    }
+
+    pub fn has_matches_in(&self, query: Option<&str>, at_least: usize, dates: &DateRange) -> bool {
+        if dates.is_empty() {
+            return self.has_matches(query, at_least);
+        }
+        at_least == 0
+            || self
+                .matching_entries(query)
+                .filter(|entry| dates.contains(&entry.date))
+                .nth(at_least - 1)
+                .is_some()
+    }
+
     pub fn has_matches(&self, query: Option<&str>, at_least: usize) -> bool {
         if query.is_none() {
             return self.entries.len() >= at_least;
@@ -107,6 +142,8 @@ struct Identity {
     scope: PathBuf,
     url_fingerprint: String,
     uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    period: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,13 +160,30 @@ pub(crate) struct HistoryCache {
 
 impl HistoryCache {
     pub fn in_dir(dir: &Path, root: &Path, scope: &Path, info: &RepoInfo) -> Self {
+        Self::for_dates(dir, root, scope, info, &DateRange::default())
+    }
+
+    pub fn for_dates(
+        dir: &Path,
+        root: &Path,
+        scope: &Path,
+        info: &RepoInfo,
+        dates: &DateRange,
+    ) -> Self {
+        let period = dates.cache_key();
+        let suffix = period
+            .as_ref()
+            .map(|key| format!("-{}", crate::cache::hash_path(Path::new(key))))
+            .unwrap_or_default();
         Self {
-            path: dir.join(format!("{}.json", crate::cache::hash_path(scope))),
+            // 不限日期沿用旧文件名和 identity，已有缓存无需重新下载。
+            path: dir.join(format!("{}{suffix}.json", crate::cache::hash_path(scope))),
             identity: Identity {
                 root: root.to_owned(),
                 scope: scope.to_owned(),
                 url_fingerprint: crate::cache::hash_path(Path::new(&info.url)),
                 uuid: info.uuid.clone(),
+                period,
             },
         }
     }

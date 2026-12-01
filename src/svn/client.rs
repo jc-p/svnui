@@ -571,17 +571,19 @@ impl Svn {
         paths: &[PathBuf],
         before: Option<u64>,
         after: Option<u64>,
+        bounds: Option<(&str, &str)>,
         cancel: &CancelToken,
     ) -> Result<Vec<LogEntry>> {
         if before.is_some_and(|rev| rev <= 1) || after == Some(u64::MAX) {
             return Ok(Vec::new());
         }
+        let (upper, lower) = bounds.unwrap_or(("HEAD", "0"));
         let range = match (before, after) {
-            (Some(rev), _) => format!("{}:0", rev - 1),
+            (Some(rev), _) => format!("{}:{lower}", rev - 1),
             // 包含边界再移除：没有新提交时 HEAD 可能正好等于 rev，
             // 直接使用 rev+1 会查询尚不存在的版本并报错。
-            (_, Some(rev)) => format!("HEAD:{rev}"),
-            _ => "HEAD:0".into(),
+            (_, Some(rev)) => format!("{upper}:{rev}"),
+            _ => format!("{upper}:{lower}"),
         };
         let mut entries = self.log_page_inner(paths, LogQuery { limit, range, search: None, verbose: false, cancel: Some(cancel) })?;
         if before.is_none() {

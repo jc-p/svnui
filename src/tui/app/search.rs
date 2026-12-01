@@ -5,7 +5,7 @@ use crate::tui::search_bar::{SearchLayout, SearchTarget};
 
 impl App {
     pub(super) fn search_mouse_hits(&mut self) {
-        if self.show_help || self.show_notice {
+        if self.show_help || self.show_notice || self.log_dates.is_some() {
             return;
         }
         let mut add = |target: SearchTarget, layout: SearchLayout| {
@@ -30,6 +30,7 @@ impl App {
             Mode::Log => {
                 if let Some(panel) = &self.logpanel {
                     add(SearchTarget::History, panel.search_layout());
+                    self.mouse.add(panel.date_hit(), mouse::Target::Command(crate::tui::keymap::Action::HistoryDates));
                 }
             }
             Mode::Projects => {

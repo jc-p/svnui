@@ -16,6 +16,8 @@
 pub mod cache;
 #[cfg(feature = "tui")]
 pub(crate) mod history_cache;
+#[cfg(feature = "tui")]
+pub(crate) mod history_dates;
 pub mod config;
 pub mod llm;
 pub mod cli;

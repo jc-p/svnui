@@ -192,6 +192,17 @@ impl App {
             self.drag = None;
             return Ok(());
         }
+        if !self.show_help && !self.show_notice && self.mode == Mode::Log && self.log_dates.is_some() {
+            if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                let action = if self.mouse.hit(context, event.column, event.row) == Some(Target::Close) {
+                    crate::tui::panels::log_dates::DateAction::Cancel
+                } else if let Some(panel) = self.log_dates.as_mut() {
+                    panel.click(event.column, event.row)
+                } else { return Ok(()); };
+                self.apply_log_date_action(action);
+            }
+            return Ok(());
+        }
         if matches!(event.kind, MouseEventKind::Up(MouseButton::Left)) {
             self.drag = None;
             return Ok(());
@@ -204,7 +215,9 @@ impl App {
                 self.clear_tree_click();
             }
             if let Some(bar) = self.drag {
-                self.drag_to(bar, event.column, event.row);
+                if matches!(event.kind, MouseEventKind::Drag(MouseButton::Left)) || !matches!(bar, DragBar::History(_)) {
+                    self.drag_to(bar, event.column, event.row);
+                }
             }
             return Ok(());
         }
@@ -288,7 +301,11 @@ impl App {
                         {
                             return Ok(());
                         }
-                        panel.mouse_focus(event.column, event.row, true);
+                        if let Some(drag) = panel.begin_scroll_drag(event.column, event.row) {
+                            self.drag = Some(DragBar::History(drag));
+                        } else {
+                            panel.mouse_focus(event.column, event.row, true);
+                        }
                     }
                     self.spawn_log_detail();
                 }

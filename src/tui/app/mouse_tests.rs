@@ -1054,3 +1054,271 @@ fn startup_respects_default_and_explicit_mouse_configuration() {
         );
     }
 }
+
+
+#[test]
+fn history_date_entry_and_close_button_do_not_click_through_to_history() {
+    let (_dir, mut app) = fixture();
+    app.mode = Mode::Log;
+    let mut panel = crate::tui::panels::log::LogPanel::new(Vec::new());
+    panel.set_dates(&crate::history_dates::DateRange::parse("2026-03-01", "2026-03-02").unwrap());
+    panel.set_server_search(Some("keyword".into()));
+    app.logpanel = Some(panel);
+    app.edit_search(crate::tui::search_bar::SearchTarget::History).unwrap();
+    app.handle_paste(" draft".into());
+    draw(&mut app, 120, 40);
+    let date = app.mouse.target_rect(Target::Command(Action::HistoryDates)).unwrap();
+    let clear = app.mouse.target_rect(Target::SearchClear(crate::tui::search_bar::SearchTarget::History)).unwrap();
+    assert!(date.intersection(clear).is_empty());
+    click(&mut app, Target::Command(Action::HistoryDates));
+    assert!(app.log_dates.is_some());
+    assert_eq!(app.searching, Some(SearchFor::Log));
+    draw(&mut app, 120, 40);
+    assert!(app.mouse.target_rect(Target::SearchEdit(crate::tui::search_bar::SearchTarget::History)).is_none());
+    let generation = app.log_generation;
+    event(&mut app, MouseEventKind::ScrollDown, 5, 5);
+    assert_eq!(app.log_generation, generation);
+    click(&mut app, Target::Close);
+    assert!(app.log_dates.is_none());
+    assert_eq!(app.query, "keyword draft");
+    assert_eq!(app.searching, Some(SearchFor::Log));
+    assert_eq!(app.mode, Mode::Log);
+    assert!(app.logpanel.is_some());
+    draw(&mut app, 120, 40);
+    assert!(app.mouse.target_rect(Target::Command(Action::HistoryDates)).is_some());
+}
+
+#[test]
+fn history_list_scrollbar_drags_through_the_public_mouse_route_and_releases() {
+    use crate::tui::panels::log::ScrollBar;
+    let (_dir, mut app) = fixture();
+    app.mode = Mode::Log;
+    app.logpanel = Some(LogPanel::new(
+        (1..=200)
+            .rev()
+            .map(|revision| crate::domain::LogEntry {
+                revision,
+                author: "reader".into(),
+                date: "2026-12-01".into(),
+                msg: format!("change {revision}"),
+                paths: Vec::new(),
+            })
+            .collect(),
+    ));
+    draw(&mut app, 140, 28);
+    let rail = app
+        .logpanel
+        .as_ref()
+        .unwrap()
+        .scrollbar_area(ScrollBar::Timeline)
+        .unwrap();
+    let generation = app.log_generation;
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rail.x,
+        rail.y,
+    );
+    assert!(matches!(app.drag, Some(DragBar::History(_))));
+    assert_eq!(
+        app.logpanel.as_ref().unwrap().selected_rev(),
+        Some(200),
+        "抓住滑块不能跳动"
+    );
+    event(&mut app, MouseEventKind::Moved, rail.x, rail.bottom() - 1);
+    assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(200));
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rail.x,
+        u16::MAX,
+    );
+    draw(&mut app, 140, 28);
+    assert!(app.logpanel.as_ref().unwrap().selected_rev().unwrap() < 20);
+    assert_eq!(app.mode, Mode::Log);
+    assert_eq!(
+        app.log_generation, generation,
+        "拖动不能触发 diff 或重新查询历史"
+    );
+    let selected = app.logpanel.as_ref().unwrap().selected_rev();
+    event(&mut app, MouseEventKind::Up(MouseButton::Left), 0, 0);
+    assert!(app.drag.is_none());
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rail.x,
+        rail.y,
+    );
+    assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), selected);
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rail.x,
+        rail.y,
+    );
+    let buffer = draw(&mut app, 140, 28);
+    let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(
+        rendered.contains("change 200"),
+        "点击轨道顶部能让窗口回到开头"
+    );
+    app.close_log();
+}
+
+#[test]
+fn history_detail_scrollbars_drag_both_axes_without_changing_revision_or_opening_diff() {
+    use crate::tui::panels::log::ScrollBar;
+    let (_dir, mut app) = fixture();
+    let mut panel = LogPanel::new(vec![crate::domain::LogEntry {
+        revision: 1,
+        author: "reader".into(),
+        date: "2026-12-01".into(),
+        msg: "message".into(),
+        paths: Vec::new(),
+    }]);
+    panel.set_detail(
+        1,
+        (0..150)
+            .map(|index| {
+                crate::domain::LogPath::new(
+                    'M',
+                    format!("/{}item{index:03}.sql", "文件目录/".repeat(40)),
+                )
+            })
+            .collect(),
+    );
+    app.logpanel = Some(panel);
+    app.mode = Mode::Log;
+    draw(&mut app, 140, 28);
+    let vertical = app
+        .logpanel
+        .as_ref()
+        .unwrap()
+        .scrollbar_area(ScrollBar::DetailVertical)
+        .unwrap();
+    let horizontal = app
+        .logpanel
+        .as_ref()
+        .unwrap()
+        .scrollbar_area(ScrollBar::DetailHorizontal)
+        .unwrap();
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        vertical.x,
+        vertical.y,
+    );
+    assert!(matches!(app.drag, Some(DragBar::History(_))));
+    assert!(app.logpanel.as_ref().unwrap().detail_focused());
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        vertical.x,
+        u16::MAX,
+    );
+    draw(&mut app, 140, 28);
+    event(&mut app, MouseEventKind::Up(MouseButton::Left), 0, 0);
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        horizontal.x,
+        horizontal.y,
+    );
+    assert!(matches!(app.drag, Some(DragBar::History(_))));
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        u16::MAX,
+        horizontal.y,
+    );
+    let buffer = draw(&mut app, 140, 28);
+    let rendered: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+    assert!(
+        rendered.contains("item149.sql"),
+        "两轴拖到末端应能看到最后一个文件名"
+    );
+    assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(1));
+    assert_eq!(app.mode, Mode::Log);
+    assert!(app.diff.is_none());
+    event(&mut app, MouseEventKind::Up(MouseButton::Left), 0, 0);
+    assert!(app.drag.is_none());
+    app.close_log();
+}
+
+#[test]
+fn history_scrollbar_drag_stops_when_help_or_date_picker_covers_the_panel() {
+    use crate::tui::panels::log::ScrollBar;
+    let (_dir, mut app) = fixture();
+    app.mode = Mode::Log;
+    app.logpanel = Some(LogPanel::new(
+        (1..=200)
+            .rev()
+            .map(|revision| crate::domain::LogEntry {
+                revision,
+                author: "reader".into(),
+                date: "2026-12-01".into(),
+                msg: "message".into(),
+                paths: Vec::new(),
+            })
+            .collect(),
+    ));
+    draw(&mut app, 140, 28);
+    let rail = app
+        .logpanel
+        .as_ref()
+        .unwrap()
+        .scrollbar_area(ScrollBar::Timeline)
+        .unwrap();
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rail.x,
+        rail.y,
+    );
+    assert!(app.drag.is_some());
+    app.invalidate_mouse_layout();
+    assert!(app.drag.is_none(), "窗口布局失效时必须停止拖动");
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rail.x,
+        rail.bottom() - 1,
+    );
+    assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(200));
+    draw(&mut app, 140, 28);
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rail.x,
+        rail.y,
+    );
+    app.show_help = true;
+    draw(&mut app, 140, 28);
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rail.x,
+        rail.bottom() - 1,
+    );
+    assert!(app.drag.is_none());
+    assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(200));
+    app.show_help = false;
+    draw(&mut app, 140, 28);
+    event(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        rail.x,
+        rail.y,
+    );
+    app.open_log_dates();
+    assert!(app.drag.is_none());
+    draw(&mut app, 140, 28);
+    event(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        rail.x,
+        rail.bottom() - 1,
+    );
+    assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(200));
+    app.close_log();
+}

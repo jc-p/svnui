@@ -80,6 +80,7 @@ pub(crate) enum Action {
     MarkRevision,
     CompareRevisions,
     MoreHistory,
+    HistoryDates,
     RevertRevision,
     PersonalRefresh,
     NoticeCopy,
@@ -712,6 +713,14 @@ const DEFINITIONS: &[Definition] = &[
         ["D"]
     ),
     define!(
+        HistoryDates,
+        "history.dates",
+        "查看",
+        "设置提交历史的开始、结束日期（含当天）",
+        &[Log, LogDetails],
+        ["t"]
+    ),
+    define!(
         MoreHistory,
         "history.more",
         "查看",
@@ -1087,6 +1096,7 @@ impl Action {
             PreviewToggle => (KeyCode::Char('v'), plain),
             Search => (KeyCode::Char('/'), plain),
             NextMatch => (KeyCode::Char('n'), plain),
+            HistoryDates => (KeyCode::Char('t'), plain),
             PreviousMatch | MoreHistory => (KeyCode::Char('N'), plain),
             NextHunk => (KeyCode::Char(']'), plain),
             PreviousHunk => (KeyCode::Char('['), plain),

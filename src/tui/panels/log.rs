@@ -9,7 +9,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     text::{Line, Span},
     widgets::{
-        Borders, List, ListItem, ListState, Paragraph, ScrollbarOrientation, ScrollbarState,
+        Borders, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
     },
     Frame,
 };
@@ -17,8 +17,51 @@ use ratatui::{
 use crate::domain::{LogEntry, LogPath};
 use crate::tui::{icons, theme};
 use crate::tui::keymap::{Context, KeyMap};
-use crate::tui::search_bar::{SearchBar, SearchLayout};
+use crate::tui::search_bar::{SearchBar, SearchButton, SearchLayout};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollBar {
+    Timeline,
+    DetailVertical,
+    DetailHorizontal,
+}
+
+impl ScrollBar {
+    fn index(self) -> usize {
+        match self {
+            Self::Timeline => 0,
+            Self::DetailVertical => 1,
+            Self::DetailHorizontal => 2,
+        }
+    }
+    fn horizontal(self) -> bool {
+        self == Self::DetailHorizontal
+    }
+    fn coordinate(self, x: u16, y: u16) -> u16 {
+        if self.horizontal() {
+            x
+        } else {
+            y
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollRail {
+    area: Rect,
+    thumb_start: u16,
+    thumb_len: u16,
+    max_offset: usize,
+    offset: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollDrag {
+    bar: ScrollBar,
+    pointer: u16,
+    offset: usize,
+}
 
 pub struct LogPanel {
     /// 完整列表（不过滤）。
@@ -34,6 +77,9 @@ pub struct LogPanel {
     /// None 为整个工作副本；路径范围同时显示在标题和空结果状态中。
     path: Option<String>,
     coverage: Option<String>,
+    dates: String,
+    dates_active: bool,
+    date_hit: Rect,
     history_exhausted: bool,
     state: ListState,
     /// 选中版本的改动文件（懒加载）。
@@ -59,6 +105,7 @@ pub struct LogPanel {
     detail_width: usize,
     detail_dirty: bool,
     mouse_columns: [Rect; 2],
+    scroll_rails: [Option<ScrollRail>; 3],
     /// ListState 的偏移仍按提交计数，指针纵坐标按当前节点行数换算。
     timeline_row_height: usize,
     search_layout: SearchLayout,
@@ -83,6 +130,9 @@ impl LogPanel {
             server_search: None,
             path: None,
             coverage: None,
+            dates: "不限时间".into(),
+            dates_active: false,
+            date_hit: Rect::default(),
             history_exhausted: false,
             state,
             detail: None,
@@ -100,6 +150,7 @@ impl LogPanel {
             detail_width: 0,
             detail_dirty: true,
             mouse_columns: [Rect::default(); 2],
+            scroll_rails: [None; 3],
             timeline_row_height: 1,
             search_layout: SearchLayout::default(),
         }
@@ -131,6 +182,13 @@ impl LogPanel {
     pub fn set_path(&mut self, path: Option<String>) {
         self.path = path;
     }
+
+    pub(crate) fn set_dates(&mut self, dates: &crate::history_dates::DateRange) {
+        self.dates = dates.label();
+        self.dates_active = !dates.is_empty();
+    }
+
+    pub(crate) fn date_hit(&self) -> Rect { self.date_hit }
 
     pub(crate) fn set_coverage(&mut self, coverage: String, exhausted: bool) {
         self.coverage = Some(coverage);
@@ -447,6 +505,142 @@ impl LogPanel {
         self.search_layout
     }
 
+    /// 记录当前帧真实绘制的滑块，避免命中几何与组件的像素舍入不一致。
+    fn capture_scroll_rail(
+        &mut self,
+        f: &mut Frame,
+        bar: ScrollBar,
+        area: Rect,
+        max_offset: usize,
+        offset: usize,
+    ) {
+        let length = if bar.horizontal() {
+            area.width
+        } else {
+            area.height
+        };
+        let symbol = if bar.horizontal() { "━" } else { "┃" };
+        let mut painted = (0..length).filter(|&index| {
+            let point = if bar.horizontal() {
+                (area.x + index, area.y)
+            } else {
+                (area.x, area.y + index)
+            };
+            f.buffer_mut()[point].symbol() == symbol
+        });
+        if let Some(first) = painted.next() {
+            let last = painted.next_back().unwrap_or(first);
+            self.scroll_rails[bar.index()] = Some(ScrollRail {
+                area,
+                thumb_start: first,
+                thumb_len: last - first + 1,
+                max_offset,
+                offset,
+            });
+        }
+    }
+
+    pub(crate) fn begin_scroll_drag(&mut self, x: u16, y: u16) -> Option<ScrollDrag> {
+        for bar in [
+            ScrollBar::Timeline,
+            ScrollBar::DetailVertical,
+            ScrollBar::DetailHorizontal,
+        ] {
+            let Some(rail) =
+                self.scroll_rails[bar.index()].filter(|rail| rail.area.contains((x, y).into()))
+            else {
+                continue;
+            };
+            let pointer = bar.coordinate(x, y);
+            let origin = bar.coordinate(rail.area.x, rail.area.y);
+            let relative = pointer.saturating_sub(origin);
+            self.detail_focused = bar != ScrollBar::Timeline;
+            let offset =
+                if relative >= rail.thumb_start && relative < rail.thumb_start + rail.thumb_len {
+                    // 抓住滑块时保留当前位置；不把鼠标误当成滑块左端而跳动。
+                    rail.offset
+                } else {
+                    let length = if bar.horizontal() {
+                        rail.area.width
+                    } else {
+                        rail.area.height
+                    };
+                    let travel = length.saturating_sub(rail.thumb_len).max(1);
+                    let thumb = relative.saturating_sub(rail.thumb_len / 2).min(travel);
+                    ((u128::from(thumb) * rail.max_offset as u128) / u128::from(travel)) as usize
+                };
+            self.set_scroll_offset(bar, offset);
+            return Some(ScrollDrag {
+                bar,
+                pointer,
+                offset,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn scroll_drag_to(&mut self, drag: ScrollDrag, x: u16, y: u16) {
+        let Some(rail) = self.scroll_rails[drag.bar.index()] else {
+            return;
+        };
+        let pointer = drag.bar.coordinate(x, y);
+        let origin = drag.bar.coordinate(rail.area.x, rail.area.y);
+        let length = if drag.bar.horizontal() {
+            rail.area.width
+        } else {
+            rail.area.height
+        };
+        let travel = length.saturating_sub(rail.thumb_len).max(1);
+        let offset = if pointer == drag.pointer {
+            drag.offset.min(rail.max_offset)
+        } else if pointer <= origin {
+            0
+        } else if pointer >= origin.saturating_add(length.saturating_sub(1)) {
+            rail.max_offset
+        } else {
+            let delta = i128::from(pointer) - i128::from(drag.pointer);
+            (drag.offset as i128 + delta * rail.max_offset as i128 / i128::from(travel))
+                .clamp(0, rail.max_offset as i128) as usize
+        };
+        self.set_scroll_offset(drag.bar, offset);
+    }
+
+    fn set_scroll_offset(&mut self, bar: ScrollBar, offset: usize) {
+        match bar {
+            ScrollBar::Timeline => {
+                self.detail_focused = false;
+                let height = self.mouse_columns[0].height.saturating_sub(2) as usize;
+                let capacity = (height / self.timeline_row_height).max(1);
+                let offset = offset.min(self.visible.len().saturating_sub(capacity));
+                *self.state.offset_mut() = offset;
+                if !self.visible.is_empty() {
+                    let selected = self
+                        .state
+                        .selected()
+                        .unwrap_or(offset)
+                        .clamp(offset, (offset + capacity - 1).min(self.visible.len() - 1));
+                    if self.state.selected() != Some(selected) {
+                        self.state.select(Some(selected));
+                        self.on_selection_changed();
+                    }
+                }
+            }
+            ScrollBar::DetailVertical => {
+                self.detail_scroll = offset;
+                self.clamp_detail_scroll();
+            }
+            ScrollBar::DetailHorizontal => {
+                self.detail_h_scroll = offset;
+                self.clamp_detail_scroll();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scrollbar_area(&self, bar: ScrollBar) -> Option<Rect> {
+        self.scroll_rails[bar.index()].map(|rail| rail.area)
+    }
+
     /// 使用实际分栏识别指针位置；滚轮不能在详情区误切换历史版本。
     pub(crate) fn mouse_focus(&mut self, x: u16, y: u16, select: bool) {
         let columns = self.mouse_columns();
@@ -557,26 +751,10 @@ impl LogPanel {
     }
 
     fn render_detail(&mut self, f: &mut Frame, inner: Rect) {
-        // 两条滚动条各占正文外的一行/列，避免覆盖路径或彼此的拇指。
-        let (mut vertical, mut horizontal) = (false, false);
-        for _ in 0..3 {
-            let width = inner.width.saturating_sub(u16::from(vertical));
-            let height = inner.height.saturating_sub(u16::from(horizontal));
-            let next = (
-                self.detail_lines.len() > height as usize && inner.width > 1,
-                self.detail_width > width as usize && inner.height > 1,
-            );
-            if next == (vertical, horizontal) {
-                break;
-            }
-            (vertical, horizontal) = next;
-        }
-        let body = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width.saturating_sub(u16::from(vertical)),
-            inner.height.saturating_sub(u16::from(horizontal)),
-        );
+        // 滚动条绘在边框上，正文使用完整内区，不额外留出深色轨道。
+        let body = inner;
+        let vertical = self.detail_lines.len() > body.height as usize;
+        let horizontal = self.detail_width > body.width as usize;
         self.detail_view_height = body.height as usize;
         self.detail_view_width = body.width as usize;
         self.clamp_detail_scroll();
@@ -597,33 +775,29 @@ impl LogPanel {
             })
             .collect();
         f.render_widget(Paragraph::new(ratatui::text::Text::from(visible)), body);
-        if vertical {
+        if !body.is_empty() && vertical {
             let area = Rect::new(body.right(), body.y, 1, body.height);
-            let mut state = ScrollbarState::new(
-                self.detail_lines
-                    .len()
-                    .saturating_sub(self.detail_view_height)
-                    + 1,
-            )
-            .position(self.detail_scroll)
-            .viewport_content_length(self.detail_view_height);
+            let mut state = ScrollbarState::new(self.detail_lines.len())
+                .position(self.detail_scroll)
+                .viewport_content_length(self.detail_view_height);
             f.render_stateful_widget(
-                theme::scrollbar(ScrollbarOrientation::VerticalRight),
+                history_scrollbar(ScrollbarOrientation::VerticalRight, self.detail_focused),
                 area,
                 &mut state,
             );
+            self.capture_scroll_rail(f, ScrollBar::DetailVertical, area, self.detail_lines.len().saturating_sub(self.detail_view_height), self.detail_scroll);
         }
-        if horizontal {
+        if !body.is_empty() && horizontal {
             let area = Rect::new(body.x, body.bottom(), body.width, 1);
-            let mut state =
-                ScrollbarState::new(self.detail_width.saturating_sub(self.detail_view_width) + 1)
-                    .position(self.detail_h_scroll)
-                    .viewport_content_length(self.detail_view_width);
+            let mut state = ScrollbarState::new(self.detail_width)
+                .position(self.detail_h_scroll)
+                .viewport_content_length(self.detail_view_width);
             f.render_stateful_widget(
-                theme::scrollbar(ScrollbarOrientation::HorizontalBottom),
+                history_scrollbar(ScrollbarOrientation::HorizontalBottom, self.detail_focused),
                 area,
                 &mut state,
             );
+            self.capture_scroll_rail(f, ScrollBar::DetailHorizontal, area, self.detail_width.saturating_sub(self.detail_view_width), self.detail_h_scroll);
         }
     }
 
@@ -644,6 +818,8 @@ impl LogPanel {
         loading: bool,
     ) {
         self.search_layout = SearchLayout::default();
+        self.scroll_rails = [None; 3];
+        self.date_hit = Rect::default();
         theme::clear_popup(f, area);
         self.ensure_detail();
         let context = if self.detail_focused {
@@ -696,10 +872,11 @@ impl LogPanel {
             .or(self.filter.as_deref())
             .or(self.server_search.as_deref())
             .unwrap_or("");
-        let search_scope = format!("{} · {}",
+        let search_scope = format!("{} · {} · {} 时间范围",
             if self.path.is_some() { "当前路径" } else { "整个工作副本" },
-            self.coverage.as_deref().unwrap_or("说明 / 作者 / 修订号"));
-        let content = if editing.is_some() || !query.is_empty() {
+            self.dates, label("history.dates"));
+        // 常驻搜索条让日期入口在未输入关键词时也可发现。
+        let content = {
             let count = if loading {
                 "查询中…".to_owned()
             } else if editing.is_none() && self.server_search.is_some() {
@@ -723,10 +900,12 @@ impl LogPanel {
                 hint: &hint,
                 editing: editing.is_some(),
             }
-            .render(f, rows[1]);
+            .render_with_button(f, rows[1], Some(SearchButton {
+                icon: icons::CALENDAR,
+                active: self.dates_active,
+            }));
+            self.date_hit = self.search_layout.button.unwrap_or_default();
             self.search_layout.body
-        } else {
-            rows[1]
         };
 
         // 详情与路径继续共用同一条阅读游标；窄屏用原有 Tab 在两栏间切换。
@@ -751,7 +930,7 @@ impl LogPanel {
         };
         self.mouse_columns = cols;
         self.timeline_row_height = if !single_pane && area.width >= 100 && content.height >= 12 {
-            3
+            2
         } else {
             1
         };
@@ -804,21 +983,21 @@ impl LogPanel {
         if list_inner.width > 0 && list_inner.height > 0 {
             *self.state.offset_mut() = start + viewport_state.offset();
         }
-        if self.visible.len().saturating_mul(self.timeline_row_height) > list_inner.height as usize
-        {
+        if self.visible.len() > capacity && cols[0].width >= 2 && list_inner.height > 0 {
             let mut scrollbar = ScrollbarState::new(self.visible.len())
-                .position(self.state.selected().unwrap_or(0));
+                .position(self.state.offset())
+                .viewport_content_length(capacity);
+            // 避开标题、圆角和底边；位置对应已显示的窗口，不随窗口内选择跳动。
+            let rail = Rect::new(cols[0].right() - 1, list_inner.y, 1, list_inner.height);
             f.render_stateful_widget(
-                theme::scrollbar(ScrollbarOrientation::VerticalRight),
-                cols[0],
+                history_scrollbar(ScrollbarOrientation::VerticalRight, !self.detail_focused),
+                rail,
                 &mut scrollbar,
             );
+            self.capture_scroll_rail(f, ScrollBar::Timeline, rail, self.visible.len().saturating_sub(capacity), self.state.offset());
         }
 
-        let title = self
-            .selected_rev()
-            .map(|rev| format!(" r{rev} · 提交详情 "))
-            .unwrap_or_else(|| " 提交详情 ".into());
+        let title = " 提交详情 ";
         let block = theme::block()
             .borders(Borders::ALL)
             .title(theme::focus_title(title, self.detail_focused))
@@ -928,8 +1107,21 @@ impl LogPanel {
         let day = self.display_dates[index]
             .get(..10)
             .unwrap_or(&self.display_dates[index]);
-        if self.timeline_row_height == 3 {
+        let prefix = if marked && self.timeline_row_height == 1 {
+            format!("{marker} 基准 ")
+        } else {
+            format!("{marker} ")
+        };
+        let remaining = width.saturating_sub(theme::display_width(&prefix));
+        let mut spans = vec![Span::styled(prefix, marker_style)];
+        if self.timeline_row_height == 2 {
+            // 日常浏览优先展示说明；修订号仍由选择、搜索和版本操作持有。
             let suffix = if marked { " · 基准" } else { "" };
+            spans.extend(highlight(
+                theme::fit(entry.subject(), remaining.saturating_sub(theme::display_width(suffix))),
+                theme::Theme::body(),
+            ));
+            spans.push(Span::styled(suffix, theme::Theme::caution()));
             let day = theme::fit(day, width.saturating_sub(5));
             let author_width = width.saturating_sub(theme::display_width(&day) + 5);
             let mut metadata = vec![Span::styled("│ ", theme::Theme::dim())];
@@ -938,47 +1130,42 @@ impl LogPanel {
                 theme::Theme::author(),
             ));
             metadata.push(Span::styled(format!(" · {day}"), theme::Theme::dim()));
-            return ListItem::new(vec![
-                Line::from(highlight(
-                    theme::fit(&format!("{marker} r{}{suffix}", entry.revision), width),
-                    marker_style,
-                )),
-                Line::from(metadata),
-                Line::from(highlight(
-                    theme::fit(&format!("│ {}", entry.subject()), width),
-                    theme::Theme::body(),
-                )),
-            ]);
+            return ListItem::new(vec![Line::from(spans), Line::from(metadata)]);
         }
-        let revision = theme::fit(&format!("{marker} r{} ", entry.revision), width);
-        let remaining = width.saturating_sub(theme::display_width(&revision));
-        let mut spans = highlight(revision, marker_style);
         if width >= 48 {
             let day = theme::fit(day, 10);
-            let author_width = remaining
-                .saturating_sub(theme::display_width(&day) + 3)
-                .min(16);
+            let author = theme::fit(&entry.author, 12);
+            let metadata_width = theme::display_width(&author) + theme::display_width(&day) + 6;
             spans.extend(highlight(
-                theme::fit(&entry.author, author_width),
-                theme::Theme::author(),
-            ));
-            spans.push(Span::styled(format!(" · {day}"), theme::Theme::dim()));
-            let used: usize = spans.iter().map(Span::width).sum();
-            spans.extend(highlight(
-                theme::fit(
-                    &format!(" · {}", entry.subject()),
-                    width.saturating_sub(used),
-                ),
+                theme::fit(entry.subject(), remaining.saturating_sub(metadata_width)),
                 theme::Theme::body(),
             ));
+            spans.push(Span::styled(" · ", theme::Theme::dim()));
+            spans.extend(highlight(author, theme::Theme::author()));
+            spans.push(Span::styled(format!(" · {day}"), theme::Theme::dim()));
         } else {
             spans.extend(highlight(
-                theme::fit(&entry.author, remaining),
-                theme::Theme::author(),
+                theme::fit(entry.subject(), remaining),
+                theme::Theme::body(),
             ));
         }
         ListItem::new(Line::from(spans))
     }
+}
+
+/// 历史边框上的位置提示：滑块以线宽和亮度区别于细边框，底色仍与面板一致。
+fn history_scrollbar(orientation: ScrollbarOrientation, focused: bool) -> Scrollbar<'static> {
+    use ratatui::style::{Modifier, Style};
+    let symbol = match orientation {
+        ScrollbarOrientation::HorizontalBottom | ScrollbarOrientation::HorizontalTop => "━",
+        _ => "┃",
+    };
+    let surface = Style::reset().patch(theme::Theme::panel());
+    let border = if focused { theme::Theme::border_active() } else { theme::Theme::border() };
+    theme::scrollbar(orientation)
+        .thumb_symbol(symbol)
+        .thumb_style(surface.patch(theme::Theme::body()).add_modifier(Modifier::BOLD))
+        .track_style(surface.patch(border))
 }
 
 #[cfg(test)]
@@ -1112,7 +1299,8 @@ mod tests {
         }
         for (width, height) in [(180, 30), (80, 12), (60, 20), (240, 60)] {
             let buffer = draw(&mut panel, width, height);
-            assert!(text(&buffer).contains("r800"));
+            assert!(!text(&buffer).contains("r800"));
+            assert!(width < 72 || text(&buffer).contains("提交详情"));
             assert_eq!(panel.selected_rev(), Some(800));
             let area = panel.mouse_columns()[0];
             let top_revision = panel.entries[panel.visible[panel.state.offset()]].revision;
@@ -1466,7 +1654,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_timeline_shows_real_revisions_subjects_and_independent_mark_state() {
+    fn wide_timeline_prioritizes_subjects_and_keeps_independent_mark_state() {
         let mut first = entry(1234);
         first.author = "很长的中文作者名称和后缀@example.test".into();
         first.msg = "feat: 历史时间线\n完整第二行说明 END_OF_MESSAGE".into();
@@ -1485,8 +1673,8 @@ mod tests {
             .filter(|ch| !ch.is_whitespace())
             .collect();
         for expected in [
-            "●r1234",
-            "◆r1233·基准",
+            "●feat:历史时间线",
+            "◆fix:返回位置·基准",
             "feat:历史时间线",
             "fix:返回位置",
             "2026-01-01",
@@ -1496,6 +1684,7 @@ mod tests {
                 "时间线中缺少 {expected}：{timeline}"
             );
         }
+        assert!(!timeline.contains("r1234") && !timeline.contains("r1233"));
         let detail = panel
             .detail_lines
             .iter()
@@ -1536,12 +1725,124 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_grab_keeps_offset_and_drag_reaches_both_ends() {
+        let mut panel = long_history();
+        draw(&mut panel, 140, 28);
+        let rail = panel.scroll_rails[ScrollBar::DetailHorizontal.index()].unwrap();
+        let grab = rail.area.x + rail.thumb_start + rail.thumb_len / 2;
+        let drag = panel.begin_scroll_drag(grab, rail.area.y).unwrap();
+        assert_eq!(panel.detail_h_scroll, 0);
+        panel.scroll_drag_to(drag, grab, rail.area.y);
+        assert_eq!(panel.detail_h_scroll, 0, "原地拖动不能跳转");
+        panel.scroll_drag_to(drag, u16::MAX, rail.area.y);
+        assert_eq!(panel.detail_h_scroll, rail.max_offset);
+        draw(&mut panel, 140, 28);
+        let end = panel.scroll_rails[ScrollBar::DetailHorizontal.index()].unwrap();
+        let grab = end.area.x + end.thumb_start + end.thumb_len / 2;
+        let drag = panel.begin_scroll_drag(grab, end.area.y).unwrap();
+        assert_eq!(panel.detail_h_scroll, end.max_offset);
+        panel.scroll_drag_to(drag, 0, end.area.y);
+        assert_eq!(panel.detail_h_scroll, 0);
+        assert!(panel.begin_scroll_drag(end.area.right(), end.area.y).is_none(), "圆角不能命中滚动轨道");
+    }
+
+    #[test]
+    fn history_scrollbars_are_distinct_from_borders_and_follow_the_visible_window() {
+        let mut panel = LogPanel::new((1..=200).rev().map(entry).collect());
+        let paths: Vec<_> = (0..150).map(|index| LogPath::new('M', format!("/{}-{index}.sql", "路径".repeat(80)))).collect();
+        panel.set_detail(200, paths.clone());
+        let buffer = draw(&mut panel, 140, 28);
+        let [list, detail] = panel.mouse_columns();
+        let inner = detail.inner(ratatui::layout::Margin::new(1, 1));
+        assert_eq!(panel.detail_view_width, inner.width as usize, "滚动条不能挤占正文列");
+        assert_eq!(panel.detail_view_height, inner.height as usize, "滚动条不能挤占正文行");
+        let background = theme::Theme::panel().bg.unwrap_or(ratatui::style::Color::Reset);
+        for rect in [list, detail] {
+            assert_eq!(buffer[(rect.right() - 1, rect.y)].symbol(), "╮");
+            assert_eq!(buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(), "╯");
+            let mut thumbs = 0;
+            let mut tracks = 0;
+            for y in rect.y + 1..rect.bottom() - 1 {
+                let cell = &buffer[(rect.right() - 1, y)];
+                assert_eq!(cell.bg, background);
+                match cell.symbol() {
+                    "┃" => { thumbs += 1; assert_eq!(cell.fg, theme::Theme::body().fg.unwrap_or(ratatui::style::Color::Reset)); }
+                    "│" => tracks += 1,
+                    symbol => panic!("意外的竖向滚动条字符：{symbol}"),
+                }
+            }
+            assert!(thumbs > 0 && tracks > 0, "滑块必须与轨道有不同的可见字符");
+        }
+        let mut horizontal_thumbs = 0;
+        let mut horizontal_tracks = 0;
+        for x in inner.x..inner.right() {
+            let cell = &buffer[(x, detail.bottom() - 1)];
+            assert_eq!(cell.bg, background);
+            match cell.symbol() {
+                "━" => horizontal_thumbs += 1,
+                "─" => horizontal_tracks += 1,
+                symbol => panic!("意外的横向滚动条字符：{symbol}"),
+            }
+        }
+        assert!(horizontal_thumbs > 0 && horizontal_tracks > 0, "横向滚动条也必须能辨认滑块位置");
+        let rail = |buffer: &Buffer| (list.y + 1..list.bottom() - 1)
+            .map(|y| buffer[(list.right() - 1, y)].clone()).collect::<Vec<_>>();
+        let before = rail(&buffer);
+        let capacity = (list.height as usize - 2) / panel.timeline_row_height;
+        for _ in 1..capacity { panel.move_down(); }
+        let after = draw(&mut panel, 140, 28);
+        assert_eq!(panel.state.offset(), 0);
+        assert_eq!(rail(&after), before, "窗口内切换选中项时滚动条不应跳动");
+        panel.state.select(Some(0));
+        panel.on_selection_changed();
+        panel.set_detail(200, paths);
+        panel.handle_reading_key(key(KeyCode::Tab));
+        panel.handle_reading_key(key(KeyCode::End));
+        for _ in 0..10 { panel.handle_reading_key(key(KeyCode::Char('>'))); }
+        let end = text(&draw(&mut panel, 140, 28));
+        assert!(end.contains("149.sql"), "贴边滚动条不能遮挡最后一个文件名");
+    }
+
+    #[test]
+    fn browsing_hides_revision_labels_but_revision_search_and_selection_still_work() {
+        let mut record = entry(387373);
+        record.msg = "fix: 明确的提交说明".into();
+        let mut panel = LogPanel::new(vec![record, entry(387334)]);
+        for (width, height) in [(180, 30), (90, 20), (60, 20)] {
+            let rendered = text(&draw(&mut panel, width, height));
+            assert!(!rendered.contains("r387373"));
+            assert!(!rendered.contains("r387334"));
+            assert!(rendered.contains("fix:"));
+            assert!(rendered.contains("提交详情") || width < 72);
+        }
+        panel.set_filter(Some("387373".into()));
+        assert_eq!(panel.visible.len(), 1);
+        assert_eq!(panel.selected_rev(), Some(387373));
+        assert!(text(&draw(&mut panel, 180, 30)).contains("明确的提交说明"));
+    }
+
+    #[test]
+    fn history_search_and_calendar_are_visible_before_typing_and_show_the_selected_range() {
+        let mut panel = LogPanel::new(vec![entry(7)]);
+        let buffer = draw(&mut panel, 120, 24);
+        let rendered = text(&buffer);
+        assert!(rendered.contains("搜索历史"));
+        assert!(rendered.contains(icons::CALENDAR));
+        assert!(rendered.contains("不限时间"));
+        let button = panel.date_hit();
+        assert!(button.intersection(panel.search_layout().input.unwrap()).is_empty());
+        panel.set_dates(&crate::history_dates::DateRange::parse("2026-03-01", "2026-03-02").unwrap());
+        assert!(text(&draw(&mut panel, 120, 24)).contains("2026-03-01至2026-03-02"));
+    }
+
+    #[test]
     fn timeline_pointer_uses_nodes_after_scroll_and_ignores_unpainted_remainder() {
         let mut panel = LogPanel::new((71..=100).rev().map(entry).collect());
-        let buffer = draw(&mut panel, 180, 20);
+        let buffer = draw(&mut panel, 180, 21);
         let list = panel.mouse_columns()[0];
         let inner = list.inner(ratatui::layout::Margin::new(1, 1));
-        assert_eq!(panel.timeline_row_height, 3);
+        assert_eq!(panel.timeline_row_height, 2);
+        assert!(inner.height % 2 > 0, "正文须包含不足一个历史节点的空白尾行");
         let remainder_y = inner.bottom() - 1;
         assert_eq!(buffer[(inner.x, remainder_y)].symbol(), " ");
         panel.mouse_focus(inner.x, remainder_y, true);
@@ -1549,10 +1850,10 @@ mod tests {
 
         panel.state.select(Some(20));
         panel.on_selection_changed();
-        draw(&mut panel, 180, 20);
+        draw(&mut panel, 180, 21);
         let offset = panel.state.offset();
         assert!(offset > 0);
-        for line in 0..3 {
+        for line in 0..2 {
             panel.mouse_focus(inner.x, inner.y + line, true);
             assert_eq!(panel.state.selected(), Some(offset));
             assert_eq!(panel.selected_rev(), Some(100 - offset as u64));
@@ -1563,7 +1864,8 @@ mod tests {
     fn narrow_history_uses_full_width_and_keeps_path_selection_when_switching_panes() {
         let mut panel = long_history();
         let list = text(&draw(&mut panel, 60, 18));
-        assert!(list.contains("r10"));
+        assert!(!list.contains("r10"));
+        assert!(list.contains("完整的提交说明"));
         assert!(list.contains("Tab详情") && list.contains("Esc返回"));
         assert_eq!(panel.mouse_columns()[0].width, 60);
         assert_eq!(panel.mouse_columns()[1], Rect::default());
