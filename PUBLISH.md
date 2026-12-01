@@ -154,7 +154,7 @@ svnui --version
 - 确认 Release 的双架构附件、`SHA256SUMS`、`manifest.json` 都可下载，且版本与 tag 对应。
 - 更新 [README](README.md) 的当前正式版、双架构直链和指定版本示例，以及 [Q&A](docs/qa.md) 中的手动安装示例和适用版本。
 - 下载脚本 `install.sh` 默认从 GitCode 查询最新正式版，`--version` 可固定已发布版本；GitHub 下载需显式选择。先跑安装脚本回归，再安装到临时目录验证；不要覆盖现有用户程序作为测试。
-- README 的国内安装命令使用固定提交的 `install.sh`，推送文档后核对公开脚本可访问。Release 说明应链接 README 下载区及 Q&A。
+- README 的国内安装命令使用不可变 Git Blob 的 `install.sh`，推送文档后核对公开脚本可访问。Release 说明应链接 README 下载区及 Q&A。
 - 验证 Homebrew formula 是否同步；未同步时明确告知使用 Release 或下载脚本，不能把 Release 成功当成 tap 成功。
 - 将本次实际遇到的问题、原因、恢复步骤与适用版本补入 Q&A；不覆盖旧版本二进制来修正文档。
 
@@ -211,9 +211,11 @@ svnui --version
 磁盘文件升级不会替换已运行的旧 TUI 进程，用户需退出旧界面后重新运行。
 
 国内入口默认通过 `https://api.gitcode.com/api/v5/repos/pjc/svnui/releases/latest?type=latest` 查询最新正式版，校验正式版状态与版本号后下载；`--version` 可固定版本并跳过查询。
-安装脚本使用 `https://api.gitcode.com/api/v5/repos/pjc/svnui/raw/install.sh?ref=<源码提交>` 的固定提交地址；
-更新 README 前匿名下载并与该提交的 Git blob 比对。API 地址已验证可用，原 `raw.gitcode.com` 域名对新提交可能返回 403。
+安装脚本当前使用官网文件页“下载”按钮提供的 `https://raw.gitcode.com/pjc/svnui/blobs/<Git blob>/install.sh` 不可变地址；
+可用 `git rev-parse <版本>:install.sh` 核对 blob。更新 README 前匿名下载，并与该版本的 Git blob 逐字节比对。
+1.0.7 发布时，旧原始脚本 API `https://api.gitcode.com/api/v5/repos/pjc/svnui/raw/install.sh?ref=<源码提交>` 返回 429；
+旧的 raw 引用路径也曾返回 403，不应只凭域名推断可用。以实际匿名下载及内容比对为准。
 上传、匿名下载或校验失败时，保留已有版本和现有 formula，不切换到未验证的附件。
 
-默认最新版本的入口应固定到包含自动查询逻辑的新脚本提交。下载地址不可用或内容不一致时，保留已验证的入口，先修复下载链路。
+安装脚本的不可变入口须包含自动查询逻辑；GitCode 最新版本 API 返回 429 时，README 当前正式版命令显式传 `--version` 跳过查询，并验证该命令可安装。下载地址不可用或内容不一致时，保留已验证的入口，先修复下载链路。
 历史上 0.8.1 发布时沿用 `5acfbc1a896b17a6a69741e260a47cb56ad9fd5f/install.sh`，通过显式参数下载新版本；该旧脚本要求指定版本。
