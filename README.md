@@ -30,7 +30,7 @@ svnui 是一个用 Rust 构建的 **Subversion 终端工作台**。改动文件�
 
 ## 下载与安装
 
-当前正式版 **[1.0.7（GitCode 国内下载）](https://gitcode.com/pjc/svnui/releases/1.0.7)**，提供 macOS 11+ 的双架构安装包。
+当前正式版 **[1.0.8（GitCode 国内下载）](https://gitcode.com/pjc/svnui/releases/1.0.8)**，提供 macOS 11+ 的双架构安装包。
 0.8.1 起在 GitCode 独立发布；GitHub 保留 [0.8.0 历史版本](https://github.com/jc-p/svnui/releases/tag/0.8.0)。
 下载二进制无需 Rust；使用 SVN 功能需要本机有 `svn`，可先运行 `svn --version --quiet` 检查。
 Linux 等其他系统请[从源码构建](#从源码构建)。
@@ -38,7 +38,7 @@ Linux 等其他系统请[从源码构建](#从源码构建)。
 ### 一条命令安装或升级（推荐）
 
 ```bash
-curl -fsSL 'https://raw.gitcode.com/pjc/svnui/blobs/b1ac87208606faaefb6f893fd975079d50c49189/install.sh' | bash -s -- --version 1.0.7
+curl -fsSL 'https://raw.gitcode.com/pjc/svnui/blobs/b1ac87208606faaefb6f893fd975079d50c49189/install.sh' | bash -s -- --version 1.0.8
 ```
 
 脚本识别当前终端架构，从 GitCode 下载指定正式版，校验 SHA256 和二进制版本，
@@ -59,7 +59,7 @@ svnui --version
 指定版本或安装目录：
 
 ```bash
-curl -fsSL 'https://raw.gitcode.com/pjc/svnui/blobs/b1ac87208606faaefb6f893fd975079d50c49189/install.sh' | bash -s -- --version 1.0.7 --bin-dir "$HOME/.local/bin"
+curl -fsSL 'https://raw.gitcode.com/pjc/svnui/blobs/b1ac87208606faaefb6f893fd975079d50c49189/install.sh' | bash -s -- --version 1.0.8 --bin-dir "$HOME/.local/bin"
 ```
 
 GitHub 保留 0.8.0 的历史安装入口，后续新版本请使用 GitCode：
@@ -73,13 +73,13 @@ GitHub 网页或脚本域名连接失败时，优先使用 GitCode 国内入口�
 
 ### 直接下载安装包
 
-| Mac 类型 | `uname -m` | 1.0.7 安装包 |
+| Mac 类型 | `uname -m` | 1.0.8 安装包 |
 |---|---|---|
-| Apple Silicon（M 系列） | `arm64` | [下载 ARM64](https://gitcode.com/pjc/svnui/releases/download/1.0.7/svnui-1.0.7-aarch64-apple-darwin.tar.gz) |
-| Intel，或运行在 Rosetta 下的终端 | `x86_64` | [下载 x86_64](https://gitcode.com/pjc/svnui/releases/download/1.0.7/svnui-1.0.7-x86_64-apple-darwin.tar.gz) |
+| Apple Silicon（M 系列） | `arm64` | [下载 ARM64](https://gitcode.com/pjc/svnui/releases/download/1.0.8/svnui-1.0.8-aarch64-apple-darwin.tar.gz) |
+| Intel，或运行在 Rosetta 下的终端 | `x86_64` | [下载 x86_64](https://gitcode.com/pjc/svnui/releases/download/1.0.8/svnui-1.0.8-x86_64-apple-darwin.tar.gz) |
 
-[SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/1.0.7/SHA256SUMS) ·
-[源码提交与产物清单](https://gitcode.com/pjc/svnui/releases/download/1.0.7/manifest.json) ·
+[SHA256SUMS](https://gitcode.com/pjc/svnui/releases/download/1.0.8/SHA256SUMS) ·
+[源码提交与产物清单](https://gitcode.com/pjc/svnui/releases/download/1.0.8/manifest.json) ·
 [国内发行版列表](https://gitcode.com/pjc/svnui/releases)
 
 选择 `svnui-版本-架构.tar.gz`，Release 页面里的 **Source code** 是源码，不是可直接运行的程序。
@@ -121,7 +121,7 @@ mkdir -p "$HOME/.local/bin"
 ./install-local.sh --no-build
 ```
 
-这会构建 `main` 的当前源码；复现特定发布版本时，在构建前先 `git checkout 1.0.7`。
+这会构建 `main` 的当前源码；复现特定发布版本时，在构建前先 `git checkout 1.0.8`。
 首次构建可能下载依赖；使用 `--locked` 保持依赖版本一致。
 
 ### 本地源码更新
