@@ -1162,10 +1162,8 @@ impl App {
                     match result {
                         Err(e) => self.notify_error("检查撤销范围失败", &e),
                         Ok(entries) => {
-                            // 清单来自真实状态，执行路径也用它 —— 不再用用户选的
-                            // 那个目录去递归。目录递归的话，清单里剔掉某几项就
-                            // 没有意义了（剔了也会被目录整体带进去）。
-                            // 现在是文件级精确清单，剔除才真的剔得掉。
+                            // 普通目录按清单精确撤销；复制/替换/删除/缺失目录需整体恢复。
+                            // SVN 执行层先检查剔除项，拒绝把未确认的子项递归带入。
                             let mut item_paths: Vec<PathBuf> = Vec::new();
                             let items: Vec<String> = entries
                                 .iter()
@@ -1176,10 +1174,10 @@ impl App {
                                     }
                                     let consequence = match entry.sign() {
                                         'A' if !entry.copied => "取消添加，保留本地文件",
-                                        'A' => "取消复制/移动，新增侧可能删除；请先备份",
-                                        'D' | '!' => "恢复到工作副本基线版本",
+                                        'A' => "整体取消复制/移动，目录内文件可能删除；请先备份",
+                                        'D' | '!' => "恢复到工作副本基线版本（目录包含子项）",
                                         'M' => "丢弃内容及属性改动",
-                                        'R' => "撤销替换，新增内容可能删除；请先备份",
+                                        'R' => "整体撤销替换，目录内新增内容可能删除；请先备份",
                                         'C' | 'T' => "丢弃本地改动并清除冲突状态",
                                         '~' => "尝试还原版本状态；阻碍项可能导致失败",
                                         _ => return None,
@@ -1201,7 +1199,7 @@ impl App {
                                     ConfirmPanel::new(
                                         format!("丢弃本地改动：{} 项", items.len()),
                                         format!(
-                                            "范围：{scope}\n清单是文件级精确范围：j/k 移动、Space 剔除不想丢弃的。\n丢弃的内容无法恢复；不影响仓库历史。"
+                                            "范围：{scope}\nj/k 移动、Space 剔除不想丢弃的；复制/替换/删除/缺失目录需整体恢复。\n丢弃的内容无法恢复；不影响仓库历史。"
                                         ),
                                         items,
                                         Op::Revert,
@@ -1982,10 +1980,7 @@ impl App {
                 self.confirm_lock();
             }
 
-            // Ctrl+K = svn cleanup：只解锁、清中断的操作，不删任何文件。
-            //
-            // 删除开关原来写死成 false（CLI 有 --remove-unversioned / --remove-ignored），
-            // 现在放进确认框：默认关闭，打开即升到高危，边框先变红。
+            // Ctrl+K：默认只解锁；确认框可明确选择删除或丢弃本地状态后重新拉取。
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.confirm_cleanup();
             }
@@ -2236,7 +2231,8 @@ impl App {
         };
         // 丢弃本地改动必须明确按 Y；Enter 保持保守默认，直接取消。
         let workflow = matches!(panel.action(), ConfirmAction::Workflow(_));
-        if key.code == KeyCode::Enter && (workflow || matches!(panel.action(), ConfirmAction::Revert(_))) {
+        let recovery = matches!(panel.action(), ConfirmAction::Cleanup) && panel.toggle_on(2);
+        if key.code == KeyCode::Enter && (workflow || recovery || matches!(panel.action(), ConfirmAction::Revert(_))) {
             self.confirm = None;
             self.mode = if workflow { Mode::Workflow } else { Mode::Browse };
             self.notice = Some(Notice::new(if workflow { "已取消分支操作" } else { "已取消丢弃本地改动" }));
@@ -2351,7 +2347,8 @@ impl App {
                     ConfirmAction::Cleanup => {
                         let remove_unversioned = toggles.first().copied().unwrap_or(false);
                         let remove_ignored = toggles.get(1).copied().unwrap_or(false);
-                        self.do_cleanup_confirmed(remove_unversioned, remove_ignored);
+                        let recover = toggles.get(2).copied().unwrap_or(false);
+                        self.do_cleanup_confirmed(remove_unversioned, remove_ignored, recover);
                     }
                 }
             }
@@ -3310,15 +3307,15 @@ impl App {
 
     /// `Ctrl+K`：先确认再 cleanup。
     ///
-    /// 基础 cleanup 只是解锁，低危，本来可以直接跑；但两个删除开关
-    /// 会让同一个键变成不可撤销的删除，所以统一走确认框，
-    /// 由开关决定最终危险级。
+    /// 默认只解锁；删除和彻底恢复均需明确勾选，危险级随开关更新。
     fn confirm_cleanup(&mut self) {
         self.confirm = Some(
             ConfirmPanel::new(
                 "清理工作副本",
-                "svn cleanup：解锁工作副本、清除中断的操作，不改动你的文件。\n\
-                 下面两个开关会**永久删除**文件，默认关闭 —— 打开即为高危。",
+                "默认仅解锁，不撤销改动或冲突。\n\
+                 状态混乱/冲突时，勾选「彻底恢复并重新拉取」：\n\
+                 解锁 → 撤销全部本地改动和冲突 → 删除未纳管/忽略文件 → 更新到最新版本。\n\
+                 彻底恢复包含前两个删除选项，丢弃内容无法找回；请勿同时运行其他 SVN 客户端。",
                 vec![format!("工作副本：{}", self.root.display())],
                 Op::Cleanup,
                 ConfirmAction::Cleanup,
@@ -3331,6 +3328,12 @@ impl App {
                     Danger::Low,
                 ),
                 Toggle::with_danger("同时删除被忽略的文件", false, Danger::High, Danger::Low),
+                Toggle::with_danger(
+                    "彻底恢复并重新拉取（丢弃全部本地改动，含未纳管/忽略文件）",
+                    false,
+                    Danger::High,
+                    Danger::Low,
+                ),
             ]),
         );
         self.mode = Mode::Confirm;
@@ -3615,8 +3618,22 @@ impl App {
 
     /// 真正执行 cleanup。`--vacuum-pristines` 不开放给 TUI：
     /// 它只是省磁盘，风险收益不划算。
-    fn do_cleanup_confirmed(&mut self, remove_unversioned: bool, remove_ignored: bool) {
-        self.spawn_busy("svn cleanup", move |svn| {
+    fn do_cleanup_confirmed(
+        &mut self,
+        remove_unversioned: bool,
+        remove_ignored: bool,
+        recover: bool,
+    ) {
+        let title = if recover {
+            "清理并重新拉取"
+        } else {
+            "svn cleanup"
+        };
+        self.spawn_busy(title, move |svn| {
+            if recover {
+                svn.cleanup_and_update()?;
+                return Ok("已清理本地改动和冲突，并重新拉取到最新版本".into());
+            }
             svn.cleanup(remove_unversioned, remove_ignored, false)?;
             Ok(if remove_unversioned || remove_ignored {
                 "已清理工作副本，并删除了未纳管/被忽略的文件".to_string()
@@ -6893,6 +6910,94 @@ mod refresh_tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.tree.checked_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；删除/缺失目录只报告根节点时也恢复完整子树"]
+    fn revert_deleted_or_missing_directory_restores_hidden_descendants() {
+        let (_tmp, mut app) = temporary_app();
+        let root = app.root.clone();
+        std::fs::create_dir_all(root.join("group/nested")).unwrap();
+        std::fs::write(root.join("group/nested/a.txt"), "base\n").unwrap();
+        run("svn", &["add", "group"], &root);
+        run("svn", &["ci", "-m", "directory"], &root);
+        for deleted in [true, false] {
+            if deleted {
+                run("svn", &["delete", "group"], &root);
+            } else {
+                std::fs::remove_dir_all(root.join("group")).unwrap();
+            }
+            app.reload_sync().unwrap();
+            assert!(app.items.iter().any(|item| item.rel == "group"), "deleted={deleted}, items={:?}", app.items);
+            select_path(&mut app, "group");
+            app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+                .unwrap();
+            wait_for_scan(&mut app);
+            assert_eq!(app.mode, Mode::Confirm);
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+                .unwrap();
+            wait_for_scan(&mut app);
+            assert_eq!(
+                std::fs::read_to_string(root.join("group/nested/a.txt")).unwrap(),
+                "base\n"
+            );
+            assert!(app.svn.changed(&StatusOpts::default()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；确认恢复后才丢弃文件并重新拉取"]
+    fn cleanup_recovery_requires_explicit_toggle_and_y() {
+        let (_tmp, mut app) = temporary_app();
+        let root = app.root.clone();
+        std::fs::write(root.join("a.txt"), "local\n").unwrap();
+        std::fs::write(root.join("new.txt"), "unversioned\n").unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.confirm_cleanup();
+        let panel = app.confirm.as_ref().unwrap();
+        assert_eq!(panel.danger(), Danger::Low);
+        assert!(!panel.toggle_on(0) && !panel.toggle_on(1) && !panel.toggle_on(2));
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Tab)).unwrap();
+        }
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(app.confirm.as_ref().unwrap().toggle_on(2));
+        assert_eq!(app.confirm.as_ref().unwrap().danger(), Danger::High);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let frame = terminal
+            .draw(|frame| app.render(frame, frame.area()))
+            .unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(text.contains("彻底恢复并重新拉取"), "{text}");
+        assert!(text.contains("丢弃本地文件并重新拉取"), "{text}");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+        assert!(!app.is_busy());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "local\n"
+        );
+        assert!(root.join("new.txt").exists());
+        app.confirm_cleanup();
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Tab)).unwrap();
+        }
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        app.handle_key(key(KeyCode::Char('y'))).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(!root.join("new.txt").exists());
+        assert!(app.svn.changed(&StatusOpts::default()).unwrap().is_empty());
     }
 
     #[test]

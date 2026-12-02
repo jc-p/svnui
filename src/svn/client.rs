@@ -774,15 +774,114 @@ impl Svn {
     /// 撤销确认清单中的精确目标；目录不递归带入已被用户剔除的后代。
     pub fn revert_exact(&self, paths: &[PathBuf]) -> Result<RawOutput> {
         if paths.is_empty() {
-            return Ok(RawOutput { stdout: String::new(), stderr: String::new(), code: Some(0) });
+            return Ok(RawOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                code: Some(0),
+            });
         }
-        let mut targets = paths.to_vec();
-        // 先取消新增子项，再取消其父目录，避免父目录先解除纳管后子项报 E155010。
-        targets.sort_by(|a, b| b.components().count().cmp(&a.components().count())
-            .then_with(|| a.cmp(b)));
-        targets.dedup();
-        let args = vec!["revert".to_string(), "--depth".to_string(), "empty".to_string(), "--".to_string()];
-        self.paths_op_owned(&args, &targets)
+        self.guard_paths(paths)?;
+        // 统一父目录别名（例如 macOS /var 和 /private/var），但不跟随目标符号链接。
+        let targets: BTreeSet<PathBuf> = paths
+            .iter()
+            .map(|path| {
+                let abs = self.root.join(path);
+                abs.parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .map(|parent| parent.join(abs.file_name().unwrap_or_default()))
+                    .unwrap_or(abs)
+            })
+            .collect();
+        let mut status_args = vec!["status".into(), "--no-ignore".into(), "--".into()];
+        status_args.extend(
+            targets
+                .iter()
+                .filter(|path| {
+                    !path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| targets.contains(parent))
+                })
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        let status = self.op_no_targets(&status_args)?;
+        let entries = super::porcelain::parse_status(&status.stdout);
+        let recursive: BTreeSet<PathBuf> = entries
+            .iter()
+            .filter_map(|entry| {
+                let path = self.root.join(entry.path.as_std_path());
+                let atomic = entry.text == StatusKind::Replaced
+                    || entry.text == StatusKind::Added && entry.copied;
+                // 整目录删除/缺失只报告根节点；用一次原生递归恢复隐藏的后代。
+                let restoring = matches!(
+                    entry.text,
+                    StatusKind::Deleted | StatusKind::Missing | StatusKind::Incomplete
+                );
+                (targets.contains(&path)
+                    && (restoring
+                        || atomic
+                            && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())))
+                .then_some(path)
+            })
+            .collect();
+        // SVN 不允许精确撤销复制/替换目录。递归前检查全部清单，剔除的子项不能被带入；
+        // 这类目录的递归撤销也可能删除未纳管项，所以连忽略项一并拦截。
+        for entry in &entries {
+            let path = self.root.join(entry.path.as_std_path());
+            if recursive
+                .iter()
+                .any(|root| path != *root && path.starts_with(root))
+                && (matches!(
+                    entry.text,
+                    StatusKind::Unversioned | StatusKind::Ignored | StatusKind::External
+                ) || entry.is_changed() && !targets.contains(&path))
+            {
+                return Err(Error::Explained {
+                    summary: "目录需要整体撤销，已停止执行".into(),
+                    detail: format!("未确认的子项：{}\n请取消父目录，只撤销所选子项；或确认目录内全部改动后重试。需要丢弃全部本地文件时可使用清理中的「彻底恢复并重新拉取」。", entry.path),
+                });
+            }
+        }
+        let mut exact: Vec<PathBuf> = targets
+            .into_iter()
+            .filter(|path| !recursive.iter().any(|root| path.starts_with(root)))
+            .collect();
+        // 取消新增必须子项在前，避免父目录先解除纳管；删除/缺失交由原生递归恢复。
+        exact.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        let args = vec![
+            "revert".to_string(),
+            "--depth".to_string(),
+            "empty".to_string(),
+            "--".to_string(),
+        ];
+        let mut output = RawOutput {
+            code: Some(0),
+            ..RawOutput::default()
+        };
+        if !exact.is_empty() {
+            output = self.paths_op_owned(&args, &exact)?;
+        }
+        let roots: Vec<PathBuf> = recursive
+            .iter()
+            .filter(|path| {
+                !path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| recursive.contains(parent))
+            })
+            .cloned()
+            .collect();
+        if !roots.is_empty() {
+            let recursive_output = self.revert(&roots, false)?;
+            output.stdout.push_str(&recursive_output.stdout);
+            output.stderr.push_str(&recursive_output.stderr);
+        }
+        Ok(output)
     }
 
     /// `svn commit -F -`。提交信息走 stdin，避免 shell 转义问题。
@@ -940,7 +1039,64 @@ impl Svn {
             }
             args.push("--vacuum-pristines".to_string());
         }
+        // 带删除/压缩选项的 cleanup 不会解除残留写锁，必须先单独恢复工作副本。
+        // 先完成参数校验，避免不支持的选项也产生解锁副作用。
+        let recovered = self.op_no_targets(&["cleanup".into()])?;
+        if args.len() == 1 {
+            return Ok(recovered);
+        }
         self.op_no_targets(&args)
+    }
+
+    /// 仅供明确确认过丢弃全部本地文件的恢复流程使用；不提交仓库、不包含 externals。
+    pub fn cleanup_and_update(&self) -> Result<RawOutput> {
+        let step = |stage: &str, result: Result<RawOutput>| {
+            result.map_err(|error| {
+                let detail = match error {
+                    Error::Explained { detail, .. } => detail,
+                    other => other.to_string(),
+                };
+                Error::Explained {
+                    summary: format!("恢复停止：{stage}失败"),
+                    detail: format!(
+                        "已完成的步骤不会自动撤销；请核验工作副本后再重试。\n\n{detail}"
+                    ),
+                }
+            })
+        };
+        step("解除残留锁", self.cleanup(false, false, false))?;
+        // 整个工作副本一次递归撤销，覆盖复制、移动、替换和树冲突的关联状态。
+        step("撤销本地改动和冲突", self.revert(&[], false))?;
+        // 新增文件撤销后成为未纳管项；必须在 update 之前清除，避免同名阻碍。
+        step("删除未纳管/忽略文件", self.cleanup(true, true, false))?;
+        let updated = step("重新拉取", self.update(None, &[]))?;
+        // svn update 可以退出 0 却留下冲突/跳过项，不能据退出码宣称恢复完成。
+        let remaining: Vec<_> = self
+            .status(&StatusOpts {
+                include_ignored: true,
+                ..StatusOpts::default()
+            })?
+            .into_iter()
+            .filter(|entry| {
+                entry.is_changed()
+                    || entry.locked
+                    || matches!(entry.text, StatusKind::Unversioned | StatusKind::Ignored)
+            })
+            .collect();
+        if !remaining.is_empty() {
+            return Err(Error::Explained {
+                summary: "重新拉取后仍有未恢复的项目".into(),
+                detail: crate::policy::render_targets(
+                    "恢复未完成，请检查以下项目；不会继续提交或重复清理：",
+                    &remaining
+                        .iter()
+                        .map(|entry| format!("{} {}", entry.sign(), entry.path))
+                        .collect::<Vec<_>>(),
+                    20,
+                ),
+            });
+        }
+        Ok(updated)
     }
 
     /// `svn lock` / `svn unlock`。
