@@ -47,6 +47,14 @@ pub struct AuthorLogPage {
     pub scanned: usize,
 }
 
+struct LogQuery<'a> {
+    limit: usize,
+    range: String,
+    search: Option<&'a str>,
+    verbose: bool,
+    cancel: Option<&'a CancelToken>,
+}
+
 /// `status` 的查询选项。
 ///
 /// `Default` 必须手写：派生的默认值会把 `include_unversioned` 设成 false，
@@ -407,8 +415,36 @@ impl Svn {
     ///
     /// 输出里的路径是仓库相对路径，不需要 shorten 处理。
     pub fn rev_diff(&self, rev: u64) -> Result<RawOutput> {
+        self.rev_diff_paths(rev, &[])
+    }
+
+    /// 查看指定路径在该版本中的改动；空路径保持整个工作副本范围。
+    pub fn rev_diff_paths(&self, rev: u64, paths: &[PathBuf]) -> Result<RawOutput> {
         let r = rev.to_string();
-        self.op_no_targets(&["diff".to_string(), "-c".to_string(), r])
+        let mut args = vec!["diff".to_string(), "-c".to_string(), r];
+        args.extend(self.history_targets(paths)?);
+        self.op_no_targets(&args)
+    }
+
+    /// 按日志中的仓库路径查看单项改动，不依赖该文件仍在工作副本或 HEAD 中。
+    pub fn rev_path_diff(&self, rev: u64, path: &crate::domain::LogPath) -> Result<RawOutput> {
+        if rev == 0 || !path.path.as_str().starts_with('/') {
+            return Err(Error::Parse("历史 diff 需要有效版本和仓库绝对路径".into()));
+        }
+        // 日志路径是未编码文本；保留分隔符，编码 %、@、空格和非 ASCII 字节。
+        let mut target = String::from("^");
+        for byte in path.path.as_str().bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                target.push(byte as char);
+            } else {
+                use std::fmt::Write;
+                let _ = write!(target, "%{byte:02X}");
+            }
+        }
+        // 删除项在提交后已不存在，必须以删除前的版本定位；其余以提交版本定位。
+        let peg = if path.action == 'D' { rev - 1 } else { rev };
+        target.push_str(&format!("@{peg}"));
+        self.op_no_targets(&["diff".into(), "-c".into(), rev.to_string(), target])
     }
 
     /// `svn diff -r FROM:TO`：两个版本之间改了什么。
@@ -416,6 +452,11 @@ impl Svn {
     /// 与 `rev_diff`（`-c REV`，单个版本引入的变化）区分开：
     /// 这个回答的是"从 A 到 B 累计改了哪些"，跨多个提交。
     pub fn rev_range_diff(&self, from: u64, to: u64) -> Result<RawOutput> {
+        self.rev_range_diff_paths(from, to, &[])
+    }
+
+    /// 路径历史的区间对比沿用打开历史时锁定的范围。
+    pub fn rev_range_diff_paths(&self, from: u64, to: u64, paths: &[PathBuf]) -> Result<RawOutput> {
         let (a, b) = if from <= to {
             (from, to)
         } else {
@@ -423,11 +464,18 @@ impl Svn {
             // 让用户自己去想"谁在前面"是没必要的心智负担。
             (to, from)
         };
-        self.op_no_targets(&[
+        let mut args = vec![
             "diff".to_string(),
             "-r".to_string(),
             format!("{}:{}", a, b),
-        ])
+        ];
+        args.extend(self.history_targets(paths)?);
+        self.op_no_targets(&args)
+    }
+
+    fn history_targets(&self, paths: &[PathBuf]) -> Result<Vec<String>> {
+        // 空 peg 防止文件名中的 @ 被 SVN 当作历史修订号。
+        Ok(self.guard_paths(paths)?.into_iter().map(|p| format!("{p}@")).collect())
     }
 
     pub fn log(&self, limit: usize, paths: &[PathBuf]) -> Result<Vec<LogEntry>> {
@@ -482,17 +530,13 @@ impl Svn {
         })
     }
 
-    /// `svn log`，可选服务端搜索。
-    ///
-    /// `search` 非空时加 `--search`（svn 1.8+，**在服务器端过滤**）。
-    /// 这一条很关键：默认只加载 100 条，靠翻页永远够不到更早的提交；
-    /// 而 `--search` 让服务器在**全部历史**里找，真正解决"找不到了"。
+    /// CLI 的 `svn log --search`：由 SVN 客户端匹配关键词，limit 限制
+    /// 检查的日志数量，不能当作匹配结果数量或全部历史搜索。
     ///
     /// 旧版本 svn 不认识 `--search`，会直接报错；
     /// 调用方负责探测版本并决定是否传入（见 `Svn::supports_log_search`）。
     ///
-    /// 另外 `-v` 只在**不搜索**时加：搜索结果通常很多，
-    /// 全量带 `-v` 会让服务端返回体积翻好几倍，拖慢首屏。
+    /// 只有不搜索时携带改动路径，保留原有 CLI 的输出契约。
     /// 需要改动文件时再按版本单独查（`log_rev(rev, true)`）。
     pub fn log_search(
         &self,
@@ -500,24 +544,89 @@ impl Svn {
         paths: &[PathBuf],
         search: Option<&str>,
     ) -> Result<Vec<LogEntry>> {
-        let owned = self.guard_paths(paths)?;
-        let lim = limit.to_string();
+        let verbose = search.filter(|s| !s.trim().is_empty()).is_none();
+        self.log_page_inner(paths, LogQuery { limit, range: "HEAD:0".into(), search, verbose, cancel: None })
+    }
+
+    /// TUI 摘要分页不携带改动路径；before 为排他的修订号游标。
+    /// 普通 CLI 的 log/log_search 保留原来的 verbose 契约。
+    pub fn log_summary_page(
+        &self,
+        limit: usize,
+        paths: &[PathBuf],
+        search: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<Vec<LogEntry>> {
+        if before.is_some_and(|rev| rev <= 1) {
+            return Ok(Vec::new());
+        }
+        let range = before.map_or_else(|| "HEAD:0".into(), |rev| format!("{}:0", rev - 1));
+        self.log_page_inner(paths, LogQuery { limit, range, search, verbose: false, cancel: None })
+    }
+
+    /// 不使用 --search：始终返回实际检查过的一批摘要，由历史层匹配并推进游标。
+    pub(crate) fn log_summary_range(
+        &self,
+        limit: usize,
+        paths: &[PathBuf],
+        before: Option<u64>,
+        after: Option<u64>,
+        bounds: Option<(&str, &str)>,
+        cancel: &CancelToken,
+    ) -> Result<Vec<LogEntry>> {
+        if before.is_some_and(|rev| rev <= 1) || after == Some(u64::MAX) {
+            return Ok(Vec::new());
+        }
+        let (upper, lower) = bounds.unwrap_or(("HEAD", "0"));
+        let range = match (before, after) {
+            (Some(rev), _) => format!("{}:{lower}", rev - 1),
+            // 包含边界再移除：没有新提交时 HEAD 可能正好等于 rev，
+            // 直接使用 rev+1 会查询尚不存在的版本并报错。
+            (_, Some(rev)) => format!("{upper}:{rev}"),
+            _ => format!("{upper}:{lower}"),
+        };
+        let mut entries = self.log_page_inner(paths, LogQuery { limit, range, search: None, verbose: false, cancel: Some(cancel) })?;
+        if before.is_none() {
+            if let Some(after) = after { entries.retain(|entry| entry.revision > after); }
+        }
+        Ok(entries)
+    }
+
+    fn log_page_inner(
+        &self,
+        paths: &[PathBuf],
+        query: LogQuery<'_>,
+    ) -> Result<Vec<LogEntry>> {
+        let owned = self.history_targets(paths)?;
+        let lim = query.limit.to_string();
         // 必须显式给 `-r`：不写时 svn 从「工作副本 revision」往回列，
         // 而刚提交过的工作副本是混合 revision（提交过的文件是新号、
         // 其余还是旧号），svn 取**最小的那个**当起点 —— 刚提交的条目
         // 就不在列表里，表现是"提交完了看历史还是旧的"。
-        let mut args: Vec<&str> = vec!["log", "--xml", "-r", "HEAD:0", "-l", &lim];
-        if let Some(kw) = search.filter(|s| !s.trim().is_empty()) {
+        let mut args: Vec<&str> = vec!["log", "--xml", "-r", &query.range, "-l", &lim];
+        if let Some(kw) = query.search.filter(|s| !s.trim().is_empty()) {
             args.push("--search");
             args.push(kw);
-        } else {
+        } else if query.verbose {
             args.push("-v");
         }
         for p in &owned {
             args.push(p.as_str());
         }
-        let out = run(&self.exe, &args, &self.root, &self.opts(true))?;
+        let out = match query.cancel {
+            Some(cancel) => super::command::run_cancellable(&self.exe, &args, &self.root, &self.opts(true), cancel)?,
+            None => run(&self.exe, &args, &self.root, &self.opts(true))?,
+        };
         super::parser::parse_log_xml(&out.stdout)
+    }
+
+    /// 本地工作副本 info 同时识别 switched 路径；缓存不能仅靠磁盘路径复用。
+    pub(crate) fn history_info(&self, paths: &[PathBuf], cancel: &CancelToken) -> Result<RepoInfo> {
+        let owned = self.history_targets(paths)?;
+        let mut args = vec!["info", "--xml"];
+        args.extend(owned.iter().map(String::as_str));
+        let out = super::command::run_cancellable(&self.exe, &args, &self.root, &self.opts(false), cancel)?;
+        super::parser::parse_info_xml(&out.stdout, &self.root.to_string_lossy())
     }
 
     /// 是否支持 `svn log --search`（1.8+）。
@@ -533,6 +642,23 @@ impl Svn {
     /// `-r N` 显示该版本的日志条目。svn 没有 git 那种 cherry-pick 语义，
     /// 用 `-r` 更接近用户按版本号查日志的预期。
     pub fn log_rev(&self, rev: &str, verbose: bool) -> Result<Vec<LogEntry>> {
+        self.log_rev_inner(rev, verbose, None)
+    }
+
+    pub(crate) fn log_rev_cancellable(
+        &self,
+        rev: u64,
+        cancel: &CancelToken,
+    ) -> Result<Vec<LogEntry>> {
+        self.log_rev_inner(&rev.to_string(), true, Some(cancel))
+    }
+
+    fn log_rev_inner(
+        &self,
+        rev: &str,
+        verbose: bool,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<LogEntry>> {
         let mut args: Vec<String> = vec!["log".into(), "--xml".into()];
         // ⚠️ --xml 必须加：下面用 parse_log_xml 解析。
         //    不加的话 svn 输出纯文本（------ 分隔线那种），
@@ -544,7 +670,12 @@ impl Svn {
         args.push("-r".into());
         args.push(rev.to_string());
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let out = run(&self.exe, &refs, &self.root, &self.opts(false))?;
+        let out = match cancel {
+            Some(cancel) => super::command::run_cancellable(
+                &self.exe, &refs, &self.root, &self.opts(false), cancel,
+            )?,
+            None => run(&self.exe, &refs, &self.root, &self.opts(false))?,
+        };
         super::parser::parse_log_xml(&out.stdout)
     }
 
@@ -643,15 +774,114 @@ impl Svn {
     /// 撤销确认清单中的精确目标；目录不递归带入已被用户剔除的后代。
     pub fn revert_exact(&self, paths: &[PathBuf]) -> Result<RawOutput> {
         if paths.is_empty() {
-            return Ok(RawOutput { stdout: String::new(), stderr: String::new(), code: Some(0) });
+            return Ok(RawOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                code: Some(0),
+            });
         }
-        let mut targets = paths.to_vec();
-        // 先取消新增子项，再取消其父目录，避免父目录先解除纳管后子项报 E155010。
-        targets.sort_by(|a, b| b.components().count().cmp(&a.components().count())
-            .then_with(|| a.cmp(b)));
-        targets.dedup();
-        let args = vec!["revert".to_string(), "--depth".to_string(), "empty".to_string(), "--".to_string()];
-        self.paths_op_owned(&args, &targets)
+        self.guard_paths(paths)?;
+        // 统一父目录别名（例如 macOS /var 和 /private/var），但不跟随目标符号链接。
+        let targets: BTreeSet<PathBuf> = paths
+            .iter()
+            .map(|path| {
+                let abs = self.root.join(path);
+                abs.parent()
+                    .and_then(|parent| parent.canonicalize().ok())
+                    .map(|parent| parent.join(abs.file_name().unwrap_or_default()))
+                    .unwrap_or(abs)
+            })
+            .collect();
+        let mut status_args = vec!["status".into(), "--no-ignore".into(), "--".into()];
+        status_args.extend(
+            targets
+                .iter()
+                .filter(|path| {
+                    !path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| targets.contains(parent))
+                })
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        let status = self.op_no_targets(&status_args)?;
+        let entries = super::porcelain::parse_status(&status.stdout);
+        let recursive: BTreeSet<PathBuf> = entries
+            .iter()
+            .filter_map(|entry| {
+                let path = self.root.join(entry.path.as_std_path());
+                let atomic = entry.text == StatusKind::Replaced
+                    || entry.text == StatusKind::Added && entry.copied;
+                // 整目录删除/缺失只报告根节点；用一次原生递归恢复隐藏的后代。
+                let restoring = matches!(
+                    entry.text,
+                    StatusKind::Deleted | StatusKind::Missing | StatusKind::Incomplete
+                );
+                (targets.contains(&path)
+                    && (restoring
+                        || atomic
+                            && std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())))
+                .then_some(path)
+            })
+            .collect();
+        // SVN 不允许精确撤销复制/替换目录。递归前检查全部清单，剔除的子项不能被带入；
+        // 这类目录的递归撤销也可能删除未纳管项，所以连忽略项一并拦截。
+        for entry in &entries {
+            let path = self.root.join(entry.path.as_std_path());
+            if recursive
+                .iter()
+                .any(|root| path != *root && path.starts_with(root))
+                && (matches!(
+                    entry.text,
+                    StatusKind::Unversioned | StatusKind::Ignored | StatusKind::External
+                ) || entry.is_changed() && !targets.contains(&path))
+            {
+                return Err(Error::Explained {
+                    summary: "目录需要整体撤销，已停止执行".into(),
+                    detail: format!("未确认的子项：{}\n请取消父目录，只撤销所选子项；或确认目录内全部改动后重试。需要丢弃全部本地文件时可使用清理中的「彻底恢复并重新拉取」。", entry.path),
+                });
+            }
+        }
+        let mut exact: Vec<PathBuf> = targets
+            .into_iter()
+            .filter(|path| !recursive.iter().any(|root| path.starts_with(root)))
+            .collect();
+        // 取消新增必须子项在前，避免父目录先解除纳管；删除/缺失交由原生递归恢复。
+        exact.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        let args = vec![
+            "revert".to_string(),
+            "--depth".to_string(),
+            "empty".to_string(),
+            "--".to_string(),
+        ];
+        let mut output = RawOutput {
+            code: Some(0),
+            ..RawOutput::default()
+        };
+        if !exact.is_empty() {
+            output = self.paths_op_owned(&args, &exact)?;
+        }
+        let roots: Vec<PathBuf> = recursive
+            .iter()
+            .filter(|path| {
+                !path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| recursive.contains(parent))
+            })
+            .cloned()
+            .collect();
+        if !roots.is_empty() {
+            let recursive_output = self.revert(&roots, false)?;
+            output.stdout.push_str(&recursive_output.stdout);
+            output.stderr.push_str(&recursive_output.stderr);
+        }
+        Ok(output)
     }
 
     /// `svn commit -F -`。提交信息走 stdin，避免 shell 转义问题。
@@ -809,7 +1039,64 @@ impl Svn {
             }
             args.push("--vacuum-pristines".to_string());
         }
+        // 带删除/压缩选项的 cleanup 不会解除残留写锁，必须先单独恢复工作副本。
+        // 先完成参数校验，避免不支持的选项也产生解锁副作用。
+        let recovered = self.op_no_targets(&["cleanup".into()])?;
+        if args.len() == 1 {
+            return Ok(recovered);
+        }
         self.op_no_targets(&args)
+    }
+
+    /// 仅供明确确认过丢弃全部本地文件的恢复流程使用；不提交仓库、不包含 externals。
+    pub fn cleanup_and_update(&self) -> Result<RawOutput> {
+        let step = |stage: &str, result: Result<RawOutput>| {
+            result.map_err(|error| {
+                let detail = match error {
+                    Error::Explained { detail, .. } => detail,
+                    other => other.to_string(),
+                };
+                Error::Explained {
+                    summary: format!("恢复停止：{stage}失败"),
+                    detail: format!(
+                        "已完成的步骤不会自动撤销；请核验工作副本后再重试。\n\n{detail}"
+                    ),
+                }
+            })
+        };
+        step("解除残留锁", self.cleanup(false, false, false))?;
+        // 整个工作副本一次递归撤销，覆盖复制、移动、替换和树冲突的关联状态。
+        step("撤销本地改动和冲突", self.revert(&[], false))?;
+        // 新增文件撤销后成为未纳管项；必须在 update 之前清除，避免同名阻碍。
+        step("删除未纳管/忽略文件", self.cleanup(true, true, false))?;
+        let updated = step("重新拉取", self.update(None, &[]))?;
+        // svn update 可以退出 0 却留下冲突/跳过项，不能据退出码宣称恢复完成。
+        let remaining: Vec<_> = self
+            .status(&StatusOpts {
+                include_ignored: true,
+                ..StatusOpts::default()
+            })?
+            .into_iter()
+            .filter(|entry| {
+                entry.is_changed()
+                    || entry.locked
+                    || matches!(entry.text, StatusKind::Unversioned | StatusKind::Ignored)
+            })
+            .collect();
+        if !remaining.is_empty() {
+            return Err(Error::Explained {
+                summary: "重新拉取后仍有未恢复的项目".into(),
+                detail: crate::policy::render_targets(
+                    "恢复未完成，请检查以下项目；不会继续提交或重复清理：",
+                    &remaining
+                        .iter()
+                        .map(|entry| format!("{} {}", entry.sign(), entry.path))
+                        .collect::<Vec<_>>(),
+                    20,
+                ),
+            });
+        }
+        Ok(updated)
     }
 
     /// `svn lock` / `svn unlock`。

@@ -9,7 +9,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::tui::theme;
+use crate::tui::{icons, keymap::KeyMap, theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -37,6 +37,8 @@ impl Level {
             .any(|s| heading.starts_with(s))
         {
             Self::Warning
+        } else if heading.starts_with("已取消") {
+            Self::Info
         } else if heading.starts_with("已") {
             Self::Success
         } else {
@@ -50,6 +52,15 @@ impl Level {
             Self::Success => "成功",
             Self::Warning => "警告",
             Self::Error => "错误",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Info => icons::INFO,
+            Self::Success => icons::SUCCESS,
+            Self::Warning => icons::WARNING,
+            Self::Error => icons::ERROR,
         }
     }
 
@@ -150,6 +161,7 @@ pub struct NoticePanel {
     viewport: usize,
     feedback: Option<(Level, String)>,
     content_width: u16,
+    mouse_area: Option<Rect>,
 }
 
 impl NoticePanel {
@@ -177,11 +189,15 @@ impl NoticePanel {
             viewport: 0,
             feedback: None,
             content_width,
+            mouse_area: None,
         }
     }
 
     pub fn message(&self) -> &str {
         &self.message
+    }
+    pub(crate) fn mouse_area(&self) -> Option<Rect> {
+        self.mouse_area
     }
 
     pub fn feedback(&mut self, level: Level, message: String) {
@@ -224,9 +240,9 @@ impl NoticePanel {
         }
     }
 
-    /// 非模态通知最多三行正文；省略只影响显示，F4 仍可读取、复制全文。
+    /// 短回执只展示正文；超过三行时才提示首选详情键，原文始终保留。
     pub fn render_toast(&mut self, f: &mut Frame, area: Rect, details_key: &str) {
-        let width = (self.content_width + 4).clamp(32, 60);
+        let width = (self.content_width + 4).clamp(16, 60);
         let bounds = corner_area(area, width, 5);
         if bounds.width < 6 || bounds.height < 3 {
             return;
@@ -235,20 +251,28 @@ impl NoticePanel {
         let height = (self.rows.len().min(3) as u16 + 2).min(bounds.height);
         let pop = Rect::new(bounds.x, bounds.y, bounds.width, height);
         theme::clear(f, pop);
-        let block = theme::block()
+        let truncated = self.rows.len() > height.saturating_sub(2) as usize;
+        let mut block = theme::block()
             .borders(Borders::ALL)
-            .title(Span::styled(
-                format!(" {} ", self.level.label()),
-                self.level.style(),
-            ))
-            .title_bottom(
-                Line::from(Span::styled(
-                    format!(" {details_key} 详情 "),
-                    theme::Theme::dim(),
-                ))
-                .alignment(Alignment::Right),
-            )
             .border_style(self.level.style().remove_modifier(Modifier::BOLD));
+        // 完整的普通回执已经说明了结果；仅严重提示和长摘要需要等级标题。
+        if truncated || matches!(self.level, Level::Warning | Level::Error) {
+            block = block.title(Span::styled(
+                format!(" {} {} ", self.level.icon(), self.level.label()),
+                self.level.style(),
+            ));
+        }
+        // 只展示实际可按的首选入口，避免兼容别名挤满边框或显示“未绑定”。
+        let primary = details_key.split(" / ").next().unwrap_or("").trim();
+        if truncated && !primary.is_empty() && primary != "未绑定" {
+            let hint = Line::from(Span::styled(
+                format!(" {primary} 详情 "),
+                theme::Theme::dim(),
+            ));
+            if hint.width() <= pop.width.saturating_sub(2) as usize {
+                block = block.title_bottom(hint.alignment(Alignment::Right));
+            }
+        }
         let body = padded_body(block.inner(pop));
         f.render_widget(block, pop);
         let mut lines = self
@@ -270,6 +294,11 @@ impl NoticePanel {
     }
 
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
+        self.render_with_bindings(f, area, &KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &KeyMap) {
+        self.mouse_area = None;
         // 短消息详情也按内容收紧；长错误最多占窗口约三分之二，留出仓库上下文。
         let max_width = ((u32::from(area.width) * 2 / 3) as u16).clamp(40, 96);
         let width = (self.content_width + 4).clamp(40, max_width);
@@ -286,6 +315,7 @@ impl NoticePanel {
             .saturating_add(2 + feedback_height as usize)
             .min(bounds.height as usize) as u16;
         let pop = Rect::new(bounds.x, bounds.y, bounds.width, height);
+        self.mouse_area = Some(pop);
         let mut body = padded_body(Rect::new(
             pop.x + 1,
             pop.y + 1,
@@ -296,31 +326,34 @@ impl NoticePanel {
         self.viewport = body.height as usize;
         self.scroll = self.scroll.min(self.max_scroll());
         let scrolling = self.rows.len() > self.viewport;
-        let keys = if scrolling && pop.width >= 36 {
-            " ↑↓ 滚动 · y 复制 · Esc 关闭 "
-        } else {
-            " y 复制 · Esc 关闭 "
-        };
-        let mut block = theme::block()
-            .borders(Borders::ALL)
-            .title(Span::styled(
-                format!(" {} · 详情 ", self.level.label()),
-                self.level.style(),
-            ))
-            .title_bottom(
-                Line::from(Span::styled(keys, theme::Theme::dim())).alignment(Alignment::Right),
+        let up = bindings.label("navigation.up");
+        let down = bindings.label("navigation.down");
+        let copy = bindings.label("notice.copy");
+        let short = |label: &str| label.split(" / ").next().unwrap_or("未绑定").to_owned();
+        let prefix = if scrolling && pop.width >= 36 {
+            format!(
+                "{} / {} 滚动 · {} 复制",
+                short(&up),
+                short(&down),
+                short(&copy)
             )
-            .border_style(self.level.style().remove_modifier(Modifier::BOLD));
+        } else {
+            format!("{} 复制", short(&copy))
+        };
+        let keys = format!(
+            " {} · Esc 关闭 ",
+            theme::fit(&prefix, pop.width.saturating_sub(14) as usize)
+        );
+        let mut dialog = crate::tui::dialog::Dialog::new(format!("{} 通知详情", self.level.icon()))
+            .accent(self.level.style())
+            .badge(self.level.label(), self.level.style());
         if scrolling && pop.width >= 48 {
-            block = block.title_top(
-                Line::from(Span::styled(
-                    format!(" ↑↓ PgUp/PgDn · {}/{} ", self.scroll + 1, self.rows.len()),
-                    theme::Theme::dim(),
-                ))
-                .alignment(Alignment::Right),
-            );
+            dialog = dialog.metadata(format!("{} / {}", self.scroll + 1, self.rows.len()));
         }
-        theme::clear(f, pop);
+        let block = dialog.block(pop).title_bottom(
+            Line::from(Span::styled(keys, theme::Theme::dim())).alignment(Alignment::Right),
+        );
+        theme::clear_popup(f, pop);
         f.render_widget(block, pop);
         let lines = self
             .rows
@@ -351,6 +384,35 @@ impl NoticePanel {
 }
 
 /// 避开顶栏与主体边框；极窄、极矮窗口按实际空间缩小，支持非零原点。
+/// 摘要只放在当前弹框之外；空间不足时保留全文入口，不覆盖正在操作的内容。
+pub(crate) fn toast_area(area: Rect, dialog: Option<Rect>) -> Option<Rect> {
+    let Some(dialog) = dialog
+        .map(|dialog| dialog.intersection(area))
+        .filter(|dialog| !dialog.is_empty())
+    else {
+        return Some(area);
+    };
+    // 优先使用上方空隙，保留右上角习惯；其次右、左、下方，所有候选均与弹框分离。
+    [
+        Rect::new(area.x, area.y, area.width, dialog.y.saturating_sub(area.y)),
+        Rect::new(
+            dialog.right(),
+            area.y,
+            area.right().saturating_sub(dialog.right()),
+            area.height,
+        ),
+        Rect::new(area.x, area.y, dialog.x.saturating_sub(area.x), area.height),
+        Rect::new(
+            area.x,
+            dialog.bottom(),
+            area.width,
+            area.bottom().saturating_sub(dialog.bottom()),
+        ),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.width >= 18 && candidate.height >= 3)
+}
+
 fn corner_area(area: Rect, width: u16, height: u16) -> Rect {
     let margin = u16::from(area.width >= 12);
     let top = if area.height >= 8 { 2 } else { 0 };
@@ -421,7 +483,120 @@ mod tests {
     }
 
     #[test]
-    fn notice_colors_and_toasts_keep_details_entry() {
+    fn toast_area_stays_outside_dialogs_and_within_nonzero_viewports() {
+        for origin in [0, 3] {
+            for width in [24, 40, 64, 110, 180] {
+                for height in [7, 12, 18, 30, 42] {
+                    let area = Rect::new(origin, origin, width, height);
+                    assert_eq!(toast_area(area, None), Some(area));
+                    assert_eq!(toast_area(area, Some(area)), None);
+                    for dialog in [
+                        theme::centered(area, 86, 84, 30, 8),
+                        Rect::new(area.x + 1, area.y + 3, width / 2, height / 2),
+                        Rect::new(area.right(), area.bottom(), 10, 10),
+                    ] {
+                        if let Some(free) = toast_area(area, Some(dialog)) {
+                            assert_eq!(free.intersection(area), free);
+                            assert!(free.intersection(dialog).is_empty());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn toast_in_free_top_band_preserves_the_complete_dialog() {
+        let area = Rect::new(0, 0, 180, 42);
+        let dialog = Rect::new(10, 3, 160, 36);
+        let free = toast_area(area, Some(dialog)).unwrap();
+        assert_eq!(free, Rect::new(0, 0, 180, 3));
+        let mut terminal = Terminal::new(TestBackend::new(180, 42)).unwrap();
+        let mut panel = NoticePanel::with_level("TOAST_VISIBLE".into(), Level::Info);
+        let frame = terminal
+            .draw(|f| {
+                for y in dialog.y..dialog.bottom() {
+                    for x in dialog.x..dialog.right() {
+                        f.buffer_mut()[(x, y)].set_symbol("D");
+                    }
+                }
+                panel.render_toast(f, free, "Ctrl+n");
+            })
+            .unwrap();
+        for y in dialog.y..dialog.bottom() {
+            for x in dialog.x..dialog.right() {
+                assert_eq!(frame.buffer[(x, y)].symbol(), "D");
+            }
+        }
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("TOAST_VISIBLE"));
+    }
+
+    #[test]
+    fn short_toast_only_shows_feedback_without_redundant_titles_or_keys() {
+        let mut panel = NoticePanel::with_level("已取消".into(), Level::Info);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = terminal
+            .draw(|f| panel.render_toast(f, f.area(), "Ctrl+n / Ctrl+x n"))
+            .unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(text.contains("已取消"));
+        for redundant in ["提示", "成功", "详情", "Ctrl+"] {
+            assert!(!text.contains(redundant), "短反馈不应显示 {redundant}");
+        }
+        let occupied = frame
+            .buffer
+            .content
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| !cell.symbol().trim().is_empty())
+            .map(|(i, _)| (i % 80, i / 80))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            occupied.iter().map(|(_, y)| y).max().unwrap()
+                - occupied.iter().map(|(_, y)| y).min().unwrap(),
+            2
+        );
+        assert!(
+            occupied.iter().map(|(x, _)| x).max().unwrap()
+                - occupied.iter().map(|(x, _)| x).min().unwrap()
+                < 18,
+            "短反馈应按内容收紧宽度"
+        );
+    }
+
+    #[test]
+    fn cancelled_feedback_is_informational_without_changing_successful_results() {
+        for message in [
+            "已取消",
+            "已取消提交",
+            "已取消分支操作",
+            "已取消丢弃本地改动",
+        ] {
+            assert_eq!(Notice::new(message).level, Level::Info, "{message}");
+            assert_eq!(NoticePanel::new(message.into()).level, Level::Info);
+        }
+        assert_eq!(Notice::new("已提交 3 项").level, Level::Success);
+        assert_eq!(
+            Notice::success("已取消订阅").level,
+            Level::Success,
+            "显式等级仍应优先于文案推断"
+        );
+    }
+
+    #[test]
+    fn notice_toasts_keep_severity_without_unnecessary_detail_hints() {
         for (message, level, color) in [
             (
                 "提交失败：/a/path/失败.sql",
@@ -450,8 +625,11 @@ mod tests {
                     .flat_map(|c| c.symbol().chars())
                     .filter(|c| !c.is_whitespace())
                     .collect::<String>();
-                assert!(text.contains("F4详情"));
-                assert!(text.contains(level.label()));
+                assert!(!text.contains("F4详情"), "完整正文无需详情提示");
+                assert_eq!(
+                    text.contains(level.label()),
+                    matches!(level, Level::Warning | Level::Error)
+                );
                 assert!(frame.buffer.content.iter().any(|c| Some(c.fg) == color));
             }
         }
@@ -564,8 +742,11 @@ mod tests {
                     .flat_map(|c| c.symbol().chars())
                     .filter(|c| !c.is_whitespace())
                     .collect::<String>();
-                assert!(text.contains("成功"));
-                assert!(text.contains(if details { "Esc关闭" } else { "F4详情" }));
+                if details {
+                    assert!(text.contains("成功") && text.contains("Esc关闭"));
+                } else {
+                    assert!(!text.contains("成功") && !text.contains("F4详情"));
+                }
                 assert_eq!(panel.message(), "已切换到 A8_V26.1.12.4_ZZJR");
             }
         }
@@ -577,7 +758,7 @@ mod tests {
         let mut panel = NoticePanel::with_level(message.clone(), Level::Info);
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         let frame = terminal
-            .draw(|f| panel.render_toast(f, f.area(), "F4"))
+            .draw(|f| panel.render_toast(f, f.area(), "Ctrl+n / Ctrl+x n"))
             .unwrap();
         let text = frame
             .buffer
@@ -587,6 +768,21 @@ mod tests {
             .collect::<String>();
         assert!(text.contains('…'));
         assert!(!text.contains("TAIL"));
+        let compact = text
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect::<String>();
+        assert!(compact.contains("Ctrl+n详情"));
+        assert!(!compact.contains("Ctrl+xn"), "兼容别名不应挤占摘要边框");
+        let unbound = terminal
+            .draw(|f| panel.render_toast(f, f.area(), "未绑定"))
+            .unwrap()
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(!unbound.contains("未绑定") && !unbound.contains("详情"));
         assert!(matches!(
             panel.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
             Action::Copy

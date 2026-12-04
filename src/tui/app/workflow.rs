@@ -31,7 +31,7 @@ impl App {
                 let tx = self.tx.clone();
                 self.busy = Some("准备分支操作（只读）".into());
                 self.workflow_preparing = true;
-                std::thread::spawn(move || {
+                spawn_background(tx.clone(), BgDone::WorkflowPrepared(Err(background_error())), move || {
                     let _ = tx.send(BgDone::WorkflowPrepared(svn.prepare_workflow(&request)));
                 });
             }
@@ -83,7 +83,7 @@ impl App {
         let tx = self.tx.clone();
         self.busy = Some(operation.title().into());
         self.mode = Mode::Workflow;
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::WorkflowFinished(operation, Err(background_error())), move || {
             let result = plan.execute(&svn).map(|output| {
                 format!(
                     "{}\n{}\n{}",
@@ -194,6 +194,12 @@ mod tests {
             .unwrap();
     }
 
+    fn shortcut(app: &mut App, ch: char) {
+        // 当前内置键位为 Ctrl+B/T/E；Ctrl+X 双键前缀已在 1.0.5 移除。
+        let ch = if ch == 'm' { 'e' } else { ch };
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)).unwrap();
+    }
+
     fn submit(app: &mut App) {
         app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
             .unwrap();
@@ -215,9 +221,9 @@ mod tests {
         let (temp, mut app, url) = fixture();
         key(&mut app, KeyCode::Char('B'));
         assert_eq!(app.mode, Mode::Workflow);
-        key(&mut app, KeyCode::F(2));
-        key(&mut app, KeyCode::F(1));
-        assert!(!app.show_help, "表单内 F1 是分支操作，不应被全局帮助截获");
+        shortcut(&mut app, 't');
+        shortcut(&mut app, 'b');
+        assert!(!app.show_help, "分支页签快捷键不应被全局帮助截获");
         app.handle_paste("^/branches/topic".into());
         key(&mut app, KeyCode::Tab);
         key(&mut app, KeyCode::Tab);
@@ -261,11 +267,11 @@ mod tests {
 
     #[test]
     #[ignore = "需要 svn + svnadmin；仅操作临时本地仓库"]
-    fn workflow_tui_f4_opens_readonly_preview_and_discards_stale_preparation() {
+    fn workflow_tui_merge_shortcut_opens_readonly_preview_and_discards_stale_preparation() {
         let (temp, mut app, url) = fixture();
         key(&mut app, KeyCode::Char('B'));
-        key(&mut app, KeyCode::F(4));
-        assert!(!app.show_notice, "表单内 F4 不能被通知面板截获");
+        shortcut(&mut app, 'm');
+        assert!(!app.show_notice, "合并预演快捷键不能被通知面板截获");
         assert_eq!(
             app.workflow.as_ref().unwrap().request().operation,
             WorkflowOperation::MergePreview
@@ -278,7 +284,7 @@ mod tests {
 
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Char('B'));
-        key(&mut app, KeyCode::F(1));
+        shortcut(&mut app, 'b');
         app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
             .unwrap();
         app.handle_paste("^/branches/unused".into());

@@ -171,6 +171,25 @@ class ReleaseScripts(unittest.TestCase):
         self.run_script('0.4.3', '--no-publish', '--offline', script='release.sh', success=False)
         self.assertEqual(self.git('tag'), '')
 
+    def test_gitcode_origin_allows_offline_packaging_without_github(self) -> None:
+        self.git('remote', 'set-url', 'origin', 'https://gitcode.com/pjc/svnui.git')
+        self.run_script('--no-publish', '--offline')
+        self.assertFalse(any(call[0] in ('gh', 'brew') for call in self.calls()))
+        self.git('remote', 'remove', 'origin')
+        self.run_script('--no-publish', '--offline')
+
+    def test_gitcode_blocks_legacy_publish_before_version_or_remote_writes(self) -> None:
+        self.git('remote', 'set-url', 'origin', 'https://gitcode.com/pjc/svnui.git')
+        head = self.git('rev-parse', 'HEAD')
+        package = (self.repo / 'Cargo.toml').read_bytes()
+        self.run_script('0.4.3', '--offline', script='release.sh', success=False)
+        self.run_script('--offline', success=False)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), head)
+        self.assertEqual((self.repo / 'Cargo.toml').read_bytes(), package)
+        self.assertEqual(self.git('tag'), '')
+        self.assertFalse(any(call[0] in ('cargo', 'gh', 'brew') or
+                             (call[0] == 'git' and 'push' in call) for call in self.calls()))
+
     def test_build_failure_keeps_old_artifacts_and_cleans_stage(self) -> None:
         self.run_script('--offline', '--no-publish', success=False,
                         extra={'FAIL_BUILD': 'x86_64-apple-darwin'})

@@ -25,6 +25,13 @@ test-svn:
 
 test-all: test test-svn
 
+# 跨平台验证入口；默认不联网，完整检查需提前准备 Cargo 依赖和 SVN。
+verify-scripts:
+	bash scripts/verify.sh scripts
+
+verify:
+	bash scripts/verify.sh all
+
 # 快速跑一遍，不等 clippy 的慢检查
 check:
 	cargo check --all-targets
@@ -87,7 +94,3 @@ daemon-stop:
 clean:
 	cargo clean
 	rm -rf tests/tmp
-
-.PHONY: default build install-bin all test test-svn test-all check lint fmt pre \
-        gen-fixtures bench plugin plugin-force plugin-check \
-        daemon-start daemon-stop clean

@@ -15,6 +15,7 @@ pub mod help;
 pub mod file_preview;
 pub mod loading;
 pub mod log;
+pub(crate) mod log_dates;
 pub mod notice;
 pub mod preview;
 pub mod projects;

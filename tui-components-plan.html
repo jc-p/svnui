@@ -1,0 +1,998 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TUI 组件复用规划：文件树、Diff 与预览</title>
+<style>
+  /* 视觉基线：WorkBuddy doc-typeset / modern-minimal
+     单位保持源端 pt / em / cm，不做 px 换算，便于逐值核对。
+     详见 references/design-standard.md */
+  :root {
+    /* 色板：令牌键名匹配项 */
+    --wb-primary: #2563EB;
+    --wb-text: #111827;
+    --wb-heading: #111827;
+    --wb-text-secondary: #6B7280;
+    --wb-border: #E5E7EB;
+    --wb-divider: #F3F4F6;
+    --wb-bg: #FFFFFF;
+    --wb-code-bg: #F9FAFB;
+    --wb-highlight: #FEF3C7;
+
+    /* 语义色：来自 components/callout.html */
+    --wb-info: #01579B;
+    --wb-success: #2E7D32;
+    --wb-warning: #E65100;
+    --wb-danger: #C62828;
+
+    /* 字阶：modern-minimal 令牌原值；--fs-body 为有意偏离（12pt），见规范「微调候选」 */
+    --fs-title: 24pt;
+    --fs-h1: 18pt;
+    --fs-h2: 15pt;
+    --fs-h3: 13pt;
+    --fs-body: 12pt;
+    --fs-small: 9pt;
+
+    /* 行高与字重：--fw-bold 取源端声明意图 600（实际渲染为 fallback 700，详见规范） */
+    --lh-title: 1.4;
+    --lh-heading: 1.3;
+    --lh-body: 1.7;
+    --fw-bold: 600;
+    --fw-normal: 400;
+
+    /* 字体栈：中文/西文照搬源端；等宽栈取源端 -code 的声明栈（有意偏离，见规范） */
+    --wb-font: "PingFang SC", "苹方-简", "微软雅黑", sans-serif;
+    --wb-font-latin: "Inter", "Helvetica Neue", Arial, sans-serif;
+    --wb-font-mono: "JetBrains Mono", "Fira Code", Consolas, monospace;
+
+    /* 间距：em 相对，保持源端写法 */
+    --sp-paragraph: 0.5em;
+    --sp-list: 0.3em;
+    --sp-block: 1em;
+    --sp-section: 2em;
+
+    /* 版心与页边距 */
+    --page-width: min(94vw, 960px);
+    --margin-page: 2.5cm;
+
+    /* 组件参数 */
+    --radius-card: 8px;
+    --shadow-card: 0 2px 8px rgba(0, 0, 0, .08);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { -webkit-text-size-adjust: 100%; }
+
+  /* 显式写正文字重：--fw-normal 若一处都不引用，改它的值不会生效，声明等于没有 */
+  body {
+    font-family: var(--wb-font);
+    font-size: var(--fs-body);
+    font-weight: var(--fw-normal);
+    line-height: var(--lh-body);
+    color: var(--wb-text);
+    background: var(--wb-bg);
+    max-width: var(--page-width);
+    margin: 0 auto;
+    padding: var(--margin-page) 0;
+  }
+
+  .latin { font-family: var(--wb-font-latin); }
+
+  /* 标题：源为 margin-top 2em / margin-bottom 0.5em */
+  h1, h2, h3, h4 {
+    font-family: var(--wb-font);
+    font-weight: var(--fw-bold);
+    line-height: var(--lh-heading);
+    color: var(--wb-heading);
+    margin-top: var(--sp-section);
+    margin-bottom: var(--sp-paragraph);
+  }
+  h1 { font-size: var(--fs-h1); }
+  h2 { font-size: var(--fs-h2); }
+  h3 { font-size: var(--fs-h3); }
+  h4 { font-size: var(--fs-body); }
+
+  p { margin-bottom: var(--sp-paragraph); }
+  strong, b { font-weight: var(--fw-bold); }
+  small { font-size: var(--fs-small); }
+
+  ul, ol { padding-left: 2em; margin-bottom: var(--sp-paragraph); }
+  li { margin-bottom: var(--sp-list); }
+  li > ul, li > ol { margin-top: var(--sp-list); margin-bottom: 0; }
+
+  a { color: var(--wb-primary); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* 行内代码 */
+  code {
+    font-family: var(--wb-font-mono);
+    font-size: .88em;
+    background: var(--wb-code-bg);
+    border: 1px solid var(--wb-border);
+    border-radius: 4px;
+    padding: .1em .35em;
+    color: var(--wb-text);
+    word-break: break-word;
+  }
+  mark { background: var(--wb-highlight); color: var(--wb-text); padding: 0 .2em; border-radius: 2px; }
+
+  /* ---- 文档头 ---- */
+  .doc-header { margin-bottom: var(--sp-section); padding-bottom: var(--sp-block); border-bottom: 1px solid var(--wb-border); }
+  .doc-kicker { font-family: var(--wb-font-latin); font-size: var(--fs-small); letter-spacing: .08em; color: var(--wb-primary); font-weight: var(--fw-bold); margin-bottom: .8em; text-transform: uppercase; }
+  .doc-title { font-size: var(--fs-title); line-height: var(--lh-title); font-weight: var(--fw-bold); color: var(--wb-heading); margin: 0 0 .5em; }
+  .doc-subtitle { font-size: var(--fs-h2); color: var(--wb-text-secondary); margin-bottom: var(--sp-section); }
+  .doc-meta { font-size: var(--fs-small); color: var(--wb-text-secondary); display: flex; flex-wrap: wrap; gap: .4em 1.5em; }
+  .doc-meta span::before { content: attr(data-key) "："; }
+  .doc-meta span { white-space: nowrap; }
+
+  /* ---- 目录 ----
+     无底色：目录是低信息量区块，浅灰底横贯版心时灰块本身成了噪声
+     （1440px 实测 960×203.8px，两列各 447px，最长条目只占 73.3px）。
+     改为一根 3px 主色左竖线，与步骤块 / 发现条目同语言；空白还回空白。 */
+  .doc-toc { padding: var(--sp-block) var(--sp-block) var(--sp-block) 1.3em; border-left: 3px solid var(--wb-primary); margin-bottom: var(--sp-section); }
+  .toc-title { font-weight: var(--fw-bold); margin-bottom: .5em; }
+  .doc-toc ol { list-style: none; padding-left: 0; margin: 0; }
+  .doc-toc li { margin-bottom: var(--sp-list); text-indent: 0; }
+  .doc-toc ol ol { padding-left: 1.2em; margin-top: .3em; }
+  .doc-toc ol ol a { color: var(--wb-text-secondary); }
+  .doc-toc a { color: var(--wb-primary); }
+  /* 宽屏下目录分两列：长目录不拉高页面，短目录也不显空 */
+  @media (min-width: 760px) {
+    .doc-toc > ol { columns: 2; column-gap: 2.5em; }
+    .doc-toc > ol > li { break-inside: avoid; }
+  }
+
+  /* ---- 长文档导航（结构件） ---- */
+  .doc-nav { position: sticky; top: 0; z-index: 20; background: var(--wb-bg); border-bottom: 1px solid var(--wb-border); padding: .5em 0; margin-bottom: var(--sp-block); }
+  .doc-nav[hidden] { display: none; }
+  .doc-nav-ready .doc-toc { display: none; }
+  .doc-tabs { display: flex; gap: .25em; overflow-x: auto; min-width: 0; }
+  .doc-tabs [role="tab"] { flex: 0 0 auto; font: inherit; font-weight: var(--fw-bold); padding: .45em .75em; color: var(--wb-text-secondary); background: var(--wb-bg); border: 1px solid transparent; border-bottom: 3px solid transparent; cursor: pointer; }
+  .doc-tabs [role="tab"][aria-selected="true"] { color: var(--wb-primary); border-bottom-color: var(--wb-primary); }
+  .doc-tabs [role="tab"]:focus-visible, .doc-back-top:focus-visible { outline: 2px solid var(--wb-primary); outline-offset: 2px; }
+  .doc-nav-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .5em 1em; margin-top: .4em; font-size: var(--fs-small); }
+  .doc-show-all { font: inherit; color: var(--wb-primary); background: var(--wb-bg); border: 1px solid var(--wb-border); border-radius: 4px; padding: .35em .6em; cursor: pointer; }
+  /* 右侧章节锚点：宽屏常驻，窄屏由“目录”按钮展开，不压缩正文。 */
+  .doc-outline { display: none; position: fixed; top: 6rem; right: 1rem; width: min(22rem, 86vw); max-height: calc(100vh - 11rem); overflow-y: auto; z-index: 25; padding: .8em; background: var(--wb-bg); border: 1px solid var(--wb-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); font-size: var(--fs-small); }
+  .doc-outline.is-open { display: block; }
+  .doc-outline[hidden], .doc-outline-toggle[hidden] { display: none; }
+  .doc-outline-header { display: flex; justify-content: space-between; align-items: center; gap: .5em; padding-bottom: .6em; border-bottom: 1px solid var(--wb-border); }
+  .doc-outline-header strong { color: var(--wb-heading); }
+  .doc-outline-links { display: flex; flex-direction: column; gap: .2em; padding-top: .6em; }
+  .doc-outline-links a { display: block; padding: .4em .6em; border-left: 2px solid transparent; color: var(--wb-text-secondary); overflow-wrap: anywhere; }
+  .doc-outline-links a[data-level="3"] { padding-left: 1.2em; }
+  .doc-outline-links a[aria-current="location"] { color: var(--wb-primary); border-left-color: var(--wb-primary); font-weight: var(--fw-bold); }
+  .doc-outline-links a:focus-visible { outline: 2px solid var(--wb-primary); outline-offset: -2px; }
+  .doc-outline-close, .doc-outline-toggle { font: inherit; color: var(--wb-primary); background: var(--wb-bg); border: 1px solid var(--wb-border); border-radius: 4px; padding: .35em .6em; cursor: pointer; }
+  .doc-outline-toggle { position: fixed; right: 1em; bottom: 4.5em; z-index: 30; font-size: var(--fs-small); box-shadow: var(--shadow-card); }
+  @media (min-width: 1180px) {
+    .doc-nav-ready body { max-width: min(94vw, calc(var(--page-width) + 15rem)); padding-right: 15rem; }
+    .doc-outline { display: block; top: 7rem; width: 13rem; max-height: calc(100vh - 9rem); right: max(1rem, calc((100vw - min(94vw, calc(var(--page-width) + 15rem))) / 2)); box-shadow: none; border: 0; border-radius: 0; border-left: 1px solid var(--wb-border); }
+    .doc-outline-toggle, .doc-outline-close { display: none; }
+  }
+  .doc-panel[hidden] { display: none; }
+  .doc-nav-ready main h2, .doc-nav-ready main h3, .doc-panel { scroll-margin-top: 9em; }
+  .doc-back-top { position: fixed; right: 1em; bottom: 1em; z-index: 30; padding: .5em .75em; font-size: var(--fs-small); color: var(--wb-primary); background: var(--wb-bg); border: 1px solid var(--wb-border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
+  @media print {
+    .doc-nav, .doc-back-top, .doc-outline, .doc-outline-toggle { display: none; }
+    .doc-nav-ready body { max-width: none; padding-right: 0; }
+    .doc-panel[hidden] { display: block; }
+  }
+
+  /* ---- 章节标记：components/section-marker.html ---- */
+  h2.section {
+    display: flex; align-items: center; gap: .6em;
+    margin-top: var(--sp-section); margin-bottom: .8em;
+    font-size: var(--fs-h2);
+  }
+  .section-no {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.8em; height: 1.8em; flex-shrink: 0;
+    background: var(--wb-primary); color: var(--wb-bg);
+    border-radius: 3px;
+    font-size: var(--fs-body); font-weight: var(--fw-bold); line-height: 1;
+  }
+
+  /* ---- 版式分支：doc_type 只切两件事——章节标记形态、组件白名单 ----
+     research 是扫读型报告：章节下方加细线，序号保持方角，与数据卡同语言；
+     guide 是执行型手册：章节不加线（步骤块自身已有竖线），序号改圆形，与步骤圆点同语言。
+     色板、字阶、版心、间距两类共用，不另设一套。 */
+  main[data-doc-type="research"] .section {
+    padding-bottom: .35em;
+    border-bottom: 1px solid var(--wb-border);
+  }
+  /* 摘要块紧跟章节标题时不需要 2em 上边距，否则标题与块之间会裂开一道空档。
+     这里不按 doc_type 分叉：标题与摘要的衔接跟文档类型无关，加了前缀只会让
+     「doc_type 只切两件事」这句话变成假的。 */
+  .section + .summary { margin-top: var(--sp-block); }
+  main[data-doc-type="guide"] .section-no { border-radius: 50%; }
+
+  /* ---- 提示块：components/callout.html ---- */
+  .callout {
+    display: flex; gap: .75em; align-items: flex-start;
+    padding: var(--sp-block);
+    margin: .8em 0;
+    border-radius: 4px;
+    border-left: 4px solid var(--wb-info);
+    background: rgba(1, 87, 155, .06);
+    color: var(--wb-text);
+  }
+  /* 图标为 CSS 圆盘字符标，不用 emoji：emoji 跨平台字形不一致。
+     success 的 ✓ 带 U+FE0E 变体选择符，强制文本呈现；个别平台不生效时退化为
+     emoji 对勾，圆盘与语义色仍在，图标不丢失。
+     .72em 与 line-height 1 是写死的图标内部值，已登记在规范「扩展组件固定值」。 */
+  .callout::before {
+    flex-shrink: 0; font-style: normal; content: "i"; line-height: 1; font-size: .72em;
+    width: 1.1em; height: 1.1em; margin-top: .12em;
+    border-radius: 50%; background: var(--wb-info); color: var(--wb-bg);
+    display: flex; align-items: center; justify-content: center;
+    font-family: var(--wb-font-latin); font-weight: var(--fw-bold);
+  }
+  .callout[data-variant="warning"] { border-left-color: var(--wb-warning); background: rgba(230, 81, 0, .06); }
+  .callout[data-variant="warning"]::before { background: var(--wb-warning); content: "!"; }
+  .callout[data-variant="danger"] { border-left-color: var(--wb-danger); background: rgba(198, 40, 40, .06); }
+  .callout[data-variant="danger"]::before { background: var(--wb-danger); content: "\D7"; }
+  .callout[data-variant="success"] { border-left-color: var(--wb-success); background: rgba(46, 125, 50, .06); }
+  .callout[data-variant="success"]::before { background: var(--wb-success); content: "\2713\FE0E"; }
+  .callout > .callout-body { flex: 1; min-width: 0; }
+  .callout > .callout-body > :last-child { margin-bottom: 0; }
+
+  /* ---- 数据卡：components/data-card.html ---- */
+  .card-row { display: flex; flex-wrap: wrap; gap: var(--sp-block); margin: var(--sp-block) 0; }
+  .data-card {
+    display: inline-flex; flex-direction: column; gap: .3em;
+    min-width: 140px; padding: var(--sp-block);
+    background: var(--wb-bg);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+    border-top: 3px solid var(--wb-primary);
+  }
+  [data-tone="success"] { border-top-color: var(--wb-success); }
+  [data-tone="warning"] { border-top-color: var(--wb-warning); }
+  [data-tone="danger"]  { border-top-color: var(--wb-danger); }
+  [data-tone="info"]    { border-top-color: var(--wb-info); }
+  .card-label { font-size: var(--fs-small); color: var(--wb-text-secondary); }
+  .card-value { font-size: var(--fs-h2); font-weight: var(--fw-bold); line-height: 1.1; color: var(--wb-text); }
+  .card-unit { font-size: var(--fs-small); color: var(--wb-text-secondary); }
+
+  /* ---- 执行摘要：business-report.html 的 .executive-summary ---- */
+  .summary {
+    padding: var(--sp-section);
+    margin: var(--sp-section) 0;
+    background: var(--wb-code-bg);
+    border-left: 4px solid var(--wb-primary);
+    border-radius: 0 var(--radius-card) var(--radius-card) 0;
+  }
+  .summary > :last-child { margin-bottom: 0; }
+  .summary-label { font-size: var(--fs-small); font-weight: var(--fw-bold); letter-spacing: .08em; color: var(--wb-primary); margin-bottom: .5em; font-family: var(--wb-font-latin); text-transform: uppercase; }
+
+  /* ---- 表格：base.html，表头底色改用 divider 浅灰，无斑马纹 ----
+     源端用 highlight #FEF3C7，在长文档里琥珀表头比正文还跳，抢走扫读焦点；
+     改取同源的 divider 色，配色仍在既有色板内，不新增色值。 */
+  .table-wrap { overflow-x: auto; margin: var(--sp-block) 0; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { padding: .5em .8em; border: 1px solid var(--wb-border); text-align: left; vertical-align: top; font-variant-numeric: tabular-nums; }
+  /* 表头下边线取 --wb-text-secondary（对白底 4.83:1）：表头底色 --wb-divider 对白底只有
+     1.10:1，比网格线（1.24:1）还弱，跨列扫读时找不到纵向锚点。网格线本身不动——它是
+     分隔不是边界，提到同一档会让每张表出现满格 4.83:1 的网格，表格会比正文还抢眼。 */
+  /* min-width 写 calc(4em + 1.6em) 而不是 4em：`*` 全局是 border-box，写 4em 时那 64px
+     含左右内边距 .8em×2=1.6em（实测 25.6px），单元格只剩 38.4px 可用＝2.4 字/行。补齐
+     内边距后「最小 4em」指的是可用宽，与下面理由里的口径一致。 */
+  th { background: var(--wb-divider); font-weight: var(--fw-bold); color: var(--wb-text); min-width: calc(4em + 1.6em); border-bottom: 2px solid var(--wb-text-secondary); }
+  caption { caption-side: top; text-align: left; font-size: var(--fs-small); color: var(--wb-text-secondary); margin-bottom: .4em; }
+
+  /* 对比表：扩展组件，仅在 <!-- compare --> 标记后启用 */
+  table.compare td:first-child { font-weight: var(--fw-bold); background: var(--wb-divider); }
+
+  /* ---- 分隔线：components/divider.html ---- */
+  .divider { border: none; border-top: 1px solid var(--wb-border); margin: .8em 0; }
+  .divider[data-style="decorated"] { margin: var(--sp-section) 0; position: relative; }
+  .divider[data-style="decorated"]::before {
+    content: "◆"; position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%, -50%);
+    background: var(--wb-bg); padding: 0 .5em;
+    color: var(--wb-text-secondary); font-size: var(--fs-small);
+  }
+  .divider[data-style="section-break"] {
+    height: 2px; border: 0; margin: var(--sp-section) 0; opacity: .3;
+    background: linear-gradient(to right, transparent 0%, var(--wb-primary) 15%, var(--wb-primary) 85%, transparent 100%);
+  }
+
+  /* ---- 代码块：扩展组件 ---- */
+  .code-block { margin: var(--sp-block) 0; border: 1px solid var(--wb-border); border-radius: var(--radius-card); overflow: hidden; }
+  .code-head { display: flex; align-items: center; justify-content: space-between; padding: .4em .8em; background: var(--wb-code-bg); border-bottom: 1px solid var(--wb-border); }
+  .code-lang { font-family: var(--wb-font-mono); font-size: var(--fs-small); color: var(--wb-text-secondary); text-transform: lowercase; }
+  .code-copy { font: inherit; font-size: var(--fs-small); color: var(--wb-text-secondary); background: var(--wb-bg); border: 1px solid var(--wb-border); border-radius: 4px; padding: .1em .6em; cursor: pointer; }
+  .code-copy:hover { color: var(--wb-primary); border-color: var(--wb-primary); }
+  .code-block pre { margin: 0; padding: var(--sp-block); background: var(--wb-code-bg); overflow-x: auto; }
+  .code-block pre code { background: none; border: 0; padding: 0; font-size: 10pt; line-height: 1.6; }
+
+  /* ---- 证据徽标：扩展组件 ---- */
+  .ev { display: inline-block; font-size: var(--fs-small); font-weight: var(--fw-bold); letter-spacing: .02em; padding: 0 .4em; border-radius: 3px; margin-left: .3em; vertical-align: .1em; font-family: var(--wb-font-latin); }
+  .ev-verified { color: var(--wb-success); background: rgba(46, 125, 50, .06); }
+  .ev-inferred { color: var(--wb-warning); background: rgba(230, 81, 0, .06); }
+  .ev-uncertain { color: var(--wb-danger); background: rgba(198, 40, 40, .06); }
+
+  /* ---- 检查清单：扩展组件 ---- */
+  ul.checklist { list-style: none; padding-left: 0; }
+  ul.checklist li { position: relative; padding-left: 1.8em; margin-bottom: .5em; }
+  /* 未勾选方框的边框取 --wb-text-secondary（4.83:1）而非 --wb-border（1.24:1），
+     是一处有意偏离（只改组件对既有变量的引用，不动 :root），与步骤块竖线、条文块
+     左边框、决策卡外框同一语言。理由（headless Chrome 实测，非观感）：本组件的
+     list-style: none 与 padding-left: 0 已经把列表符号去掉了，未勾选条目在版面上
+     的唯一标识就是这个 14px 的空方框；改前它的边框对白底只有 1.24:1，而勾选态是
+     主色实心 5.17:1，同一组件两种状态差 4.17 倍——框看不见，未勾选项就退化成一条
+     没有列表符号的普通段落。勾选项的边框由下一行的 data-checked 规则整体覆盖为
+     主色，本行只影响未勾选态。 */
+  ul.checklist li::before {
+    content: ""; position: absolute; left: 0; top: .45em;
+    width: 12px; height: 12px;
+    border: 1.5px solid var(--wb-text-secondary); border-radius: 3px; background: var(--wb-bg);
+  }
+  ul.checklist li[data-checked="true"]::before { background: var(--wb-primary); border-color: var(--wb-primary); }
+  ul.checklist li[data-checked="true"]::after {
+    content: ""; position: absolute; left: .3em; top: .62em;
+    width: 6px; height: 3px;
+    border-left: 2px solid var(--wb-bg); border-bottom: 2px solid var(--wb-bg);
+    transform: rotate(-45deg);
+  }
+
+  /* ---- 步骤块：扩展组件，供 doc-guide 使用 ----
+     竖线取 --wb-text-secondary 而非 --wb-border，是一处有意偏离（只改组件对既有变量
+     的引用，不动 :root）。理由（headless Chrome 实测，非观感）：序号圆点虽然对白底
+     5.17:1，但它是块首的一个 21.59px 圆点——1440px 下只覆盖块高 108.19px 的 20.0%，
+     500px 下覆盖 135.38px 的 15.9%，不构成长边界。圆点以下 80%+ 的块高靠这根 2px 竖线，
+     而 --wb-border（#E5E7EB）对白底实测 1.24:1，低于非文本图形 3:1 门槛；六个组件的
+     容器边界里只有步骤块仍是这个值（摘要块/取舍块 4px 主色 5.17、发现条目竖线 4.83、
+     决策卡外框 4.83、条文块徽标 5.17）。宽度保持 2px 不变：步骤块是连续条目，竖线的职责
+     是串起每一步，不是当块锚点的粗杠；只提对比度、不提粗细。 */
+  .step { border-left: 2px solid var(--wb-text-secondary); padding: 0 0 .3em 1.4em; margin: 0 0 1.4em; position: relative; }
+  .step::before {
+    content: attr(data-step); position: absolute; left: -.9em; top: 0;
+    width: 1.8em; height: 1.8em; border-radius: 50%;
+    background: var(--wb-primary); color: var(--wb-bg);
+    font-size: var(--fs-small); font-weight: var(--fw-bold);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .step-title { font-weight: var(--fw-bold); margin-bottom: .4em; }
+  /* 预期结果是每步的通过判据，读者据此决定是否继续，不能当注释处理：
+     保留 10pt 但加左侧竖线提权，不与正文抢字号 */
+  .step-expect {
+    font-size: 10pt; color: var(--wb-text-secondary);
+    margin-top: .5em; padding: .2em 0 .2em .8em;
+    border-left: 2px solid var(--wb-success);
+  }
+  .step-expect strong { color: var(--wb-text); }
+
+  /* ---- 发现条目：扩展组件，research 第 3 段「发现与分析」用 ----
+     data-weight 由内容层按重要性显式给，渲染层不猜。竖线粗细承载权重，
+     不用颜色区分，避免「重要」被读成「危险」。
+     竖线是全组件唯一的块锚点（无名徽标、无底色、无容器线），因此它的色
+     不能用 --wb-border（#E5E7EB 对白底对比度 1.24:1，低于非文本图形 3:1
+     门槛，实际等于没有锚点）；改取 --wb-text-secondary（4.83:1），权重仍
+     只由 3/4/2px 的粗细表达。 */
+  /* 上下各 .3em 内边距：条目间距 = 下外边距 1.2em(19.2px) + 上下内边距 .6em(9.6px) = 28.8px，
+     首次大于行高 27.2px。改前 19.2px < 27.2px，相邻条目之间的空白比同一条目内两行之间还窄，
+     条目边界只能靠竖线辨认——那等于把「分段」这件事全交给一根 3px 的线。 */
+  .finding { position: relative; padding: .3em 0 .3em 1.1em; margin: 0 0 1.2em; }
+  .finding::before {
+    content: ""; position: absolute; left: 0; top: .35em; bottom: .15em;
+    width: 3px; background: var(--wb-text-secondary); border-radius: 1px;
+  }
+  .finding[data-weight="high"]::before { width: 4px; background: var(--wb-primary); }
+  .finding[data-weight="low"]::before { width: 2px; opacity: .6; }
+  .finding > :last-child { margin-bottom: 0; }
+  .finding-title { font-weight: var(--fw-bold); margin-bottom: .2em; }
+
+  /* ---- 决策卡：扩展组件，guide 第 3 段「判断分支」用 ----
+     条件与去路分行对齐；停靠点单独成条并着 warning 色，因为「无法判断时」
+     是这段唯一不能省的句子。
+     外框取 --wb-text-secondary 而非 --wb-border，是一处有意偏离（只改组件对既有
+     变量的引用，不动 :root）。理由（headless Chrome 实测，非观感）：本组件白底、
+     无 ::before 锚点，外框是它**唯一**的容器边界；--wb-border（#E5E7EB）对白底
+     实测 1.24:1，低于非文本图形 3:1 门槛，六个组件里只有决策卡因此「看不见自己
+     的边界」——而它承载的正是 doc-guide 明写「最重」的第 3 段。改取
+     --wb-text-secondary（4.83:1）后，容器边界（4.83）才不再弱于卡内停靠点的
+     左边框（3.79），容器与内容的视觉权重回到正序。
+     行分隔虚线 .branch-list li 仍用 --wb-border：虚线是行内分隔不是容器边界，
+     提到同一档会把 1px dashed 变成噪点。 */
+  .branch {
+    margin: var(--sp-block) 0; padding: var(--sp-block) 1.2em;
+    background: var(--wb-bg);
+    border: 1px solid var(--wb-text-secondary);
+    border-radius: var(--radius-card);
+  }
+  .branch-q { font-weight: var(--fw-bold); margin-bottom: .4em; }
+  .branch-list { list-style: none; padding-left: 0; margin: 0; }
+  .branch-list li {
+    display: flex; flex-wrap: wrap; gap: .5em; align-items: baseline;
+    padding: .45em 0; border-top: 1px dashed var(--wb-border);
+  }
+  .branch-list li:first-child { border-top: 0; }
+  .branch-cond { font-weight: var(--fw-bold); }
+  .branch-arrow { color: var(--wb-primary); font-weight: var(--fw-bold); }
+  .branch-stop {
+    margin: .7em 0 0; padding: .5em .8em;
+    font-size: var(--fs-small); color: var(--wb-text);
+    background: rgba(230, 81, 0, .06);
+    border-left: 3px solid var(--wb-warning);
+    border-radius: 0 4px 4px 0;
+  }
+  .branch-stop:last-child { margin-bottom: 0; }
+
+  /* ---- 条文块：扩展组件，规范条文型用 ----
+     要求单独加粗，理由/后果/检查方式降为小字但不省略。检查方式是这段的
+     可执行性所在，缺了规则就退化成倡议。 */
+  /* 左边框取 --wb-text-secondary 而非 --wb-border，是一处有意偏离（只改组件对既有变量的
+     引用，不动 :root 的值）。理由（headless Chrome 实测，非观感）：本组件白底（1.00:1），
+     编号徽标虽然是主色字（5.17:1），但它只是块首一个 1.9em 见方的徽标——1440px 下块高
+     124.14px、徽标 16.8px，覆盖率 13.5%；500px 下块高 144.53px，覆盖率降到 11.6%，比已被
+     判「不是长边界」的步骤块圆点（20.0% / 15.9%）还低。徽标以下 86–88% 的块高此前没有任何
+     边界：下边框是 1px --wb-divider（1.10:1），属行分隔线不是容器边界（与表格网格线、决策卡
+     行虚线同一口径），且 .rule:last-child 连它都不画。于是条文块成了六个组件里唯一「容器边界
+     对白底 < 3:1 且没有 ≥80% 覆盖的长边界」的组件——而它承载的「检查方式」被台账定为
+     「这段可执行性的唯一来源，缺了规则就退化成倡议」。改取 --wb-text-secondary（4.83:1）后
+     与步骤块同语言：两者都是连续条目型组件，都用 2px 竖线串起每一条，只提对比度不提粗细。
+     编号徽标仍在 left: 0（贴着竖线右侧）：要让它骑在线上得往左挪 11.4px，窄屏会探出版心，
+     而 scrollWidth === clientWidth 测不出向左的溢出，收益不抵消风险。 */
+  .rule {
+    position: relative; padding: .8em 0 .8em 2.7em; margin: 0 0 1.2em;
+    border-left: 2px solid var(--wb-text-secondary);
+    border-bottom: 1px solid var(--wb-divider);
+  }
+  .rule:last-child { border-bottom: 0; margin-bottom: 0; }
+  .rule::before {
+    content: attr(data-rule); position: absolute; left: 0; top: .8em;
+    min-width: 1.9em; padding: .12em .35em; text-align: center;
+    font-family: var(--wb-font-latin); font-size: var(--fs-small);
+    font-weight: var(--fw-bold); line-height: 1.4;
+    color: var(--wb-primary); background: rgba(37, 99, 235, .06);
+    border-radius: 3px;
+  }
+  .rule-req { font-weight: var(--fw-bold); margin-bottom: .35em; }
+  .rule-meta { font-size: var(--fs-small); color: var(--wb-text-secondary); }
+  .rule-meta p { margin-bottom: .15em; }
+  .rule-meta p:last-child { margin-bottom: 0; }
+  .rule-k { color: var(--wb-text); font-weight: var(--fw-bold); margin-right: .4em; }
+  .rule-k::after { content: "："; }
+
+  /* ---- 取舍块：扩展组件，方案型第 3 段「取舍与推荐」用 ----
+     这一段是方案型全文的重心，不能和普通段落同权重。改选条件单独着 warning 色，
+     它是判断可延续性的唯一出口。 */
+  .verdict {
+    margin: var(--sp-block) 0; padding: 1.1em 1.4em;
+    background: rgba(37, 99, 235, .06);
+    border-left: 4px solid var(--wb-primary);
+    border-radius: 0 var(--radius-card) var(--radius-card) 0;
+  }
+  .verdict > :last-child { margin-bottom: 0; }
+  .verdict-pick { font-size: var(--fs-h3); font-weight: var(--fw-bold); margin-bottom: .6em; }
+  .verdict-pick em { font-style: normal; color: var(--wb-primary); }
+  .verdict-item { font-size: var(--fs-small); margin-bottom: .3em; }
+  .verdict-item:last-child { margin-bottom: 0; }
+  .verdict-k { font-weight: var(--fw-bold); margin-right: .4em; }
+  .verdict-k::after { content: "："; }
+  .verdict-switch {
+    margin-top: .6em; padding: .5em .8em;
+    background: var(--wb-bg);
+    border-left: 3px solid var(--wb-warning);
+    border-radius: 0 4px 4px 0;
+  }
+
+  /* ---- 页脚 ---- */
+  .doc-footer { margin-top: var(--sp-section); padding-top: var(--sp-block); border-top: 1px solid var(--wb-border); font-size: var(--fs-small); color: var(--wb-text-secondary); }
+
+  /* ---- 窄屏 ---- */
+  @media (max-width: 640px) {
+    body { max-width: 100%; padding: 1.5em 1em 2em; }
+    .doc-title { font-size: var(--fs-h1); }
+    .card-row { flex-direction: column; }
+    .data-card { width: 100%; }
+  }
+
+  /* ---- 打印 ---- */
+  @media print {
+    body { max-width: none; padding: 0; }
+    .code-copy, .doc-toc { display: none; }
+    .data-card, .callout, .summary { box-shadow: none; }
+    h1, h2, h3, h4 { break-after: avoid; }
+    /* 一个步骤、一张决策卡被切在两页之间，读者要来回翻才能读完一步 */
+    .code-block, table, .callout, .data-card, .summary,
+    .step, .branch, .verdict, .finding, .rule { break-inside: avoid; }
+    a { color: var(--wb-text); text-decoration: none; }
+  }
+</style>
+</head>
+<body id="doc-top">
+
+  <header class="doc-header">
+    <p class="doc-kicker">架构与渐进式迁移 · svnui 接入与选中态已验证</p>
+    <h1 class="doc-title">TUI 组件复用规划：文件树、Diff 与预览</h1>
+    <!-- .doc-meta：data-key 的键值映射只有一份，在 SKILL.md「输入契约」的 meta 四条，此处不复制第二份。
+         冒号由上面样式块里 attr(data-key) 的伪元素补，正文里只写值，不写标签、不写冒号。 -->
+    <div class="doc-meta"><span data-key="日期">2026-11-13</span><span data-key="类型">guide</span><span data-key="适用范围">svnui 与后续 Rust TUI</span></div>
+  </header>
+
+  <nav class="doc-toc" aria-label="文档目录">
+    <p class="toc-title">目录</p>
+    <ol><li><a href="#s1">1. 目标、范围与前置约束</a></li><li><a href="#s2">2. 候选方案</a></li><li><a href="#s3">3. 取舍与推荐</a></li><li><a href="#s4">4. 实施步骤与验证点</a></li><li><a href="#s5">5. 风险、回退与启动条件</a></li></ol>
+  </nav>
+
+  <nav class="doc-nav" aria-label="文档导航" hidden>
+    <div class="doc-tabs" role="tablist" aria-label="文档分组"></div>
+    <div class="doc-nav-tools">
+      <button class="doc-show-all" type="button" aria-pressed="false">展开全文</button>
+    </div>
+  </nav>
+
+  <aside class="doc-outline" id="doc-outline" aria-label="本页章节" hidden>
+    <div class="doc-outline-header"><strong>本页目录</strong><button class="doc-outline-close" type="button" aria-label="关闭章节目录">关闭</button></div>
+    <nav class="doc-outline-links" aria-label="章节锚点"></nav>
+  </aside>
+  <button class="doc-outline-toggle" type="button" aria-controls="doc-outline" aria-expanded="false" hidden>目录</button>
+
+  <main data-doc-type="guide"><section id="s1"><h2 class="section"><span class="section-no" aria-hidden="true">1</span>目标、范围与前置约束</h2>
+<div class="callout"><p>进度更新（2026-11-13）：步骤 0—4 已完成，步骤 5 的独立组合已验证。文件树、阅读器、Diff、文件预览已接回 svnui，新增 file_browser 串起树选择 → 宿主有界加载 → 阅读器预览；当前按用户选择继续完善 svnui 接入：选中态已改为主题适配的柔和底色与独立光标，失焦减弱，无色模式使用粗体/下划线。真实第二个 TUI 尚未选定，跨项目 API 稳定性继续待验证。</p></div>
+<p><strong>目标：</strong> 沉淀能独立接入的文件树、文本阅读器、Diff 和文件预览。svnui 保持当前操作语义；每项能力都有不依赖 SVN 的示例；第二个真实 TUI 接入后再判断独立建仓与发布。</p>
+<p><strong>前提：</strong> 后续仍采用 Rust + Ratatui。以当前 Cargo.toml 的 Ratatui 0.30、Crossterm 0.29 和声明的 Rust 1.88 为兼容起点，实际 MSRV 尚未验证。首轮不加入跨语言支持、新 diff 生成算法、左右并排 diff、插件运行时、通用任务框架或全局主题系统。</p>
+<p><strong>规划基线账本：</strong> 下表记录抽取前读取的源码锚点，重构后行号已变化。当前通用实现见 crates/tui-components/src/tree.rs、reader.rs、diff.rs 和 preview.rs；SVN 适配见 src/tui/panels/tree.rs、preview.rs，接入说明见组件 README。外部库最新能力、第二个真实消费者和性能基准未调研，不据此承诺兼容性或工期。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>已确认事实</th>
+<th>源码锚点</th>
+<th>规划含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>树包含导航、过滤、勾选、目录加载、渲染及 SVN 提交规则</td>
+<td>src/tui/panels/tree.rs:27、87、358、728、864</td>
+<td>分离业务资格、I/O 与通用状态</td>
+</tr>
+<tr>
+<td>Diff 与文本共用 PreviewPanel，内部同时有图片、搜索、滚动和 hunk 状态</td>
+<td>src/tui/panels/preview.rs:57、82、124、150</td>
+<td>先抽 reader，再抽 Diff</td>
+</tr>
+<tr>
+<td>文件读取最多 2 MiB；类型分流包含文本、图片、文档和禁用提示</td>
+<td>src/tui/panels/file_preview.rs:12、22</td>
+<td>有界加载和结果分类应显式表达</td>
+</tr>
+<tr>
+<td>文本显示最多 5000 行，搜索命中数与查询长度有限制</td>
+<td>src/tui/panels/preview.rs:115</td>
+<td>迁移保留限制及提示</td>
+</tr>
+<tr>
+<td>行内强调限制字符、配对数和计算量</td>
+<td>src/tui/panels/preview/intraline.rs:11</td>
+<td>保留超预算退回整行着色</td>
+</tr>
+<tr>
+<td>worker 依赖 SVN CancelToken；预览指纹读取 .svn/wc.db</td>
+<td>src/tui/preview_worker.rs:7；src/tui/app/preview.rs:134</td>
+<td>调度、取消与缓存失效先留宿主</td>
+</tr>
+<tr>
+<td>独立预览仍使用 svnui 配置、主题和按键</td>
+<td>src/tui/standalone_preview.rs:19</td>
+<td>可作回归入口，尚不算独立消费者</td>
+</tr>
+<tr>
+<td>解码也用于 SVN 命令输出</td>
+<td>src/text.rs:6；src/svn/command.rs:259</td>
+<td>无 TUI 的 CLI 不应因此依赖 UI 库</td>
+</tr>
+</tbody>
+</table></div></section><section id="s2"><h2 class="section"><span class="section-no" aria-hidden="true">2</span>候选方案</h2>
+<div class="table-wrap"><table class="compare">
+<thead>
+<tr>
+<th>维度</th>
+<th>仓库内一个组件库、多模块</th>
+<th>立即拆多个独立 crate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>成立条件</td>
+<td>接口仍在调整，同一维护者逐步迁移</td>
+<td>已有稳定边界或独立依赖需求</td>
+</tr>
+<tr>
+<td>组织</td>
+<td>tree、reader、diff、preview 分模块，feature 控制依赖</td>
+<td>按组件分包，另处理公共类型归属</td>
+</tr>
+<tr>
+<td>收益</td>
+<td>编译约束依赖边界；修改可同步完成</td>
+<td>各包可独立消费和版本化</td>
+</tr>
+<tr>
+<td>代价</td>
+<td>要防止默认 feature 带入所有重依赖</td>
+<td>提前承担跨包接口和版本维护</td>
+</tr>
+<tr>
+<td>当前判断</td>
+<td>更适合现阶段</td>
+<td>等第二消费者提供拆包证据</td>
+</tr>
+</tbody>
+</table></div></section><section id="s3"><h2 class="section"><span class="section-no" aria-hidden="true">3</span>取舍与推荐</h2>
+<div class="verdict"><p class="verdict-pick"><strong>推荐：仓库内创建一个 library crate，暂名 tui-components，各组件独立接入。</strong></p><ul>
+<li><strong>决定因素</strong>：阅读状态和 Diff 共用实现，边界仍需收敛；一库多模块可以减少迁移时的跨包同步成本。名称未检查公开注册情况，不作为发布名承诺。</li>
+<li><strong>什么情况下改选</strong>：真实消费者要求不同 Ratatui 版本或维护节奏，或 feature 无法隔离重依赖时，再按实际依赖边拆包。</li>
+<li><strong>无法判断时</strong>：继续用仓库内路径依赖，补独立示例或真实项目接入证据，再决定建仓和版本化。</li>
+</ul></div>
+
+<h3 id="s3-sub1">组件职责与依赖方向</h3>
+<p>建议路径为 crates/tui-components；svnui 用可选路径依赖接入。库内依赖为 diff → reader，preview 的文本展示 → reader，tree 保持独立。库不得反向引用 svnui，不执行 SVN、Git、编辑器或系统打开命令。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>模块</th>
+<th>组件拥有</th>
+<th>宿主拥有</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>tree</td>
+<td>路径身份、可见行、导航、展开、压缩、筛选、三态选择、刷新恢复</td>
+<td>SVN 提交资格、状态严重度、提交目标、隐藏 .svn 规则</td>
+</tr>
+<tr>
+<td>reader</td>
+<td>文本与样式行、搜索、宽字符坐标、视口、滚动、阅读状态快照</td>
+<td>内容/视图身份、焦点、布局、键位和退出</td>
+</tr>
+<tr>
+<td>diff</td>
+<td>既有 unified diff 展示、有界行内强调、hunk 索引与跳转</td>
+<td>diff 生成、版本与路径解析、SVN 元信息和业务提示</td>
+</tr>
+<tr>
+<td>preview</td>
+<td>有界文件加载、类型分流、可选图片/文档支持、结果类型</td>
+<td>内容与 diff 选择、异步调度、取消、代际校验、缓存失效</td>
+</tr>
+<tr>
+<td>样式与动作接口</td>
+<td>少量语义样式和导航、搜索、选择动作</td>
+<td>主题初始化、终端生命周期、事件映射、帮助文案</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>接口约束：</strong> 节点身份与压缩行标签分离；选择资格和拒绝理由由宿主提供。树通过“请求子项 → 宿主加载 → 按节点 ID 回填”接 I/O；节点消失后的结果不得重建旧节点。组件不启动线程或接管 raw mode。reader 的快照不携带正文，恢复时重新定位并夹紧视口。过期预览由宿主根据请求身份拒收。</p>
+<p><strong>Feature 现状：</strong> 默认只开启 tree、text；diff 依赖 text；filesystem 为标准库文件加载与分流；image、documents 分别按需开启并依赖 filesystem，不互相开启或带入 reader/diff。语法高亮与图片终端协议继续在宿主。正常依赖图已检查：轻量文件加载不引入 Ratatui；宿主关闭 TUI 时不引入组件与图片/文档解析。无 TUI 宿主构建本轮未执行。</p>
+<p><strong>解码边界：</strong> reader 接收已解码文本；preview 的文本分流返回原始字节，BOM 与 GBK/GB18030 源字节保持。svnui 继续使用 src/text.rs；独立文件示例使用 UTF-8/BOM 容错。解码没有复制或迁入 UI 库，SVN 命令层不需要反向依赖组件。</p>
+<p><strong>内容与限制契约：</strong> 为文本、diff 和加载结果传递来源、截断及限额元数据；保留当前 2 MiB、5000 行、搜索和行内强调预算的兼容默认值。读取失败、格式不支持、截断、搜索受限分开表达；SVN 诊断和 a/E/o 等应用快捷键提示仍由宿主组装。</p></section><section id="s4"><h2 class="section"><span class="section-no" aria-hidden="true">4</span>实施步骤与验证点</h2><p>每阶段只迁移一个能力。先限定改动文件和保护行为，再实施、验证及拆除旧代码。步骤 0、1 本轮已验证：宿主原有 14 项、组件 8 项、临时本地 SVN 集成 2 项测试通过；六个场景的帧及操作目标与抽取前逐字节一致；独立示例的 PTY 交互、终端恢复和组件 Clippy 通过。组件无默认 feature 的库编译通过；宿主关闭 TUI 仅检查依赖图，未另跑该构建。步骤 2、3 追加验证：组件 32 项（树 10、阅读器 8、Diff 5、行内强调 9）、宿主预览 30 项、独立预览 4 项和本地 SVN 阅读状态集成 6 项通过。九组文本/Diff 场景的帧、样式、视口与迁移前逐字节一致；组件及示例 Clippy、轻量 feature 编译和终端交互检查通过。步骤 4 追加验证：预览组件 16 项（有界读取 1、迁入文档 6、公共接口 9）、宿主文件预览 6 项、文档兼容层 2 项通过；关闭 docs 的宿主 5 项、三种解析 feature 配置及依赖隔离检查通过。四类文档与旧解析器逐字一致，独立示例五类快照和 PTY 搜索/退出/终端恢复通过；宿主预览 30 项、独立入口 4 项及本地 SVN 阅读状态 6 项回归通过。步骤 5 独立组合追加验证：file_browser 的 11 项组合测试在轻量与完整解析配置均通过；仅树、text + diff、仅图片或仅文档的示例编译与正常依赖隔离通过。原有四个示例的基准快照保持一致；普通/嵌套文件、文档、图片解码信息快照通过；新示例与三个阅读示例的 PTY 搜索、正常退出及终端恢复通过，新示例缩窗通过。宿主 manifest 与锁文件逐字节未变。svnui 接入补充验证：树面板 15 项、预览 30 项、内置主题选中态 1 项、临时 SVN 工作副本集成 10 项通过；组件树/阅读器/Diff 23 项、独立组合 11 项及组件 Clippy 通过。实际调试程序在临时工作副本的原生终端中启动，柔和选中底色、正常退出与终端恢复通过。真实第二项目、无 TUI 宿主实际构建、Rust 1.88 与其他平台仍待验证。</p>
+<div class="step" data-step="0"><h3 class="step-title" id="s4-sub1">步骤 0：锁定行为基线与改动契约（已完成）</h3>
+<p><strong>操作：</strong> 记录相关路径现有改动；核对组件接口、主题和加载协议。运行对应模块现有测试，记录实际执行数与失败项；列出无 TUI、docs 开关、独立预览的预期行为。</p>
+<p class="step-expect"><strong>预期结果</strong>：有可追溯基线及首轮写入范围，时间格式化和安装脚本等已有修改保持独立。此阶段不初始化 OpenSpec 或引入新服务。</p>
+<p><strong>示例</strong>：先以 tree 模块测试、preview 的 reading/scrollbar/highlight 测试为入口；迁移后过滤器重命名须核实执行数，不能把 0 项通过作为成功。</p>
+</div><div class="step" data-step="1"><h3 class="step-title" id="s4-sub2">步骤 1：建立组件库并迁移文件树（已完成）</h3>
+<p><strong>操作：</strong> 新增仓库内 crate，抽出 tree 状态、渲染及最小样式/动作接口。保留 TreePanel 作为 SVN 适配层；提交规则、.svn 隐藏规则和业务提示归还宿主。增加仅依赖组件库的树示例。</p>
+<p class="step-expect"><strong>预期结果</strong>：svnui 操作保持，示例无需 SVN domain 即可浏览、加载和勾选；压缩目录与折叠不会改变真实文件目标或扩大提交范围。</p>
+<p><strong>示例</strong>：筛选后勾选含折叠子目录的目录，检查真实路径集合；刷新后核对选中项、折叠、视口和有效勾选。保持现有排序与单目录读取方式，后台加载优化另作变更。</p>
+</div><div class="step" data-step="2"><h3 class="step-title" id="s4-sub3">步骤 2：抽取共享文本阅读器（已完成）</h3>
+<p><strong>操作：</strong> 从 PreviewPanel 提出滚动、搜索、命中坐标、可视区绘制和状态快照。先接回文本及提示行的内嵌/全屏入口，图片协议状态独立保留；按键配置继续由宿主处理。</p>
+<p class="step-expect"><strong>预期结果</strong>：文本与 Diff 后续共用一个 reader；刷新和切换内嵌/全屏仍保留阅读状态。行号、横幅与搜索正文的关系保持。</p>
+<p><strong>示例</strong>：用中文、Tab、长行验证横向滚动、窗口缩放、搜索定位；进入搜索后按 Esc 恢复旧查询与位置，触及限额仍有提示。</p>
+</div><div class="step" data-step="3"><h3 class="step-title" id="s4-sub4">步骤 3：迁移 Diff 展示（已完成）</h3>
+<p><strong>操作：</strong> 将现有 unified diff 着色、行内强调和 hunk 导航接入 reader。宿主传入文本、来源、截断及诊断元数据；保留已有识别能力，不增加 diff 生成算法或并排视图。</p>
+<p class="step-expect"><strong>预期结果</strong>：SVN diff 与固定示例都能显示，库不执行 SVN；增删行语义、导航、搜索和超预算降级保持。</p>
+<p><strong>示例</strong>：覆盖末尾 hunk、属性 diff、无末尾换行、正文里的 +++/---、中文替换、截断及不完整输入。SVN 元信息归适配层处理；未知行保留可读原文。</p>
+</div><div class="step" data-step="4"><h3 class="step-title" id="s4-sub5">步骤 4：迁移文件预览与可选解析能力（已完成）</h3>
+<p><strong>操作：</strong> 先抽通用文本加载，再按 feature 迁移图片与办公文档。区分结果类别和显示文案，保留字节、行数、图像解码及文档提取的已有保护边界。worker、SVN CancelToken、.svn/wc.db 指纹和 BASE/文件视图切换先留宿主。</p>
+<p class="step-expect"><strong>预期结果</strong>：文本、图片和文档可按需接入；reader/diff 不要求文件读取。宿主继续拒收过期预览，未启用功能有明确结果。</p>
+<p><strong>示例</strong>：验证 BOM、GBK/GB18030、二进制、压缩包、读取中增长、大文件、损坏图片/文档、权限错误和删除文件；保留当前图片回退行为。TestBackend 不能替代真实终端协议验收。</p>
+</div><div class="step" data-step="5"><h3 class="step-title" id="s4-sub6">步骤 5：验证独立组合与真实消费者（独立组合已验证，真实消费者待接入）</h3>
+<p><strong>操作：</strong> 已新增 file_browser，将树选择 → 宿主加载 → 阅读器预览串起；diff_view 继续验证直接传入 Diff。组合宿主支持左右/上下布局、面板焦点、已加载范围筛选、刷新及最多 64 个文件的独立阅读状态。示例共用终端生命周期、阅读按键和预览展示适配。树、搜索和加载算法沿用组件；选中态通过 cursor_style 允许宿主单独注入光标样式。后续用真实 TUI 验证事件、主题、刷新和依赖接口。</p>
+<p class="step-expect"><strong>预期结果</strong>：库不引用 svnui、SVN domain、全局配置和项目按键；宿主关闭 TUI 不引入 UI 依赖。示例证明独立接入，真实第二项目才证明多项目适用。</p>
+<p><strong>示例</strong>：文件管理 TUI 只用 tree 与 preview；日志 TUI 只用 reader。暂无第二项目时，停止在“svnui + 独立示例已验证”，保留本地路径依赖。</p>
+</div><h3 id="s4-sub7">阶段验收与执行边界</h3>
+<ul class="checklist">
+<li data-checked="true">树的真实路径、三态、选择资格、筛选、目录压缩和刷新恢复保持。</li>
+<li data-checked="true">阅读器的搜索退出、中文坐标、横纵滚动、拖拽和内嵌/全屏状态保持。</li>
+<li data-checked="true">Diff 的整行/行内强调、hunk、属性及异常输入、预算和降级保持。</li>
+<li data-checked="true">预览的类型分流、编码、字节/行数限额、图片/文档开关与异常路径保持。</li>
+<li data-checked="false">集成验证快速切换不串内容、过期结果被拒收，历史 diff 与独立预览仍可用。</li>
+<li data-checked="true">验证独立示例 feature 组合与正常依赖图，不向轻量消费者带入图片/文档重依赖。</li>
+<li data-checked="false">验证宿主无 TUI 的实际构建，并在真实第二消费者中检查依赖兼容。</li>
+<li data-checked="false">各阶段有实际模块测试与针对性 TestBackend 证据，补足关键行为缺口。</li>
+<li data-checked="false">广泛 diff、锁文件 diff、全仓验证先报告范围并确认；不自动安装、启服务、提交、发布或更新本机安装。</li>
+</ul>
+<p><strong>工作量判断：</strong> 树与 reader 为中高复杂度，Diff 为中，预览与依赖隔离为中高。未测量性能或实际迁移工时，不给固定日程承诺。每阶段通过后再确定下一阶段的具体文件与任务。</p></section><section id="s5"><h2 class="section"><span class="section-no" aria-hidden="true">5</span>风险、回退与启动条件</h2><div class="table-wrap"><table>
+<thead>
+<tr>
+<th>风险</th>
+<th>识别迹象</th>
+<th>处理动作</th>
+<th>回退方案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>过早泛化</td>
+<td>大量假想配置、trait 和公共类型</td>
+<td>只保留宿主与示例已需要的变化点</td>
+<td>暂留内部模块，延后公开</td>
+</tr>
+<tr>
+<td>SVN 语义泄漏</td>
+<td>库出现提交状态、.svn 或应用按键文案</td>
+<td>规则及文案归还宿主</td>
+<td>恢复旧适配入口</td>
+</tr>
+<tr>
+<td>阅读状态退化</td>
+<td>刷新跳顶、搜索丢失、全屏位置不一致</td>
+<td>检查内容身份、快照和夹紧</td>
+<td>回退本阶段 reader 接线</td>
+</tr>
+<tr>
+<td>加载结果串位</td>
+<td>旧节点被复活、旧文件覆盖新选择</td>
+<td>校验节点与请求身份、代际</td>
+<td>恢复原调度与加载适配</td>
+</tr>
+<tr>
+<td>重依赖/CLI 回归</td>
+<td>仅树编译文档库，无 TUI 仍依赖 UI</td>
+<td>核对 feature 图和解码归属</td>
+<td>退回宿主加载，延后迁移</td>
+</tr>
+<tr>
+<td>性能退化</td>
+<td>重绘反复解析、移动卡顿、预算失效</td>
+<td>保留缓存上限，同输入对比</td>
+<td>恢复原缓存和预算</td>
+</tr>
+<tr>
+<td>接口过早定稿</td>
+<td>第二项目仍需复制宿主内部代码</td>
+<td>以真实差异修订接口，评估拆包</td>
+<td>保留路径依赖，延后发布</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>回退纪律：</strong> 验证每一阶段后再删除对应旧实现，不长期保留双实现。已有用户改动独立保留；回退只处理已识别的本轮迁移变更，不使用全仓 reset。</p>
+<p><strong>当前接入目标与下一步：</strong> 用户已选择继续完善 svnui，本轮选中态、主题注入、真实工作副本回归和调试程序原生终端运行已完成。后续按 svnui 的实际使用反馈处理具体缺口；第二个 TUI 接入等有明确项目与用途后再启动。worker、SVN 取消令牌和缓存失效继续留宿主。本轮未提交、发布或更新本机安装；临时对比测试和帧基线已清理。</p>
+<p><strong>剩余缺口与停靠点：</strong> 第二个 TUI 的用途和依赖需求尚未确定，尚不能宣称跨项目 API 稳定。file_browser 为同步加载示例；真实消费者中的异步取消与过期结果拒收仍需按宿主业务验收。真实终端图片协议、性能、跨平台和 MSRV 待验证。文档现有保护控制输入字节及提取结果；第三方 ZIP/XML/工作簿解析器没有独立的解压内存/CPU 上限，2 MiB 不代表整体解析内存保证。独立建仓及发布等到真实第二消费者接入后再决策。</p></section></main>
+
+  <footer class="doc-footer">本文档由 doc-ui 渲染。视觉基线：WorkBuddy doc-typeset / modern-minimal。</footer>
+
+<a class="doc-back-top" href="#doc-top">↑ 返回顶部</a>
+
+<script>
+document.querySelectorAll('.code-copy').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    var code = btn.closest('.code-block').querySelector('pre code');
+    if (!code) return;
+    navigator.clipboard.writeText(code.innerText).then(function () {
+      var old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(function () { btn.textContent = old; }, 1200);
+    });
+  });
+});
+/** 长文档导航；无脚本时不隐藏正文，打印时由 CSS 展开所有面板。 */
+(function initDocumentNavigation() {
+  const main = document.querySelector('main');
+  const nav = document.querySelector('.doc-nav');
+  if (!main || !nav) return;
+
+  // 兼容只输出 h2 的旧渲染器：仅包裹节点，保留顺序、文字和现有锚点。
+  let chapter = null;
+  for (const node of Array.from(main.childNodes)) {
+    if (node instanceof HTMLElement && node.tagName === 'H2') {
+      chapter = document.createElement('section');
+      main.insertBefore(chapter, node);
+      chapter.append(node);
+    } else if (node instanceof HTMLElement && node.tagName === 'SECTION' && node.querySelector('h2')) {
+      chapter = null;
+    } else if (chapter) {
+      chapter.append(node);
+    }
+  }
+  const chapters = Array.from(main.children).filter(node => node.tagName === 'SECTION' && node.querySelector('h2'));
+  const explicit = chapters.some(node => node.hasAttribute('data-doc-tab'));
+  const longDocument = chapters.length >= 6 || main.querySelectorAll('tbody tr').length >= 80 || main.textContent.length >= 12000;
+  if (!chapters.length || (!explicit && !longDocument)) return;
+
+  const tablist = nav.querySelector('[role="tablist"]');
+  const outline = document.querySelector('.doc-outline');
+  const outlineLinks = document.querySelector('.doc-outline-links');
+  const outlineToggle = document.querySelector('.doc-outline-toggle');
+  const outlineClose = document.querySelector('.doc-outline-close');
+  const showAll = nav.querySelector('.doc-show-all');
+  if (!tablist || !outline || !outlineLinks || !outlineToggle || !outlineClose || !showAll) return;
+  /** @type {HTMLElement[]} */
+  const panels = [];
+  /** @type {HTMLButtonElement[]} */
+  const buttons = [];
+  let activeIndex = 0;
+  let expanded = false;
+  let lastLabel = null;
+
+  for (const [index, section] of chapters.entries()) {
+    const heading = section.querySelector('h2');
+    const clone = heading.cloneNode(true);
+    clone.querySelectorAll('.section-no').forEach(node => node.remove());
+    const label = section.getAttribute('data-doc-tab') || clone.textContent.trim() || `章节 ${index + 1}`;
+    let panel = panels[panels.length - 1];
+    if (!panel || label !== lastLabel) {
+      panel = document.createElement('section');
+      panel.className = 'doc-panel';
+      panel.id = `doc-panel-${panels.length + 1}`;
+      panel.dataset.tabLabel = label;
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', `doc-tab-${panels.length + 1}`);
+      panel.tabIndex = 0;
+      main.insertBefore(panel, section);
+      panels.push(panel);
+    }
+    panel.append(section);
+    lastLabel = label;
+  }
+
+  /** @type {{ heading: HTMLElement, link: HTMLAnchorElement }[]} */
+  let sectionAnchors = [];
+  let currentAnchor = null;
+  let scrollFrame = 0;
+
+  function closeOutline(restoreFocus = false) {
+    outline.classList.remove('is-open');
+    outlineToggle.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) outlineToggle.focus();
+  }
+
+  /** @param {string} id */
+  function markCurrentAnchor(id) {
+    if (currentAnchor === id) return;
+    currentAnchor = id;
+    sectionAnchors.forEach(({ heading, link }) => {
+      if (heading.id === id) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    });
+  }
+
+  function trackCurrentSection() {
+    scrollFrame = 0;
+    if (!sectionAnchors.length) return;
+    let active = sectionAnchors[0].heading;
+    const navBottom = nav.getBoundingClientRect().bottom;
+    for (const { heading } of sectionAnchors) {
+      // 与各级标题自身的 scroll-margin 对齐，避免点击后高亮前一个章节。
+      const offset = parseFloat(getComputedStyle(heading).scrollMarginTop) || 0;
+      if (heading.getBoundingClientRect().top <= Math.max(navBottom + 16, offset + 2)) active = heading;
+      else break;
+    }
+    markCurrentAnchor(active.id);
+  }
+
+  function refreshSectionAnchors() {
+    outlineLinks.replaceChildren();
+    sectionAnchors = [];
+    currentAnchor = null;
+    const visible = expanded ? panels : [panels[activeIndex]];
+    visible.forEach(panel => panel.querySelectorAll('h2,h3').forEach((heading, index) => {
+      if (!heading.id) heading.id = `${panel.id}-heading-${index + 1}`;
+      const link = document.createElement('a');
+      link.href = `#${encodeURIComponent(heading.id)}`;
+      link.textContent = heading.textContent.trim();
+      link.dataset.level = heading.tagName.slice(1);
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        history.replaceState(null, '', link.getAttribute('href'));
+        closeOutline();
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+        scrollToTarget(heading);
+        markCurrentAnchor(heading.id);
+      });
+      sectionAnchors.push({ heading, link });
+      outlineLinks.append(link);
+    }));
+    trackCurrentSection();
+  }
+
+  /** @param {number} index */
+  function activate(index) {
+    activeIndex = index;
+    panels.forEach((panel, i) => { panel.hidden = !expanded && i !== index; });
+    buttons.forEach((button, i) => {
+      button.setAttribute('aria-selected', String(i === index));
+      button.tabIndex = i === index ? 0 : -1;
+    });
+    showAll.setAttribute('aria-pressed', String(expanded));
+    showAll.textContent = expanded ? '返回分组' : '展开全文';
+    refreshSectionAnchors();
+  }
+
+  /** @param {HTMLElement} target */
+  function scrollToTarget(target) {
+    target.scrollIntoView({ block: 'start', behavior: 'auto' });
+  }
+
+  /** 保留原章节深链接：直接打开 #s5 时先显露对应面板。 */
+  function revealHash() {
+    let id;
+    try { id = decodeURIComponent(window.location.hash.slice(1)); }
+    catch { return; }
+    const target = document.getElementById(id);
+    if (!target) return;
+    const panel = target.closest('.doc-panel');
+    if (panel) {
+      activate(panels.indexOf(panel));
+      markCurrentAnchor(id);
+    }
+    scrollToTarget(target);
+  }
+
+  panels.forEach((panel, index) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.id = `doc-tab-${index + 1}`;
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-controls', panel.id);
+    button.textContent = panel.dataset.tabLabel;
+    button.addEventListener('click', () => {
+      expanded = false;
+      activate(index);
+      history.replaceState(null, '', `#${panel.id}`);
+      scrollToTarget(panel);
+    });
+    button.addEventListener('keydown', event => {
+      let next;
+      if (event.key === 'ArrowRight') next = (index + 1) % panels.length;
+      else if (event.key === 'ArrowLeft') next = (index + panels.length - 1) % panels.length;
+      else if (event.key === 'Home') next = 0;
+      else if (event.key === 'End') next = panels.length - 1;
+      else return;
+      event.preventDefault();
+      buttons[next].focus();
+      buttons[next].click();
+    });
+    buttons.push(button);
+    tablist.append(button);
+  });
+  showAll.addEventListener('click', () => {
+    expanded = !expanded;
+    activate(activeIndex);
+    if (!expanded) {
+      history.replaceState(null, '', `#${panels[activeIndex].id}`);
+      scrollToTarget(panels[activeIndex]);
+    }
+  });
+  outlineToggle.addEventListener('click', () => {
+    const open = outline.classList.toggle('is-open');
+    outlineToggle.setAttribute('aria-expanded', String(open));
+    if (open) outlineLinks.querySelector('[aria-current]')?.focus();
+  });
+  outlineClose.addEventListener('click', () => closeOutline(true));
+  outline.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); closeOutline(true); }
+  });
+  window.addEventListener('scroll', () => {
+    if (!scrollFrame) scrollFrame = requestAnimationFrame(trackCurrentSection);
+  }, { passive: true });
+  window.matchMedia('(min-width: 1180px)').addEventListener('change', () => closeOutline());
+  window.addEventListener('hashchange', revealHash);
+  nav.hidden = false;
+  outline.hidden = false;
+  outlineToggle.hidden = false;
+  document.documentElement.classList.add('doc-nav-ready');
+  activate(0);
+  if (window.location.hash) requestAnimationFrame(revealHash);
+})();
+
+</script>
+</body>
+</html>

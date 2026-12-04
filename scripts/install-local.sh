@@ -3,12 +3,12 @@
 set -euo pipefail
 
 APP="svnui"
-BIN_DIR="/usr/local/bin"
+BIN_DIR="${HOME}/.local/bin"
 NO_BUILD=0
 
 usage() {
   echo "用法: $0 [--no-build] [--bin-dir DIR]"
-  echo "  默认编译 Release 并安装到 /usr/local/bin，需要时提示输入 sudo 密码。"
+  echo "  默认编译 Release 并安装到 ~/.local/bin，与正式版下载脚本保持一致。"
   echo "  --no-build     直接安装已有的 Release 二进制"
   echo "  --bin-dir DIR  指定已存在的安装目录"
 }

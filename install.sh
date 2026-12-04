@@ -3,14 +3,16 @@
 set -euo pipefail
 
 VERSION="latest"
+SOURCE="gitcode"
 BIN_DIR="${HOME}/.local/bin"
 STAGE=""
 PENDING=""
 RELEASES="https://github.com/jc-p/svnui/releases"
 
 usage() {
-  echo '用法: bash install.sh [--version 0.8.0] [--bin-dir DIR]'
-  echo '默认安装最新正式 Release 到 ~/.local/bin，不安装 SVN、不修改 PATH 配置。'
+  echo '用法: bash install.sh [--source github|gitcode] [--version latest|0.8.2] [--bin-dir DIR]'
+  echo '默认从 GitCode 安装最新正式版到 ~/.local/bin；--version 可指定版本。'
+  echo '不安装 SVN、不修改 PATH；历史 GitHub 下载可显式指定 --source github。'
 }
 fail() { echo "错误: $*" >&2; exit 1; }
 cleanup() {
@@ -21,14 +23,27 @@ trap cleanup EXIT
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --version|--bin-dir)
+    --version|--bin-dir|--source)
       [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || fail "$1 缺少参数"
-      if [ "$1" = --version ]; then VERSION="$2"; else BIN_DIR="$2"; fi
+      case "$1" in
+        --version) VERSION="$2" ;;
+        --bin-dir) BIN_DIR="$2" ;;
+        --source) SOURCE="$2" ;;
+      esac
       shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) fail "未知参数: $1" ;;
   esac
 done
+
+# 两个固定的项目发布源，不接受任意 URL；校验与安装流程保持相同。
+case "$SOURCE" in
+  github) ;;
+  gitcode)
+    RELEASES="https://gitcode.com/pjc/svnui/releases"
+    ;;
+  *) fail '下载源无效；可选 github、gitcode' ;;
+esac
 
 [ "$(uname -s)" = Darwin ] || fail '预编译安装包目前仅支持 macOS；其他系统请按 README 从源码构建'
 case "$(uname -m)" in
@@ -40,13 +55,32 @@ for cmd in curl tar shasum awk mktemp install; do
   command -v "$cmd" >/dev/null || fail "缺少命令: $cmd"
 done
 
-# 只使用 HTTPS 的官方 Release；跟随最新版本跳转，不依赖 gh、jq、Rust 或 API token。
+# 只使用 HTTPS 的官方项目地址，不依赖 gh、jq、Rust 或 API token。
 download() {
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --fail --silent --show-error --location --retry 2 \
     --connect-timeout 15 --max-time 180 "$@"
 }
-if [ "$VERSION" = latest ]; then
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/svnui-install.XXXXXX")"
+if [ "$VERSION" = latest ] && [ "$SOURCE" = gitcode ]; then
+  command -v plutil >/dev/null || fail '缺少 macOS 系统命令 plutil；可使用 --version 指定版本'
+  download --output "$STAGE/latest.json" 'https://api.gitcode.com/api/v5/repos/pjc/svnui/releases/latest?type=latest' \
+    || fail '无法查询 GitCode 最新正式版；检查网络，或使用 --version 指定版本；已有安装未修改'
+  # 使用系统 JSON 解析器，xml1 标量输出兼容 macOS 11；raw 格式需要 macOS 12。
+  release_string() {
+    plutil -extract "$1" xml1 -o - "$STAGE/latest.json" \
+      | awk -F '[<>]' '$2 == "string" { print $3 }'
+  }
+  VERSION="$(release_string tag_name)" || fail '最新正式版响应无效；已有安装未修改'
+  RELEASE_STATUS="$(release_string release_status)" || fail '最新正式版状态缺失；已有安装未修改'
+  PRERELEASE="$(plutil -extract prerelease xml1 -o - "$STAGE/latest.json" \
+    | awk -F '[<>]' '$2 == "false/" { print "false" }')" \
+    || fail '最新正式版状态无效；已有安装未修改'
+  [ "$RELEASE_STATUS" = latest ] && [ "$PRERELEASE" = false ] \
+    || fail '最新版本不是正式版；已有安装未修改'
+  [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || fail '最新正式版版本号无效；已有安装未修改'
+elif [ "$VERSION" = latest ]; then
   LATEST="$(download --output /dev/null --write-out '%{url_effective}' "$RELEASES/latest")" \
     || fail '无法查询最新 Release；检查网络，或使用 --version 0.8.0 指定版本'
   [[ "$LATEST" == "$RELEASES/tag/"* ]] || fail '最新 Release 跳转地址异常'
@@ -55,8 +89,7 @@ fi
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "版本格式无效: $VERSION"
 
 ASSET="svnui-${VERSION}-${TARGET}.tar.gz"
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/svnui-install.XXXXXX")"
-echo "下载 svnui ${VERSION} (${TARGET})"
+echo "下载 svnui ${VERSION} (${TARGET}，来源 ${SOURCE})"
 download --output "$STAGE/$ASSET" "$RELEASES/download/$VERSION/$ASSET" \
   || fail '安装包下载失败；已有安装未修改'
 download --output "$STAGE/SHA256SUMS" "$RELEASES/download/$VERSION/SHA256SUMS" \

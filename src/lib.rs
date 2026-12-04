@@ -14,6 +14,10 @@
 //! 3. `output` 负责所有格式化，其他模块不关心终端。
 
 pub mod cache;
+#[cfg(feature = "tui")]
+pub(crate) mod history_cache;
+#[cfg(feature = "tui")]
+pub(crate) mod history_dates;
 pub mod config;
 pub mod llm;
 pub mod cli;
@@ -23,7 +27,10 @@ pub mod ipc;
 pub mod output;
 pub mod policy;
 pub mod projects;
+#[cfg(feature = "tui")]
+pub(crate) mod message_history;
 pub mod svn;
+pub(crate) mod text;
 
 /// TUI 层。feature = "tui" 时才有。
 ///

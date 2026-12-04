@@ -197,12 +197,8 @@ pub fn serve(root: &Path, timeout: Duration) -> Result<()> {
 
     let r = accept_loop(shared.clone(), listener, &svn, &sock);
 
-    // 收尾：落盘缓存 + 清理 socket / pid
-    if let Some(c) = crate::cache::Cache::open(&shared.root) {
-        if let Ok(s) = shared.snap.lock() {
-            let _ = c.save(&s);
-        }
-    }
+    // 异步快照没有与其配对的扫描指纹，关停时不把它落盘。
+    // 已有缓存仍由读取校验决定是否命中，同时保留历史项目发现信息。
     let _ = std::fs::remove_file(&sock);
     let _ = std::fs::remove_file(pid_path(&shared.root));
     r

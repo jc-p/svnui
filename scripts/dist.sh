@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 打包到 dist/releases/<version>，验证后发布，最后按需更新显式指定的 tap。
+# 打包到 dist/releases/<version>；自动发布仅保留旧 GitHub 流程，GitCode 发布见 PUBLISH.md。
 # --no-publish [--offline] [--host-only]：只生成本地包，绝不操作 tap 或远端。
 # --tap-only --tap-dir <dir>：验证已发布附件后仅重试 tap，不重新构建或上传。
 # --no-push：tap 只提交不推送；--brew-update：成功推送后显式刷新 brew。
@@ -56,14 +56,17 @@ cleanup() { [ -z "${STAGE}" ] || rm -rf "${STAGE}"; rmdir "${LOCK}" 2>/dev/null 
 trap cleanup EXIT
 
 # 纯打包只读 Git 元数据；发布才检查 tag/远端并使用 gh。
-REPO="${TAP_REPO:-}"
-if [ -z "${REPO}" ]; then
-  REPO="$(git remote get-url origin)"
-  REPO="${REPO#git@github.com:}"; REPO="${REPO#https://github.com/}"; REPO="${REPO%.git}"
-fi
-[[ "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'TAP_REPO 需要 owner/repo'
-OWNER="${REPO%%/*}"
 if [ "${NO_PUBLISH}" = 0 ]; then
+  # GitCode 主仓库允许离线打包；旧上传流程不能把它当作 GitHub 仓库调用 gh。
+  ORIGIN="$(git remote get-url origin)"
+  case "${ORIGIN}" in
+    git@github.com:*|https://github.com/*) ;;
+    *) fail '自动上传仅支持旧 GitHub 流程；GitCode 请使用 --no-publish 打包，再按 PUBLISH.md 发布' ;;
+  esac
+  REPO="${TAP_REPO:-${ORIGIN}}"
+  REPO="${REPO#git@github.com:}"; REPO="${REPO#https://github.com/}"; REPO="${REPO%.git}"
+  [[ "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail 'TAP_REPO 需要 owner/repo'
+  OWNER="${REPO%%/*}"
   if git show-ref --verify --quiet "refs/tags/${VER}"; then
     [ "$(git rev-parse "refs/tags/${VER}^{commit}")" = "${COMMIT}" ] || fail '本地 tag 与源码提交不一致'
   fi

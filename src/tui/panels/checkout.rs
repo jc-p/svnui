@@ -147,18 +147,16 @@ impl CheckoutPanel {
     }
 
     pub fn render(&self, f: &mut Frame, area: Rect) {
-        theme::clear(f, area);
+        self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
+        theme::clear_popup(f, area);
 
         // 外层再包一个边框：字段框自己有边框，外面这一层把它们收成一张
         // "表单卡片"，跟底下的主界面分开。标题放进 Block 的 title，
         // 比单独占一行省地方，也不会跟字段框的标题混淆层级。
-        let outer = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(Span::styled(
-                " 检出一份工作副本 ",
-                theme::Theme::title(),
-            )))
-            .border_style(theme::Theme::border_active());
+        let outer = crate::tui::dialog::Dialog::new("检出一份工作副本").block(area);
         let inner = outer.inner(area);
         f.render_widget(outer, area);
 
@@ -257,7 +255,8 @@ impl CheckoutPanel {
         let hint = match &self.hint {
             Some(h) => Line::from(Span::styled(h.as_str(), theme::Theme::conflicted())),
             None => Line::from(Span::styled(
-                " Tab 切换   Enter 开始检出（在最后一项按 Enter 直接开始）   Ctrl+U 清空   Esc 退出   可直接粘贴",
+                format!(" {} 切换   Enter 开始检出（在最后一项按 Enter 直接开始）   Ctrl+U 清空   Esc 退出   可直接粘贴",
+                    bindings.label_in("navigation.focus_next", crate::tui::keymap::Context::Checkout)),
                 theme::Theme::dim(),
             )),
         };

@@ -79,7 +79,7 @@ fn hit_returns_identical_content() {
         ],
     );
 
-    c.save(&original).unwrap();
+    c.refresh(|| Ok((original).clone())).unwrap();
     let loaded = c.load(Duration::from_secs(300)).expect("指纹未变，必须命中");
 
     // 条目集合一致
@@ -111,7 +111,7 @@ fn bubbles_are_rebuilt_not_lost() {
     let original = snapshot_of(&root_s, vec![entry("src/deep/b.txt", StatusKind::Conflicted)]);
     let expected = original.mark_of("src").map(|m| m.sign);
 
-    c.save(&original).unwrap();
+    c.refresh(|| Ok((original).clone())).unwrap();
     let loaded = c.load(Duration::from_secs(300)).unwrap();
 
     assert_eq!(loaded.mark_of("src").map(|m| m.sign), expected, "冒泡索引必须随缓存一起恢复");
@@ -128,7 +128,7 @@ fn repeated_hits_are_stable() {
     let c = Cache::open_in(&root, &dir);
 
     let root_s = root.to_string_lossy().to_string();
-    c.save(&snapshot_of(&root_s, vec![entry("src/a.txt", StatusKind::Modified)])).unwrap();
+    c.refresh(|| Ok((snapshot_of(&root_s, vec![entry("src/a.txt", StatusKind::Modified)])).clone())).unwrap();
 
     // 连续多次加载必须返回同一结果（不能因为 build_bubbles 改了 stamp 就失配）
     let first = c.load(Duration::from_secs(300)).unwrap();
@@ -141,4 +141,39 @@ fn repeated_hits_are_stable() {
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 状态刚读完就发生编辑：实时结果仍返回，但不能把它配上编辑后的指纹。
+#[test]
+fn edit_during_scan_does_not_publish_a_stale_cache() {
+    let root = fake_wc("during-scan");
+    let dir = tmp("during-scan-cache");
+    let c = Cache::open_in(&root, &dir);
+    let original = snapshot_of(&root.to_string_lossy(), vec![]);
+    c.refresh(|| Ok(original.clone())).unwrap();
+    assert!(c.load(Duration::from_secs(300)).is_some());
+
+    let returned = c.refresh(|| {
+        std::fs::write(root.join("src/a.txt"), "edited after status read")?;
+        Ok(original.clone())
+    }).unwrap();
+    assert!(returned.entries.is_empty(), "扫描结果不能被缓存策略偷偷替换");
+    assert!(!c.path().exists(), "扫描期间变化必须作废旧缓存");
+    assert!(c.load(Duration::from_secs(300)).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn metadata_change_during_scan_does_not_publish_a_cache() {
+    let root = fake_wc("metadata-scan");
+    let dir = tmp("metadata-scan-cache");
+    let c = Cache::open_in(&root, &dir);
+    c.refresh(|| {
+        std::fs::write(root.join(".svn/wc.db"), "new metadata")?;
+        Ok(snapshot_of(&root.to_string_lossy(), vec![]))
+    }).unwrap();
+    assert!(c.load(Duration::from_secs(300)).is_none());
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -16,12 +16,12 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{List, ListItem, Paragraph, Wrap},
     Frame,
 };
 
 use crate::policy::{danger_of, Danger, Op};
-use crate::tui::theme;
+use crate::tui::{icons, theme};
 
 /// 确认框里的可切换开关。
 ///
@@ -109,7 +109,7 @@ pub enum ConfirmAction {
     /// svn delete：从版本控制删除。第二参数为 `keep_local`，
     /// 实际取值以确认框里的开关为准（构造时传的只是占位）。
     Delete(Vec<std::path::PathBuf>, bool),
-    /// `svn cleanup`。删除开关由确认框的 toggle 决定，不在这里带参数 ——
+    /// `svn cleanup` / 彻底恢复。开关由确认框的 toggle 决定，不在这里带参数 ——
     /// 否则危险级无法随开关实时变化。
     Cleanup,
     /// 反向合并回到指定版本（历史面板里按 R）。
@@ -146,6 +146,7 @@ pub struct ConfirmPanel {
     focus: Option<Focus>,
     /// 条目可裁剪时才存在。不存在 = 老行为：整份清单一起执行。
     picks: Option<Picks>,
+    mouse_area: Option<Rect>,
 }
 
 impl ConfirmPanel {
@@ -169,6 +170,7 @@ impl ConfirmPanel {
             field: None,
             focus: None,
             picks: None,
+            mouse_area: None,
         }
     }
 
@@ -439,33 +441,32 @@ impl ConfirmPanel {
         ])
     }
 
+    pub(crate) fn mouse_area(&self) -> Option<Rect> {
+        self.mouse_area
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         let adding = matches!(self.action, ConfirmAction::Add(_));
         let reverting = matches!(self.action, ConfirmAction::Revert(_));
         let workflow = matches!(self.action, ConfirmAction::Workflow(_));
-        let detailed = adding || reverting || workflow;
+        let detailed = adding || reverting || workflow || matches!(self.action, ConfirmAction::Cleanup);
         let pop = if detailed {
-            theme::centered(area, 90, 90, 30, 8)
+            crate::tui::dialog::Size::Browser.area(area)
         } else {
-            theme::centered(area, 70, 80, 30, 8)
+            let height = self.items.len()
+                .saturating_add(self.toggles.len() + 7)
+                .clamp(8, 18) as u16;
+            crate::tui::dialog::Size::Compact { width: 72, height }.area(area)
         };
-        theme::clear(f, pop);
+        theme::clear_popup(f, pop);
+        self.mouse_area = Some(pop);
 
         let accent = self.accent();
         // 危险级写进标题：`svn rm` 关掉「保留本地文件」时这里从「中危」变「高危·不可撤销」。
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", self.title),
-                    Style::default().fg(accent).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("[{}] ", self.danger().label()),
-                    Style::default().fg(accent),
-                ),
-            ]))
-            .border_style(Style::default().fg(accent));
+        let block = crate::tui::dialog::Dialog::new(format!("{} {}", icons::WARNING, self.title))
+            .accent(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+            .badge(self.danger().label(), Style::default().fg(accent))
+            .block(pop);
 
         let inner = block.inner(pop);
         f.render_widget(block, pop);
@@ -632,7 +633,9 @@ impl ConfirmPanel {
             ConfirmAction::Lock(_, unlock) => {
                 if *unlock { "解锁（其他人可提交）" } else { "加锁（期间别人提交会被拒）" }
             }
-            ConfirmAction::Cleanup => "执行清理",
+            ConfirmAction::Cleanup => {
+                if self.toggle_on(2) { "丢弃本地文件并重新拉取" } else { "执行清理" }
+            },
         };
         let keys = Line::from(vec![
             Span::styled(

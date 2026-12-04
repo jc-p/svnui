@@ -2,6 +2,7 @@
 
 use std::sync::OnceLock;
 
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Alignment, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -15,13 +16,22 @@ static ACTIVE: OnceLock<ThemeState> = OnceLock::new();
 struct ThemeState {
     palette: Box<dyn KitTheme>,
     dim: Style,
+    cursor_rows: [Style; 2],
 }
 
 impl ThemeState {
     fn new(palette: Box<dyn KitTheme>) -> Self {
         // 次要信息也必须在背景和选中底色上可读；对比度计算只做一次。
         let dim = Style::default().fg(readable_secondary(palette.as_ref()));
-        Self { palette, dim }
+        let cursor_rows = [
+            cursor_row_style(palette.as_ref(), dim.fg, false),
+            cursor_row_style(palette.as_ref(), dim.fg, true),
+        ];
+        Self {
+            palette,
+            dim,
+            cursor_rows,
+        }
     }
 }
 
@@ -63,29 +73,467 @@ pub fn clear(f: &mut Frame, area: Rect) {
     f.render_widget(Block::default().style(Theme::base()), area);
 }
 
+/// 保留底层文字和布局，仅降低对比度；弹框自身仍通过 `clear_popup` 不透明绘制。
+///
+/// 只修改当前帧样式，不复制正文或保存跨帧快照。
+pub fn modal_mask(f: &mut Frame, area: Rect) {
+    let theme = palette();
+    mask_buffer(
+        f.buffer_mut(),
+        area,
+        theme.style_base(),
+        MaskColors::from_theme(theme),
+    );
+}
+
+#[derive(Clone, Copy)]
+struct MaskColors {
+    background: [u8; 3],
+    text: [u8; 3],
+}
+
+impl MaskColors {
+    fn from_theme(theme: &dyn KitTheme) -> Option<Self> {
+        if theme.id() == "no-color" {
+            return None;
+        }
+        let (Color::Rgb(r, g, b), Color::Rgb(tr, tg, tb)) = (theme.background(), theme.text())
+        else {
+            // 默认色和索引色依赖终端调色板，保留原色并用 DIM 弱化。
+            return None;
+        };
+        let background = [r, g, b];
+        Some(Self {
+            background,
+            text: [tr, tg, tb],
+        })
+    }
+}
+
+/// 权重以 255 为满值，弱化颜色时仍保留底层状态色的色相。
+fn blend_rgb(from: [u8; 3], to: [u8; 3], weight: u16) -> [u8; 3] {
+    std::array::from_fn(|channel| {
+        ((u16::from(from[channel]) * (255 - weight) + u16::from(to[channel]) * weight) / 255) as u8
+    })
+}
+
+fn rgb_or(color: Color, fallback: [u8; 3]) -> [u8; 3] {
+    match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => fallback,
+    }
+}
+
+fn mask_buffer(buffer: &mut Buffer, area: Rect, base: Style, colors: Option<MaskColors>) {
+    let area = area.intersection(buffer.area);
+    let emphasis = Modifier::BOLD
+        | Modifier::REVERSED
+        | Modifier::UNDERLINED
+        | Modifier::SLOW_BLINK
+        | Modifier::RAPID_BLINK;
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let cell = &mut buffer[(x, y)];
+            // 不 reset：中文宽字符、组合字符和终端绘制标记必须原样保留。
+            cell.modifier.remove(emphasis);
+            if let Some(colors) = colors {
+                let fg = masked_color(
+                    cell.fg,
+                    rgb_or(base.fg.unwrap_or(Color::Reset), colors.text),
+                    colors.background,
+                    112,
+                );
+                let bg = masked_color(
+                    cell.bg,
+                    rgb_or(base.bg.unwrap_or(Color::Reset), colors.background),
+                    colors.background,
+                    100,
+                );
+                if let Some(fg) = fg {
+                    cell.set_fg(fg);
+                } else {
+                    cell.modifier.insert(Modifier::DIM);
+                }
+                if let Some(bg) = bg {
+                    cell.set_bg(bg);
+                }
+            } else {
+                cell.modifier.insert(Modifier::DIM);
+            }
+        }
+    }
+}
+
+fn masked_color(
+    color: Color,
+    fallback: [u8; 3],
+    background: [u8; 3],
+    weight: u16,
+) -> Option<Color> {
+    let original = match color {
+        Color::Rgb(r, g, b) => [r, g, b],
+        Color::Reset => fallback,
+        _ => return None,
+    };
+    let [r, g, b] = blend_rgb(background, original, weight);
+    Some(Color::Rgb(r, g, b))
+}
+
+/// 弹框内部统一面板底色，先清除底层字符和样式；外围只由遮罩弱化。
+pub fn clear_popup(f: &mut Frame, area: Rect) {
+    let area = area.intersection(f.area());
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(Block::default().style(Theme::panel()), area);
+}
+
+#[cfg(test)]
+mod modal_mask_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn colors() -> MaskColors {
+        MaskColors::from_theme(&ratatui_themekit::CATPPUCCIN_MOCHA).unwrap()
+    }
+
+    fn filled(area: Rect) -> Buffer {
+        let mut buffer = Buffer::empty(area);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                buffer[(x, y)].set_symbol("字").set_style(
+                    Style::default()
+                        .fg(Color::Rgb(255, 0, 0))
+                        .bg(Color::Rgb(10, 20, 30))
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED | Modifier::UNDERLINED),
+                );
+            }
+        }
+        buffer
+    }
+
+    #[test]
+    fn modal_mask_preserves_glyphs_and_removes_old_emphasis() {
+        let area = Rect::new(0, 0, 9, 5);
+        let mut buffer = filled(area);
+        mask_buffer(&mut buffer, area, Style::default(), Some(colors()));
+        for cell in &buffer.content {
+            assert_eq!(cell.symbol(), "字");
+            assert!(cell.modifier.is_empty());
+            assert_ne!(cell.fg, cell.bg, "背景正文仍须能够辨认");
+            assert_ne!(cell.fg, Color::Rgb(255, 0, 0), "状态色不能穿过遮罩");
+        }
+    }
+
+    #[test]
+    fn modal_mask_clips_offsets_and_keeps_other_cells_untouched() {
+        let area = Rect::new(10, 20, 6, 4);
+        let mut buffer = filled(area);
+        let before = buffer.clone();
+        let target = Rect::new(11, 21, 2, 2);
+        mask_buffer(&mut buffer, target, Style::default(), Some(colors()));
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if target.contains((x, y).into()) {
+                    assert_eq!(buffer[(x, y)].symbol(), before[(x, y)].symbol());
+                    assert_ne!(buffer[(x, y)].fg, before[(x, y)].fg);
+                } else {
+                    assert_eq!(buffer[(x, y)], before[(x, y)]);
+                }
+            }
+        }
+        // 部分越界只处理交集；空矩形和完全在外部的矩形不得改变缓冲区。
+        mask_buffer(
+            &mut buffer,
+            Rect::new(14, 22, 20, 20),
+            Style::default(),
+            Some(colors()),
+        );
+        let clipped = buffer.clone();
+        for empty in [Rect::new(11, 21, 0, 2), Rect::new(0, 0, 1, 1)] {
+            mask_buffer(&mut buffer, empty, Style::default(), Some(colors()));
+            assert_eq!(buffer, clipped);
+        }
+    }
+
+    #[test]
+    fn modal_mask_lowers_contrast_while_retaining_text_and_layout() {
+        let area = Rect::new(0, 0, 9, 9);
+        let colors = colors();
+        let mut buffer = Buffer::empty(area);
+        for cell in &mut buffer.content {
+            cell.set_bg(Color::Rgb(
+                colors.background[0],
+                colors.background[1],
+                colors.background[2],
+            ));
+        }
+        for y in 3..=5 {
+            for x in 3..=5 {
+                buffer[(x, y)]
+                    .set_symbol("X")
+                    .set_fg(Color::Rgb(255, 255, 255));
+            }
+        }
+        mask_buffer(&mut buffer, area, Style::default(), Some(colors));
+        let cell = &buffer[(4, 4)];
+        assert_eq!(cell.symbol(), "X");
+        let original = contrast(Color::Rgb(255, 255, 255), cell.bg).unwrap();
+        let shaded = contrast(cell.fg, cell.bg).unwrap();
+        assert!(
+            shaded > 1.5 && shaded < original,
+            "降低对比但不抹掉正文：{shaded}"
+        );
+        assert_eq!(buffer[(2, 4)].symbol(), " ");
+        assert_eq!(buffer[(2, 4)].bg, buffer[(0, 0)].bg, "遮罩不改写邻格布局");
+    }
+
+    #[test]
+    fn modal_mask_no_color_and_unknown_rgb_preserve_text_with_dim_fallback() {
+        assert!(MaskColors::from_theme(&ratatui_themekit::NO_COLOR).is_none());
+        let area = Rect::new(0, 0, 3, 2);
+        let mut buffer = filled(area);
+        let base = Style::default().fg(Color::Reset).bg(Color::Reset);
+        mask_buffer(&mut buffer, area, base, None);
+        for cell in &buffer.content {
+            assert_eq!(cell.symbol(), "字");
+            assert_eq!(
+                (cell.fg, cell.bg),
+                (Color::Rgb(255, 0, 0), Color::Rgb(10, 20, 30))
+            );
+            assert_eq!(cell.modifier, Modifier::DIM);
+        }
+    }
+
+    #[test]
+    fn modal_mask_does_not_tint_subsequently_cleared_foreground() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+        let frame = terminal
+            .draw(|f| {
+                f.render_widget(
+                    Paragraph::new("BASE BACKGROUND\n".repeat(7)).style(Theme::danger_bold()),
+                    f.area(),
+                );
+                modal_mask(f, f.area());
+                let popup = Rect::new(3, 2, 12, 3);
+                clear(f, popup);
+                f.render_widget(Paragraph::new("FOREGROUND").style(Theme::text()), popup);
+            })
+            .unwrap();
+        let cell = &frame.buffer[(3, 2)];
+        assert_eq!(cell.symbol(), "F");
+        assert_eq!(Some(cell.fg), Theme::text().fg);
+        assert_eq!(cell.bg, Theme::base().bg.unwrap_or(Color::Reset));
+        assert!(cell.modifier.is_empty());
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("BASE BACKGROUND"), "弹框外仍可看见底层正文");
+        for y in 2..5 {
+            let row = (3..15)
+                .map(|x| frame.buffer[(x, y)].symbol())
+                .collect::<String>();
+            assert_eq!(
+                row.trim(),
+                if y == 2 { "FOREGROUND" } else { "" },
+                "弹框内不能混入底层文字"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_mask_preserves_wide_and_combining_characters_and_hidden_style() {
+        let mut terminal = Terminal::new(TestBackend::new(22, 3)).unwrap();
+        let mut buffer = terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new("╭──╮\n│中e\u{301}文│").style(Theme::text()),
+                    frame.area(),
+                );
+            })
+            .unwrap()
+            .buffer
+            .clone();
+        buffer[(0, 2)]
+            .set_symbol("x")
+            .set_style(Style::default().add_modifier(Modifier::HIDDEN));
+        let before = buffer.clone();
+        let area = buffer.area;
+        mask_buffer(&mut buffer, area, Theme::base(), Some(colors()));
+        for (actual, original) in buffer.content.iter().zip(&before.content) {
+            assert_eq!(
+                actual.symbol(),
+                original.symbol(),
+                "字形、宽字符占位和组合字符必须原样保留"
+            );
+        }
+        assert!(
+            buffer[(0, 2)].modifier.contains(Modifier::HIDDEN),
+            "遮罩不能暴露原本隐藏的内容"
+        );
+    }
+
+    #[test]
+    fn modal_mask_keeps_terminal_palette_colors_without_guessing_rgb() {
+        let area = Rect::new(0, 0, 2, 1);
+        let mut buffer = Buffer::empty(area);
+        for (x, fg) in [(0, Color::Indexed(42)), (1, Color::Red)] {
+            buffer[(x, 0)]
+                .set_symbol("x")
+                .set_fg(fg)
+                .set_bg(Color::Indexed(17));
+        }
+        mask_buffer(&mut buffer, area, Style::default(), Some(colors()));
+        assert_eq!(buffer[(0, 0)].fg, Color::Indexed(42));
+        assert_eq!(buffer[(1, 0)].fg, Color::Red);
+        for cell in &buffer.content {
+            assert_eq!(cell.bg, Color::Indexed(17));
+            assert_eq!(cell.symbol(), "x");
+            assert!(cell.modifier.contains(Modifier::DIM));
+        }
+    }
+
+    #[test]
+    fn popup_clear_preserves_surrounding_cells_and_clips_at_frame_edges() {
+        for popup in [
+            Rect::new(3, 2, 12, 3),
+            Rect::new(18, 5, 2, 2),
+            Rect::new(18, 5, 8, 6),
+            Rect::new(0, 0, 20, 7),
+            Rect::new(0, 0, 0, 0),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(20, 7)).unwrap();
+            let mut before = None;
+            let frame = terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new("abcdefghijklmnopqrst\n".repeat(7)).style(
+                            Style::default()
+                                .fg(Color::Rgb(200, 210, 220))
+                                .bg(Color::Rgb(60, 70, 80)),
+                        ),
+                        frame.area(),
+                    );
+                    before = Some(frame.buffer_mut().clone());
+                    clear_popup(frame, popup);
+                })
+                .unwrap();
+            let before = before.unwrap();
+            for y in 0..7 {
+                for x in 0..20 {
+                    if !popup.contains((x, y).into()) {
+                        assert_eq!(
+                            frame.buffer[(x, y)],
+                            before[(x, y)],
+                            "弹框不能涂改外围正文或样式"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 圆角、背景、正文和边框都从同一主题获取。
 pub fn block<'a>() -> Block<'a> {
     Block::default()
         .border_type(BorderType::Rounded)
-        .style(Theme::base())
+        .style(Theme::panel())
         .border_style(Theme::border())
         .title_style(Theme::title())
 }
 
 pub struct Theme;
 
+/// 统一弹层关闭控件；只绘制和返回命中矩形，取消语义由宿主决定。
+pub(crate) fn close_button(f: &mut Frame, area: Rect) -> Option<Rect> {
+    let close = super::dialog::close_area(area)?;
+    f.render_widget(Paragraph::new(" × ").style(Theme::keycap()), close);
+    Some(close)
+}
+
 impl Theme {
     pub fn base() -> Style {
-        palette().style_base()
+        if palette().id() == "tokyo-night" {
+            palette().style_base().bg(Color::Rgb(0x10, 0x11, 0x1a))
+        } else {
+            palette().style_base()
+        }
+    }
+
+    /// 面板、下沉区与画布分层；终端配色和无色模式保留用户自己的背景。
+    pub fn panel() -> Style {
+        if palette().id() == "tokyo-night" {
+            palette().style_base().bg(Color::Rgb(0x1e, 0x20, 0x30))
+        } else {
+            palette().style_base()
+        }
+    }
+
+    pub fn inset() -> Style {
+        if palette().id() == "tokyo-night" {
+            palette().style_base().bg(Color::Rgb(0x15, 0x16, 0x1f))
+        } else {
+            Self::panel()
+        }
+    }
+
+    pub fn keycap() -> Style {
+        if matches!(palette().id(), "no-color" | "terminal") {
+            Self::hotkey()
+        } else {
+            Self::hotkey().bg(palette().surface())
+        }
+    }
+
+    /// 徽章保留状态字母；无色时不填背景，仍可区分新增、删除和冲突。
+    pub fn badge(sign: char) -> Style {
+        let style = for_sign(sign).add_modifier(Modifier::BOLD);
+        if palette().id() != "tokyo-night" {
+            return style;
+        }
+        let bg = match sign {
+            'A' => Color::Rgb(0x1b, 0x2c, 0x2a),
+            'D' => Color::Rgb(0x2a, 0x1b, 0x27),
+            '?' | 'C' | 'T' | '!' => Color::Rgb(0x2e, 0x27, 0x18),
+            'M' | 'R' => Color::Rgb(0x1d, 0x27, 0x40),
+            _ => return style,
+        };
+        style.bg(bg)
+    }
+
+    pub fn diff_row(sign: char) -> Style {
+        if palette().id() != "tokyo-night" {
+            return Style::default();
+        }
+        let background = match sign {
+            '+' => Color::Rgb(0x1b, 0x2c, 0x2a),
+            '-' => Color::Rgb(0x2a, 0x1b, 0x27),
+            '@' => Color::Rgb(0x24, 0x28, 0x3b),
+            _ => return Style::default(),
+        };
+        Style::default().bg(background)
     }
     pub fn unversioned() -> Style {
-        Self::dim()
+        if palette().id() == "tokyo-night" {
+            Self::caution()
+        } else {
+            Self::dim()
+        }
     }
     pub fn added() -> Style {
         Style::default().fg(palette().diff_added())
     }
     pub fn modified() -> Style {
-        Self::caution()
+        if palette().id() == "tokyo-night" {
+            Style::default().fg(Color::Rgb(0x7a, 0xa2, 0xf7))
+        } else {
+            Self::caution()
+        }
     }
     pub fn deleted() -> Style {
         Style::default().fg(palette().diff_removed())
@@ -142,7 +590,11 @@ impl Theme {
         palette().style_bright()
     }
     pub fn border() -> Style {
-        palette().style_border()
+        if palette().id() == "tokyo-night" {
+            Style::default().fg(Color::Rgb(0x3b, 0x42, 0x61))
+        } else {
+            palette().style_border()
+        }
     }
     pub fn border_active() -> Style {
         palette().style_accent().add_modifier(Modifier::BOLD)
@@ -160,6 +612,11 @@ impl Theme {
                 .bg(palette().surface())
                 .add_modifier(Modifier::BOLD)
         }
+    }
+
+    /// 通用树与阅读器定位行共用选中层级，颜色在主题初始化时计算。
+    pub fn cursor_row(focused: bool) -> Style {
+        state().cursor_rows[usize::from(focused)]
     }
 
     pub fn checked() -> Style {
@@ -188,7 +645,11 @@ impl Theme {
     }
 
     pub fn status_bar() -> Style {
-        Self::on_accent(palette().accent())
+        if palette().id() == "tokyo-night" {
+            Self::text().bg(Color::Rgb(0x24, 0x28, 0x3b))
+        } else {
+            Self::panel()
+        }
     }
     pub fn input() -> Style {
         palette().input_styles().text
@@ -241,6 +702,9 @@ fn contrast(a: Color, b: Color) -> Option<f64> {
 }
 
 fn readable_secondary(t: &dyn KitTheme) -> Color {
+    if t.id() == "tokyo-night" {
+        return Color::Rgb(0xa9, 0xb1, 0xd6);
+    }
     let dim = t.text_dim();
     let (Color::Rgb(r, g, b), Color::Rgb(tr, tg, tb)) = (dim, t.text()) else {
         return dim;
@@ -256,6 +720,38 @@ fn readable_secondary(t: &dyn KitTheme) -> Color {
         }
     }
     t.text()
+}
+
+/// 只轻染主题背景，保留 SVN 前景色；不足以保证普通/次要文字对比度时退回原背景。
+fn cursor_row_style(theme: &dyn KitTheme, secondary: Option<Color>, focused: bool) -> Style {
+    let mut style = Style::default().remove_modifier(Modifier::REVERSED);
+    if focused {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if theme.id() == "no-color" {
+        return if focused {
+            style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            style
+        };
+    }
+    let background = match (theme.background(), theme.style_accent().fg) {
+        (Color::Rgb(r, g, b), Some(Color::Rgb(ar, ag, ab))) => {
+            let [r, g, b] = blend_rgb([r, g, b], [ar, ag, ab], if focused { 36 } else { 14 });
+            let candidate = Color::Rgb(r, g, b);
+            if [Some(theme.text()), secondary]
+                .into_iter()
+                .flatten()
+                .any(|fg| contrast(fg, candidate).is_some_and(|ratio| ratio < 4.5))
+            {
+                theme.background()
+            } else {
+                candidate
+            }
+        }
+        _ => theme.surface(),
+    };
+    style.bg(background)
 }
 
 /// 统一的滚动条。
@@ -288,11 +784,19 @@ pub fn focus_title(title: impl std::fmt::Display, focused: bool) -> Line<'static
     Line::from(vec![
         Span::styled(
             format!(" {marker} "),
-            if focused { Theme::hotkey() } else { Theme::dim() },
+            if focused {
+                Theme::hotkey()
+            } else {
+                Theme::dim()
+            },
         ),
         Span::styled(
             format!("{} ", title.to_string().trim()),
-            if focused { Theme::title() } else { Theme::dim() },
+            if focused {
+                Theme::title()
+            } else {
+                Theme::dim()
+            },
         ),
     ])
 }
@@ -448,6 +952,7 @@ mod adaptation_tests {
     use crate::tui::panels::{
         checkout::CheckoutPanel,
         confirm::{ConfirmAction, ConfirmPanel},
+        log::LogPanel,
         notice::{Level, NoticePanel},
         preview::PreviewPanel,
         projects::ProjectsPanel,
@@ -470,6 +975,28 @@ mod adaptation_tests {
         }
         assert_eq!(contrast_text(Color::Rgb(240, 230, 210)), Color::Black);
         assert_eq!(contrast_text(Color::Rgb(20, 30, 40)), Color::White);
+    }
+
+    #[test]
+    fn cursor_rows_keep_text_colors_readable_without_reverse_or_forced_color() {
+        for theme in ratatui_themekit::BUILTIN_THEMES {
+            let secondary = readable_secondary(theme);
+            for focused in [false, true] {
+                let style = cursor_row_style(theme, Some(secondary), focused);
+                assert!(style.fg.is_none(), "{} 不应覆盖 SVN 前景色", theme.id());
+                assert!(!style.add_modifier.contains(Modifier::REVERSED));
+                if theme.id() == "no-color" {
+                    assert!(style.bg.is_none());
+                    assert_eq!(style.add_modifier.contains(Modifier::UNDERLINED), focused);
+                } else if let Some(bg) = style.bg {
+                    for foreground in [theme.text(), secondary] {
+                        if let Some(ratio) = contrast(foreground, bg) {
+                            assert!(ratio >= 4.5, "{} 选中态对比度不足：{ratio}", theme.id());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -562,6 +1089,7 @@ mod adaptation_tests {
                         && Line::from(frame.buffer.content[i - 1].symbol()).width() > 1;
                     !continuation
                         && Some(c.bg) != Theme::base().bg
+                        && Some(c.bg) != Theme::panel().bg
                         && Some(c.bg) != Theme::selected().bg
                 })
                 .take(6)
@@ -575,11 +1103,16 @@ mod adaptation_tests {
                 })
                 .collect();
             assert!(unexpected.is_empty(), "主题背景遗漏：{unexpected:?}");
-            let text: String = frame.buffer.content.iter().flat_map(|c| c.symbol().chars())
-                .filter(|c| !c.is_whitespace()).collect();
+            let text: String = frame
+                .buffer
+                .content
+                .iter()
+                .flat_map(|c| c.symbol().chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
             assert!(text.contains("svnui"));
             assert!(text.contains("当前"));
-            assert!(text.contains("●项目"));
+            assert!(text.contains(&format!("{}项目", crate::tui::icons::PROJECTS)));
             assert!(text.contains("◆"));
             if expected == "no-color" {
                 assert!(frame
@@ -595,6 +1128,37 @@ mod adaptation_tests {
             }
             let checkout = CheckoutPanel::new("/workspace/new-project".into());
             terminal.draw(|f| checkout.render(f, f.area())).unwrap();
+            // 标题与底部提示也属于不透明弹框，不能露出画布底色或底层正文。
+            let dialog = Rect::new(2, 2, width - 4, height - 4);
+            let mut history = LogPanel::new(Vec::new());
+            let frame = terminal
+                .draw(|f| {
+                    f.render_widget(
+                        Paragraph::new("UNDERLAY\n".repeat(height as usize))
+                            .style(Theme::danger_bold()),
+                        f.area(),
+                    );
+                    modal_mask(f, f.area());
+                    history.render(f, dialog);
+                })
+                .unwrap();
+            for y in [dialog.y, dialog.bottom() - 1] {
+                for x in dialog.x..dialog.right() {
+                    let continuation =
+                        x > dialog.x && Line::from(frame.buffer[(x - 1, y)].symbol()).width() > 1;
+                    if !continuation {
+                        assert_eq!(
+                            frame.buffer[(x, y)].bg,
+                            Theme::panel().bg.unwrap_or(Color::Reset),
+                            "{expected} 弹框上下不应出现画布色带：{x},{y}"
+                        );
+                    }
+                }
+                let row: String = (dialog.x..dialog.right())
+                    .map(|x| frame.buffer[(x, y)].symbol())
+                    .collect();
+                assert!(!row.contains("UNDERLAY"), "弹框内不能透出底层正文");
+            }
             let mut confirm = ConfirmPanel::new(
                 "还原修改",
                 "此操作会丢弃本地修改",
@@ -611,7 +1175,9 @@ mod adaptation_tests {
             let mut notice =
                 NoticePanel::with_level("读取失败：请检查工作副本权限".into(), Level::Error);
             terminal.draw(|f| notice.render(f, f.area())).unwrap();
-            terminal.draw(|f| notice.render_toast(f, f.area(), "F4")).unwrap();
+            terminal
+                .draw(|f| notice.render_toast(f, f.area(), "F4"))
+                .unwrap();
             let mut preview = PreviewPanel::diff("src/main.rs", "+新增内容\n-删除内容\n 上下文\n");
             terminal
                 .draw(|f| {

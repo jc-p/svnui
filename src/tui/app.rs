@@ -16,7 +16,8 @@
 //! └────────────────────────────────────────────┘
 //! ```
 //!
-//! 左栏是文件树（状态标记直接画在文件名上），右栏跟随光标实时预览 diff。
+//! 文件树与 diff 共用原有焦点与键位。160 列起增加侧栏和只读提交摘要；
+//! 80–159 列保留文件树与预览；更窄时用 Tab 在两页之间切换。
 //!
 //! ## 为什么所有 svn 调用都走后台线程
 //!
@@ -27,6 +28,18 @@
 mod history;
 mod commit_history;
 mod workflow;
+mod background;
+mod preview;
+mod keybindings;
+mod shell;
+mod mouse;
+mod search;
+#[cfg(test)]
+mod modal_tests;
+#[cfg(test)]
+mod mouse_tests;
+
+use background::{background_error, spawn_background};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -135,12 +148,12 @@ impl SortMode {
 /// 搜索输入用在哪。
 /// 正在拖拽哪个面板的哪根滚动条。
 ///
-/// 要区分 preview / diff 两块面板：全屏 diff 打开时两块同时存在，
-/// 但只有 diff 是可见的，拖错一块等于"拖了看不见的东西"。
+/// 历史、预览和全屏 diff 可以同时保留状态；拖拽只更新当前可见的面板。
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DragBar {
     Preview(BarHit),
     Diff(BarHit),
+    History(crate::tui::panels::log::ScrollDrag),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,35 +165,27 @@ enum SearchFor {
 }
 
 enum BgDone {
+    HistoryLoaded(u64, crate::domain::Result<history::Loaded>),
     WorkflowPrepared(crate::domain::Result<crate::svn::workflow::WorkflowPlan>),
     WorkflowFinished(crate::svn::workflow::WorkflowOperation, crate::domain::Result<String>),
     /// (变更条目, 工作副本根)
     Status(bool, crate::domain::Result<(Vec<crate::tui::panels::Item>, PathBuf, String)>),
     Msg(crate::domain::Result<String>),
-    /// 日志加载/搜索完成：(结果, 搜索词, 是否追加到现有列表)。
-    ///
-    /// 带搜索词是因为：搜索结果回来时要把它设进面板的 filter，
-    /// 让标题显示"搜索：xxx，N 条"。不记住的话无法区分
-    /// "用户清空了搜索"还是"结果属于旧搜索"。
-    LogLoad(
-        crate::domain::Result<Vec<crate::domain::LogEntry>>,
-        Option<String>,
-        bool,
-    ),
-    LogDetail(u64, Vec<String>),
+    /// (查询代次, 版本号, 该提交的全部改动路径)。
+    LogDetail(u64, u64, crate::domain::Result<Vec<crate::domain::LogPath>>),
     /// 检出的**中间进度**：(已落盘条目数, 最后一项)。
     ///
     /// 只在检出过程中发，由调用方节流（约 10 次/秒）。
     /// 大仓库几万行，不节流会把 channel 打满。
     CheckoutProgress(usize, String),
-    /// 检出完成，带结果消息。
-    Checkout(crate::domain::Result<String>),
+    /// 检出完成，携带实际目标路径供主线程切换工作副本。
+    Checkout(crate::domain::Result<PathBuf>),
     /// 提交信息候选项（模型候选在前，规则候选在后）。
     ///
     /// 规则候选一起带回来是为了兜底：模型没配、超时、返回怪东西时，
     /// 按 Ctrl+G 还能轮换到规则给的版本，不会变成"按了没反应"。
     CommitSug(Vec<String>, String),
-    CommitHistory(u64, bool, crate::domain::Result<crate::svn::client::AuthorLogPage>),
+    CommitHistory(u64, std::io::Result<crate::message_history::Page>),
     /// 本地状态检查：(用户选择的范围, 固定的操作路径, 最新状态)。
     RevertCheck(
         String,
@@ -201,16 +206,16 @@ enum BgDone {
     RepoList(String, crate::domain::Result<Vec<crate::svn::parser::DirEntry>>),
     /// 冲突文件列表加载完成。
     Conflicts(crate::domain::Result<Vec<ConflictItem>>),
-    /// 某个历史版本的完整 diff。
-    RevDiff(u64, crate::domain::Result<String>),
+    /// 历史 diff：(查询代次, 版本号, 单项路径或当前查询范围, 结果)。
+    RevDiff(u64, u64, Option<String>, crate::domain::Result<String>),
     /// 冲突三路内容加载完成。
-    ConflictContent(crate::domain::Result<String>),
+    ConflictContent(u64, PathBuf, crate::domain::Result<crate::svn::client::ConflictVersions>),
     /// `svn blame` 结果（展示名, 输出）。
     Blame(String, crate::domain::Result<String>),
     /// `svn info` 结果（工作副本信息，只读展示）。
     Info(crate::domain::Result<crate::domain::RepoInfo>),
-    /// 两个版本之间的 diff（基准版本, 目标版本, 结果）。
-    RangeDiff(u64, u64, crate::domain::Result<String>),
+    /// 两个版本之间的 diff（查询代次, 基准版本, 目标版本, 结果）。
+    RangeDiff(u64, u64, u64, crate::domain::Result<String>),
 }
 
 pub struct App {
@@ -220,7 +225,6 @@ pub struct App {
     tree: TreePanel,
     commit: Option<CommitPanel>,
     commit_history: Option<CommitHistoryPanel>,
-    commit_history_authors: HashMap<PathBuf, String>,
     commit_history_gen: u64,
     commit_history_from_commit: bool,
     diff: Option<PreviewPanel>,
@@ -228,15 +232,31 @@ pub struct App {
     preview: Option<PreviewPanel>,
     /// 最近一帧是否展示内嵌预览，避免缩窗后命中旧滚动条坐标。
     preview_visible: bool,
+    /// 窄屏复用整块正文，Tab 可在文件树和预览之间切页。
+    compact_preview: bool,
     /// 内嵌预览取得键盘焦点时，导航键不再移动文件树。
     preview_focused: bool,
     image_picker: ImageSupport,
     logpanel: Option<LogPanel>,
+    log_dates: Option<crate::tui::panels::log_dates::LogDatePanel>,
+    log_period: crate::history_dates::DateRange,
+    /// 打开历史时锁定；None 表示整个工作副本，不受树上勾选影响。
+    log_path: Option<PathBuf>,
+    /// 丢弃退出、换范围或刷新之前发出的历史查询结果。
+    log_generation: u64,
+    log_details: history::DetailRequests,
+    log_archive: Option<std::sync::Arc<crate::history_cache::Archive>>,
+    log_cancel: Option<crate::svn::command::CancelToken>,
+    log_view_limit: usize,
+    /// 只在历史读取拥有 busy 时释放它，避免退出历史时解除其他任务的保护。
+    log_read_pending: bool,
     checkout: Option<CheckoutPanel>,
     workflow: Option<crate::tui::panels::workflow::WorkflowPanel>,
     workflow_preparing: bool,
     confirm: Option<ConfirmPanel>,
     conflict: Option<ConflictPanel>,
+    /// 文件切换、关闭重开后的旧三路读取结果不能覆盖当前面板。
+    conflict_generation: u64,
     /// 远端仓库浏览面板（`V` 打开）。
     repo: Option<RepoPanel>,
     /// 项目切换面板（`Ctrl+P` 打开）。
@@ -279,11 +299,15 @@ pub struct App {
     mouse_pending: Option<bool>,
     /// 正在拖拽的滚动条（按下左键命中后记住，拖动时跟随，松开清空）。
     drag: Option<DragBar>,
+    mouse: mouse::MouseFrame,
 
     /// 搜索状态。
     searching: Option<SearchFor>,
     query: String,
 
+    preview_session: Option<preview::PreviewSession>,
+    local_preview_fullscreen: bool,
+    preview_refresh_pending: bool,
     preview_gen: u64,
     preview_worker: PreviewWorker,
     tx: Sender<BgDone>,
@@ -310,6 +334,7 @@ pub struct App {
     /// `log.page_size`、`preview.context_lines`）定义了却没人读 ——
     /// 配置文件里改了没反应，比没有这个配置项更骗人。
     cfg: crate::config::Config,
+    keymap: super::keymap::KeyMap,
     /// 待打开的外部编辑器请求（路径）。由 `mod.rs` 拿到后让出终端。
     editor_req: Option<(String, PathBuf)>,
     /// 编辑返回时若有扫描在途，结束后再扫描一次，避免应用编辑前快照。
@@ -339,6 +364,7 @@ impl App {
     ) -> crate::domain::Result<Self> {
         let (tx, rx) = channel();
         let cfg = crate::config::Config::load();
+        let (keymap, keymap_warnings) = super::keymap::KeyMap::from_config(cfg.keymap.as_ref());
         let theme_notice = theme::initialize(&cfg.ui.theme);
         // ⚠️ 必须在构造 Self 之前取：svn 马上要 move 进去，之后借不到了
         // 配置文件里的 `trust_cert` 与命令行 `--trust-cert` 是同一个开关的
@@ -355,20 +381,30 @@ impl App {
             tree: TreePanel::new(),
             commit: None,
             commit_history: None,
-            commit_history_authors: HashMap::new(),
             commit_history_gen: 0,
             commit_history_from_commit: false,
             diff: None,
             preview: None,
             preview_visible: false,
+            compact_preview: false,
             preview_focused: false,
             image_picker,
             logpanel: None,
+            log_dates: None,
+            log_period: crate::history_dates::DateRange::default(),
+            log_path: None,
+            log_generation: 0,
+            log_details: history::DetailRequests::default(),
+            log_archive: None,
+            log_cancel: None,
+            log_view_limit: 0,
+            log_read_pending: false,
             checkout: None,
             workflow: None,
             workflow_preparing: false,
             confirm: None,
             conflict: None,
+            conflict_generation: 0,
             repo: None,
             projects: None,
             standalone_repo: repo_url.is_some(),
@@ -377,15 +413,17 @@ impl App {
             commit_inflight: false,
             log_error: None,
             show_help: false,
-            help_panel: HelpPanel::default(),
-            // 默认关闭：开启后终端不再处理鼠标，选中文本复制会失效，
-            // 而且鼠标移动会持续产生事件、把键盘事件挤到队列后面（表现为"敲键没反应"）。
-            // 需要拖拽滚动条时按 M 打开。
+            help_panel: HelpPanel::with_bindings(&keymap),
+            // 终端守卫先建立恢复保障，再在第一帧前同步配置中的鼠标初值。
             mouse_on: cfg.ui.mouse,
-            mouse_pending: None,
+            mouse_pending: cfg.ui.mouse.then_some(true),
             drag: None,
+            mouse: mouse::MouseFrame::default(),
             searching: None,
             query: String::new(),
+            preview_session: None,
+            local_preview_fullscreen: false,
+            preview_refresh_pending: false,
             preview_gen: 0,
             preview_worker: PreviewWorker::new()?,
             tx,
@@ -404,6 +442,7 @@ impl App {
             editor_req: None,
             editor_refresh_pending: false,
             editor_refresh_loading: false,
+            keymap,
             cfg,
             title: "SVN".to_string(),
             root: PathBuf::new(),
@@ -411,8 +450,10 @@ impl App {
             should_quit: false,
         };
 
-        if let Some(notice) = theme_notice {
-            app.set_notice(notice);
+        let mut startup_notices: Vec<String> = theme_notice.into_iter().collect();
+        startup_notices.extend(keymap_warnings);
+        if !startup_notices.is_empty() {
+            app.set_notice(startup_notices.join("\n"));
         }
         if let Some(url) = repo_url {
             // 以调用者提供的目录为浏览边界，避免访问无权限的仓库祖先。
@@ -633,7 +674,18 @@ impl App {
         self.commit = None;
         self.diff = None;
         self.preview = None;
+        self.preview_session = None;
+        self.local_preview_fullscreen = false;
+        self.preview_refresh_pending = false;
         self.logpanel = None;
+        self.log_dates = None;
+        self.log_period = crate::history_dates::DateRange::default();
+        self.log_path = None;
+        self.log_generation = self.log_generation.wrapping_add(1);
+        self.log_details.reset(true);
+        self.cancel_log_read();
+        self.log_archive = None;
+        self.log_read_pending = false;
         self.conflict = None;
         self.repo = None;
         self.workflow = None;
@@ -698,7 +750,10 @@ impl App {
     }
 
     fn fetch(svn: &Svn, sort: SortMode) -> crate::domain::Result<(Vec<crate::tui::panels::Item>, PathBuf)> {
-        let snap = svn.snapshot(&StatusOpts::default())?;
+        let snap = match crate::cache::Cache::open(svn.root.as_path()) {
+            Some(cache) => cache.refresh(|| svn.snapshot(&StatusOpts::default()))?,
+            None => svn.snapshot(&StatusOpts::default())?,
+        };
 
         // 顺手写一份状态缓存。两个用处：
         // 1. 下次 `svnui status` 能命中，省一次联网级的 svn status
@@ -710,10 +765,6 @@ impl App {
         // 写失败无所谓（缓存只是优化），所以吞掉错误。
         // `Cache::open` 在 SVN 1.6（没有 wc.db）下返回 None，那种仓库
         // 记不住 —— 可接受，1.6 的校验模型本来就不成立。
-        if let Some(c) = crate::cache::Cache::open(svn.root.as_path()) {
-            let _ = c.save(&snap);
-        }
-
         let root = PathBuf::from(snap.root.as_str());
         // 浏览列表也要展示未版本化文件，用户才能按 A 加入 SVN；
         // 能否勾选提交仍由 Item / TreePanel 的提交资格规则控制。
@@ -757,7 +808,7 @@ impl App {
         let tx = self.tx.clone();
         let sort = self.sort;
         self.busy = Some(if automatic { "自动扫描" } else { "扫描" }.into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Status(automatic, Err(background_error())), move || {
             let result = Self::fetch(&svn, sort).map(|(items, root)| {
                 // info 同样可能超时；不能在 UI 线程更新标题时阻塞按键。
                 (items, root, Self::fetch_title(&svn))
@@ -924,12 +975,14 @@ impl App {
 
     /// 切换鼠标滚轮接管。
     fn toggle_mouse(&mut self) {
+        self.clear_tree_click();
         self.mouse_on = !self.mouse_on;
+        self.drag = None;
         self.mouse_pending = Some(self.mouse_on);
         self.notice = Some(Notice::new(if self.mouse_on {
-            "鼠标：已开启（可拖拽滚动条；要选中文本复制按 M 关闭，或按住 Option 拖选）"
+            "鼠标已开启：点击、勾选、滚轮与滚动条拖拽可用；右上角鼠标图标可关闭捕获后复制文本"
         } else {
-            "鼠标：已关闭（可以正常选中文本复制了；滚动条拖拽也不可用）"
+            "鼠标已关闭：可使用终端拖选复制；返回文件树或预览后用鼠标快捷键重新开启"
         }));
     }
 
@@ -947,63 +1000,13 @@ impl App {
         self.busy.is_some()
     }
 
-    /// 鼠标事件处理：预览只拖拽滚动条，完整提示打开时支持滚轮。
-    ///
-    /// 不做滚轮是刻意的 —— 滚轮一动就滚，很容易在看 diff 时误触把位置冲掉，
-    /// 而拖拽是"明确指着滚动条拖"的主动动作，不会误触。
-    /// 需要滚轮的话按 M 打开（连带影响见 `toggle_mouse`）。
-    ///
-    /// 点击选中树节点不做：要维护坐标→节点的命中测试，
-    /// 树在滚动/折叠后换算容易错位，收益不抵风险。
-    pub fn handle_mouse(&mut self, ev: MouseEvent) {
-        use crossterm::event::{MouseButton, MouseEventKind};
-        if self.show_notice {
-            self.drag = None;
-            if let Some(panel) = self.notice_panel.as_mut() {
-                match ev.kind {
-                    MouseEventKind::ScrollDown => panel.scroll_down(3),
-                    MouseEventKind::ScrollUp => panel.scroll_up(3),
-                    _ => {}
-                }
-            }
+    /// 鼠标事件只命中当前可见帧；错误沿用通知入口，不静默丢弃。
+    pub fn handle_mouse(&mut self, event: MouseEvent) {
+        if !self.mouse_on {
             return;
         }
-        if self.show_help {
-            self.drag = None;
-            match ev.kind {
-                MouseEventKind::ScrollDown => {
-                    self.help_panel.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-                }
-                MouseEventKind::ScrollUp => {
-                    self.help_panel.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-                }
-                _ => {}
-            }
-            return;
-        }
-        // 只在这两种模式下响应。
-        // 提交框 / 确认框 / 冲突面板里滚预览是错的行为
-        // （用户在看的是那块面板，不是背后的预览）。
-        if !matches!(self.mode, Mode::Browse | Mode::Diff) {
-            // 顺手清掉拖拽：例如拖到一半按 Esc 退了全屏，
-            // 残留状态会让之后的鼠标移动继续滚一块已经不可见的面板。
-            self.drag = None;
-            return;
-        }
-        match ev.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.drag = self.hit_bar(ev.column, ev.row);
-            }
-            // Drag 是按下后的移动；Moved 是未按键的移动。
-            // 两个都接：macOS 上按住左键拖动，iTerm2 报的是 Moved 而不是 Drag。
-            // 只在 drag 非 None 时处理，所以 Moved 不会造成误滚。
-            MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Moved => {
-                if let Some(bar) = self.drag {
-                    self.drag_to(bar, ev.column, ev.row);
-                }
-            }
-            MouseEventKind::Up(MouseButton::Left) => self.drag = None,
-            _ => {}
+        if let Err(error) = self.handle_pointer(event) {
+            self.notice = Some(Notice::new(format!("鼠标操作失败：{error}")));
         }
     }
 
@@ -1011,8 +1014,12 @@ impl App {
     ///
     /// 全屏 diff 优先：它盖在右栏预览上面，用户看得见的是它。
     fn hit_bar(&self, x: u16, y: u16) -> Option<DragBar> {
-        if let Some(p) = self.diff.as_ref() {
-            return p.hit_bar(x, y).map(DragBar::Diff);
+        if self.mode == Mode::Diff {
+            return self
+                .diff
+                .as_ref()
+                .and_then(|panel| panel.hit_bar(x, y))
+                .map(DragBar::Diff);
         }
         if self.preview_visible {
             if let Some(p) = self.preview.as_ref() {
@@ -1024,9 +1031,19 @@ impl App {
 
     /// 跟着鼠标更新滚动位置。
     fn drag_to(&mut self, bar: DragBar, x: u16, y: u16) {
+        if let DragBar::History(drag) = bar {
+            if self.mode != Mode::Log || self.show_help || self.show_notice || self.log_dates.is_some() {
+                self.drag = None;
+                return;
+            }
+            if let Some(panel) = self.logpanel.as_mut() { panel.scroll_drag_to(drag, x, y); }
+            self.spawn_log_detail();
+            return;
+        }
         let target = match bar {
             DragBar::Diff(_) => self.diff.as_mut(),
             DragBar::Preview(_) => self.preview.as_mut(),
+            DragBar::History(_) => None,
         };
         if let Some(p) = target {
             match bar {
@@ -1036,82 +1053,8 @@ impl App {
                 DragBar::Diff(BarHit::Horizontal) | DragBar::Preview(BarHit::Horizontal) => {
                     p.drag_h(x)
                 }
+                DragBar::History(_) => {}
             }
-        }
-    }
-
-    fn spawn_preview(&mut self) {
-        // 目录和空选中也使旧请求失效，避免迟到的图片覆盖当前选择。
-        self.preview_gen = self.preview_gen.wrapping_add(1);
-        self.preview_worker.cancel();
-        let Some(node) = self.tree.selected().cloned() else {
-            self.preview = None;
-            return;
-        };
-
-        // 目录：显示它汇总了什么，不做 diff
-        if node.is_dir {
-            self.preview = Some(PreviewPanel::notice(
-                format!("{}/", node.rel),
-                format!(
-                    "目录 · {} 个子项 · 汇总状态 {} · 按 Enter 展开",
-                    node.children.len(),
-                    if node.sign == ' ' { "无改动".to_string() } else { node.sign.to_string() }
-                ),
-            ));
-            return;
-        }
-
-        let gen = self.preview_gen;
-        let abs = node.abs.clone();
-        // 标题用美化后的路径：去掉工作副本根前缀、解掉 percent 编码。
-        // 绝对路径会占满整个标题栏，看不出重点。
-        let name = pretty_path(&node.rel, &self.root, 60);
-        let root_str = self.root.to_string_lossy().to_string();
-
-        let svn = self.svn.clone();
-        let picker = self.image_picker.clone();
-        let context = self.cfg.preview.context_lines;
-        self.preview_worker.submit(gen, move |cancel| {
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let content = match file_preview::load(&abs) {
-                // 删除/缺失项没有本地内容，仍允许查看 SVN 的删除 diff。
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(node.sign, 'D' | '!') => {
-                    Ok(FileContent::Text(String::new()))
-                }
-                result => result,
-            };
-            // 图片/文档解析内部不可强制中断，结束后立即丢弃过期结果。
-            if cancel.is_cancelled() {
-                return None;
-            }
-            let panel = match content {
-                Ok(FileContent::Disabled(reason)) => PreviewPanel::notice(name, reason),
-                Ok(FileContent::Image { pixels, bytes }) => PreviewPanel::image(name, pixels, bytes, &picker),
-                Ok(FileContent::Document(text)) => PreviewPanel::file(name, &text),
-                Ok(FileContent::Text(text)) if node.sign == '?' => PreviewPanel::file_with_banner(
-                    name, &text, "未纳管 · 按 a 添加当前项，或 A 批量添加后才有 diff",
-                ),
-                Ok(FileContent::Text(text)) if matches!(node.sign, ' ' | '\0') => PreviewPanel::file(name, &text),
-                Ok(FileContent::Text(_)) => match svn.diff_preview_ctx(&[abs], Some(context), cancel) {
-                    Ok(out) => PreviewPanel::diff_with_limits(
-                        name, &shorten_paths(&out.output.stdout, &root_str),
-                        out.stdout_truncated, out.stderr_truncated,
-                    ),
-                    Err(crate::domain::Error::Cancelled) => return None,
-                    Err(e) => PreviewPanel::notice(name, format!("diff 失败：{}", e)),
-                },
-                Err(e) => PreviewPanel::notice(name, format!("读取失败：{}", e)),
-            };
-            if cancel.is_cancelled() { None } else { Some(panel) }
-        });
-    }
-
-    fn apply_preview(&mut self, generation: u64, panel: PreviewPanel) {
-        if generation == self.preview_gen && !self.should_quit {
-            self.preview = Some(panel);
         }
     }
 
@@ -1202,46 +1145,16 @@ impl App {
                         self.notify_error("操作失败", &e);
                     }
                 }
-                BgDone::LogLoad(Ok(entries), search, append) => {
+                BgDone::HistoryLoaded(generation, _) if generation != self.log_generation || self.mode != Mode::Log => {}
+                BgDone::HistoryLoaded(_, Ok(loaded)) => self.apply_history_loaded(loaded),
+                BgDone::HistoryLoaded(_, Err(error)) => {
+                    self.log_read_pending = false;
                     self.busy = None;
-                    let n = entries.len();
-                    match (&mut self.logpanel, append) {
-                        // 追加：加载更多
-                        (Some(p), true) => {
-                            p.extend(entries);
-                        }
-                        _ => {
-                            self.logpanel = Some(LogPanel::new(entries));
-                        }
-                    }
-                    if let Some(p) = self.logpanel.as_mut() {
-                        // 服务端搜过的只设标题、不再本地过滤：
-                        // 结果已经是筛过的，重复过滤可能因大小写误杀。
-                        if search.is_some() {
-                            p.set_server_search(search.clone());
-                        }
-                    }
-                    if n == 0 {
-                        self.notice = Some(Notice::new(match &search {
-                            Some(kw) => format!("没有找到包含“{}”的提交", kw),
-                            None => "没有提交历史".to_string(),
-                        }));
-                    }
-                    self.spawn_log_detail();
-                }
-                BgDone::LogLoad(Err(e), search, _) => {
-                    self.busy = None;
-                    // 搜索失败要特别处理：可能是旧 svn 不支持 --search。
-                    // 明确告诉用户降级到"只搜已加载的"，而不是笼统说"失败"。
-                    if let Some(kw) = search {
-                        self.notify_error(&format!("搜索“{}”失败（将只搜索已加载的部分）", kw), &e);
-                        if let Some(p) = self.logpanel.as_mut() {
-                            p.set_filter(Some(kw));
-                        }
+                    if let Some(panel) = self.logpanel.as_mut() {
+                        panel.history_read_failed();
+                        self.notify_error("历史读取失败，已保留当前范围；按 N 继续或 R 重查", &error);
                     } else {
-                        self.logpanel = None;
-                        self.log_error = Some(humanize_error(&e));
-                        self.notify_error("读取历史失败", &e);
+                        self.log_error = Some(humanize_error(&error));
                     }
                 }
                 BgDone::RevertCheck(scope, paths, result) => {
@@ -1249,10 +1162,8 @@ impl App {
                     match result {
                         Err(e) => self.notify_error("检查撤销范围失败", &e),
                         Ok(entries) => {
-                            // 清单来自真实状态，执行路径也用它 —— 不再用用户选的
-                            // 那个目录去递归。目录递归的话，清单里剔掉某几项就
-                            // 没有意义了（剔了也会被目录整体带进去）。
-                            // 现在是文件级精确清单，剔除才真的剔得掉。
+                            // 普通目录按清单精确撤销；复制/替换/删除/缺失目录需整体恢复。
+                            // SVN 执行层先检查剔除项，拒绝把未确认的子项递归带入。
                             let mut item_paths: Vec<PathBuf> = Vec::new();
                             let items: Vec<String> = entries
                                 .iter()
@@ -1263,10 +1174,10 @@ impl App {
                                     }
                                     let consequence = match entry.sign() {
                                         'A' if !entry.copied => "取消添加，保留本地文件",
-                                        'A' => "取消复制/移动，新增侧可能删除；请先备份",
-                                        'D' | '!' => "恢复到工作副本基线版本",
+                                        'A' => "整体取消复制/移动，目录内文件可能删除；请先备份",
+                                        'D' | '!' => "恢复到工作副本基线版本（目录包含子项）",
                                         'M' => "丢弃内容及属性改动",
-                                        'R' => "撤销替换，新增内容可能删除；请先备份",
+                                        'R' => "整体撤销替换，目录内新增内容可能删除；请先备份",
                                         'C' | 'T' => "丢弃本地改动并清除冲突状态",
                                         '~' => "尝试还原版本状态；阻碍项可能导致失败",
                                         _ => return None,
@@ -1288,7 +1199,7 @@ impl App {
                                     ConfirmPanel::new(
                                         format!("丢弃本地改动：{} 项", items.len()),
                                         format!(
-                                            "范围：{scope}\n清单是文件级精确范围：j/k 移动、Space 剔除不想丢弃的。\n丢弃的内容无法恢复；不影响仓库历史。"
+                                            "范围：{scope}\nj/k 移动、Space 剔除不想丢弃的；复制/替换/删除/缺失目录需整体恢复。\n丢弃的内容无法恢复；不影响仓库历史。"
                                         ),
                                         items,
                                         Op::Revert,
@@ -1411,42 +1322,18 @@ impl App {
                     }
                 }
 
-                BgDone::RevDiff(rev, res) => {
+                BgDone::RevDiff(generation, _, _, _) if generation != self.log_generation => {}
+                BgDone::RevDiff(_, rev, path, res) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     match res {
                         Ok(text) => {
                             if text.trim().is_empty() {
                                 self.notice = Some(Notice::new(format!("r{} 没有内容改动（可能只改了属性）", rev)));
                             } else {
-                                // 彩色 diff：+ 绿、- 红、@@ 青
-                                let lines: Vec<Line> = text
-                                    .lines()
-                                    .take(5000)
-                                    .map(|l| {
-                                        // 走 theme 的语义色，不在这里另起一套：
-                                        // 同一个"新增"在文件树是 added()，
-                                        // 在 diff 里也必须是同一个绿。
-                                        let st = if l.starts_with('+') && !l.starts_with("+++") {
-                                            theme::Theme::added()
-                                        } else if l.starts_with('-') && !l.starts_with("---") {
-                                            theme::Theme::deleted()
-                                        } else if l.starts_with("@@") {
-                                            theme::Theme::props()
-                                        } else if l.starts_with("Index:") {
-                                            theme::Theme::title()
-                                        } else {
-                                            theme::Theme::text()
-                                        };
-                                        Line::from(Span::styled(l.to_string(), st))
-                                    })
-                                    .collect();
-                                let title = format!("r{} 的改动", rev);
-                                self.diff = Some(PreviewPanel::with_lines(
-                                    PreviewKind::Diff,
-                                    title,
-                                    lines,
-                                    None,
-                                ));
+                                let scope = path.unwrap_or_else(|| self.log_scope_label());
+                                let title = format!("{scope} · r{rev} 的改动");
+                                self.diff = Some(PreviewPanel::diff(title, &text));
                                 self.mode = Mode::Diff;
                             }
                         }
@@ -1498,12 +1385,14 @@ impl App {
                     ));
                     self.mode = Mode::Diff;
                 }
-                BgDone::RangeDiff(from, to, Ok(out)) => {
+                BgDone::RangeDiff(generation, _, _, _) if generation != self.log_generation => {}
+                BgDone::RangeDiff(_, from, to, Ok(out)) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     if out.trim().is_empty() {
                         self.notice = Some(Notice::new(format!("r{from} 到 r{to} 之间没有改动")));
                     } else {
-                        let name = format!("r{from} → r{to}");
+                        let name = format!("{} · r{from} → r{to}", self.log_scope_label());
                         self.diff = Some(PreviewPanel::diff_with_limits(
                             name,
                             &shorten_paths(&out, &self.root.to_string_lossy()),
@@ -1513,7 +1402,8 @@ impl App {
                         self.mode = Mode::Diff;
                     }
                 }
-                BgDone::RangeDiff(_, _, Err(e)) => {
+                BgDone::RangeDiff(_, _, _, Err(e)) => {
+                    self.log_read_pending = false;
                     self.busy = None;
                     self.notify_error("读取版本区间改动失败", &e);
                 }
@@ -1521,9 +1411,17 @@ impl App {
                     self.busy = None;
                     self.notify_error("读取仓库信息失败", &e);
                 }
-                BgDone::ConflictContent(res) => {
-                    if let Some(p) = self.conflict.as_mut() {
-                        p.set_content(res.unwrap_or_default());
+                BgDone::ConflictContent(generation, path, res) => {
+                    if generation != self.conflict_generation { continue; }
+                    if let Some(panel) = self.conflict.as_mut().filter(|panel| {
+                        panel.selected().is_some_and(|item| item.path == path)
+                    }) {
+                        match res {
+                            Ok(versions) => {
+                                panel.set_versions(&path, versions.mine, versions.theirs, versions.working);
+                            }
+                            Err(error) => panel.set_content(format!("读取冲突内容失败：{error}")),
+                        }
                     }
                 }
 
@@ -1531,12 +1429,21 @@ impl App {
                     // 只更新显示，不动 busy —— 检出还没结束。
                     self.busy_prog = Some((n, last));
                 }
-                BgDone::Checkout(Ok(msg)) => {
+                BgDone::Checkout(Ok(path)) => {
                     self.busy = None;
-                    self.notice = Some(Notice::new(format!("{} — 按 Q 退出后 cd 进去", msg.lines().next().unwrap_or("已检出"))));
+                    self.busy_prog = None;
+                    // 复用手动切换：更新监听、文件树和历史缓存，切走后仍能找到新副本。
+                    match self.switch_to(path.clone()) {
+                        Ok(()) => self.set_notice(format!("已检出并切换到 {}", path.display())),
+                        Err(e) => self.notify_error(
+                            &format!("已检出到 {}，但自动打开失败", path.display()),
+                            &e,
+                        ),
+                    }
                 }
                 BgDone::Checkout(Err(e)) => {
                     self.busy = None;
+                    self.busy_prog = None;
                     self.checkout = Some(CheckoutPanel::new(
                         self.root.to_string_lossy().to_string(),
                     ));
@@ -1545,16 +1452,26 @@ impl App {
                         p.set_hint(format!("检出失败：{}", e));
                     }
                 }
-                BgDone::LogDetail(rev, lines) => {
+                BgDone::LogDetail(generation, rev, result) => {
+                    let accepted = self.log_details.finish(generation, rev);
+                    if !accepted || generation != self.log_generation { continue; }
+                    // Arc 与当前面板共享路径，命中缓存不再复制整个大提交。
+                    let result = result.map(std::sync::Arc::new);
+                    if let Ok(paths) = &result {
+                        self.log_details.remember(rev, std::sync::Arc::clone(paths));
+                    }
                     if let Some(p) = self.logpanel.as_mut() {
-                        p.set_detail(rev, lines);
+                        match result {
+                            Ok(paths) => p.set_shared_detail(rev, paths),
+                            Err(error) => p.set_detail_error(rev, error.to_string()),
+                        }
                     }
                 }
-                BgDone::CommitHistory(generation, append, result) => {
+                BgDone::CommitHistory(generation, result) => {
                     if generation == self.commit_history_gen {
                         if let Some(panel) = self.commit_history.as_mut() {
                             match result {
-                                Ok(page) => panel.loaded(page, append),
+                                Ok(page) => panel.loaded(page),
                                 Err(error) => panel.failed(error.to_string()),
                             }
                         }
@@ -1598,6 +1515,10 @@ impl App {
                 }
             }
         }
+        self.flush_log_detail();
+        if self.preview_refresh_pending && !self.local_preview_searching() && !self.should_quit {
+            self.spawn_preview();
+        }
         if self.editor_refresh_pending && self.busy.is_none() && !self.should_quit {
             self.editor_refresh_pending = false;
             self.editor_refresh_loading = true;
@@ -1605,7 +1526,7 @@ impl App {
         }
         // 输入提交信息、确认危险操作、搜索时只积累事件，回到空闲主界面再刷新。
         if self.mode == Mode::Browse && self.busy.is_none()
-            && self.searching.is_none() && !self.show_help && !self.show_notice
+            && self.searching.is_none() && !self.local_preview_searching() && !self.show_help && !self.show_notice
         {
             if self.refresh_watch.as_mut().is_some_and(|w| w.take_due(Instant::now())) {
                 self.spawn_status(true);
@@ -1621,8 +1542,31 @@ impl App {
     /// **不**逐字符模拟按键 —— 那样粘贴内容里的 `q` / `Esc` / `/`
     /// 会被当成快捷键触发，界面直接被点掉。
     pub fn handle_paste(&mut self, text: String) {
-        if self.show_notice || self.show_help { return; }
+        // 粘贴是独立输入，不能和此前未完成的快捷键前缀拼成提交等动作。
+        self.keymap.cancel_pending();
+        if self.show_help {
+            self.help_panel.paste(&text);
+            return;
+        }
+        if self.show_notice {
+            return;
+        }
         if text.is_empty() {
+            return;
+        }
+        if let Some(panel) = self.log_dates.as_mut().filter(|_| self.mode == Mode::Log) {
+            panel.paste(&text);
+            return;
+        }
+        if self.local_preview_searching() {
+            let panel = if self.mode == Mode::Diff {
+                self.diff.as_mut()
+            } else {
+                self.preview.as_mut()
+            };
+            if let Some(panel) = panel {
+                panel.append_search_text(&text);
+            }
             return;
         }
         // 搜索输入中：粘贴进搜索框
@@ -1633,11 +1577,12 @@ impl App {
             return;
         }
         match self.mode {
-            Mode::CommitHistory => {
-                if let Some(panel) = self.commit_history.as_mut() {
-                    panel.insert_author(&text);
+            Mode::Projects => {
+                if let Some(panel) = self.projects.as_mut() {
+                    panel.insert_search_text(&text);
                 }
             }
+            Mode::CommitHistory => {}
             // 提交框：插到光标处。TextArea 自己会处理多行粘贴。
             Mode::Commit => {
                 if let Some(p) = self.commit.as_mut() {
@@ -1657,7 +1602,9 @@ impl App {
                 }
             }
             Mode::Workflow if self.busy.is_none() => {
-                if let Some(panel) = self.workflow.as_mut() { panel.insert(&text); }
+                if let Some(panel) = self.workflow.as_mut() {
+                    panel.insert(&text);
+                }
             }
             // 其余模式没有输入框，粘贴没有落点。
             // 静默忽略比报错好 —— 用户只是按错了地方。
@@ -1665,7 +1612,7 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
+    fn handle_key_inner(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
         self.sync_notice();
         if self.show_notice {
             self.drag = None;
@@ -1686,10 +1633,7 @@ impl App {
         }
         if self.show_help {
             self.drag = None;
-            if self.help_panel.handle_key(key) {
-                self.show_help = false;
-            }
-            return Ok(());
+            return self.handle_help_key(key);
         }
         // 工作流保留 F4 合并预演，Shift+F4 仍能查看通知。
         if key.code == KeyCode::F(4)
@@ -1698,17 +1642,22 @@ impl App {
             return Ok(());
         }
         // 输入时 ? 是正文；F1 仍可查帮助，工作流的 F1 保留给分支页签。
-        let text_input = self.searching.is_some()
+        let text_input = self.local_preview_searching() || self.searching.is_some()
             || matches!(self.mode, Mode::Commit | Mode::Checkout)
-            || (self.mode == Mode::CommitHistory
-                && self.commit_history.as_ref().is_some_and(|p| p.editing_author()))
+
             || (self.mode == Mode::Projects
                 && self.projects.as_ref().is_some_and(|p| p.searching()));
         let help_key = key.code == KeyCode::F(1)
             || (!text_input && key.code == KeyCode::Char('?'));
         if self.mode != Mode::Workflow && help_key {
-            self.help_panel = HelpPanel::default();
+            self.help_panel = HelpPanel::with_context(&self.keymap, self.panel_key_context());
             self.show_help = true;
+            return Ok(());
+        }
+
+        if self.local_preview_searching() {
+            let panel = if self.mode == Mode::Diff { self.diff.as_mut() } else { self.preview.as_mut() };
+            if let Some(panel) = panel { panel.handle_reading_key(key); }
             return Ok(());
         }
 
@@ -1726,15 +1675,10 @@ impl App {
                 }
                 KeyCode::Enter => {
                     self.searching = None;
-                    // 提交历史：Enter 确认时再走**服务端**搜索。
-                    //
-                    // 输入过程中只做本地过滤（免费、即时），
-                    // 因为每敲一个字母都跑一次联网搜索会严重卡顿；
-                    // 而本地只能搜已加载的 100 条 —— 所以确认时
-                    // 必须补一次服务端搜索，否则永远够不到更早的提交。
+                    // Enter 匹配已缓存摘要，并按需再检查一批更早记录；N 可继续。
                     if target == SearchFor::Log && !self.query.trim().is_empty() {
                         let kw = self.query.clone();
-                        self.spawn_log_load(Some(kw), self.log_page(), false);
+                        self.spawn_log_load(Some(kw), self.log_search_page(), false);
                     }
                     return Ok(());
                 }
@@ -1769,6 +1713,7 @@ impl App {
         };
         if self.should_quit {
             self.preview_worker.cancel();
+            self.cancel_log_read();
         }
         result
     }
@@ -1791,7 +1736,7 @@ impl App {
             if self.busy.is_none() {
                 self.open_commit_history();
             } else {
-                self.notice = Some(Notice::new("后台任务进行中，请稍候再查看本人历史"));
+                self.notice = Some(Notice::new("后台任务进行中，请稍候再查看提交信息历史"));
             }
             return Ok(());
         }
@@ -1802,7 +1747,7 @@ impl App {
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
             if self.preview_focused {
                 self.preview_focused = false;
-            } else if self.preview_visible && self.preview.is_some() {
+            } else if (self.preview_visible || self.compact_preview) && self.preview.is_some() {
                 self.preview_focused = true;
                 self.notice = None;
             } else {
@@ -1812,6 +1757,13 @@ impl App {
         }
         // 焦点内只接受阅读操作，避免翻页或按错键时对左侧文件执行写操作。
         if self.preview_focused {
+            if key.code == KeyCode::Char('v') && key.modifiers.is_empty() {
+                self.toggle_local_preview();
+                return Ok(());
+            }
+            if self.preview.as_mut().is_some_and(|p| p.handle_reading_key(key)) {
+                return Ok(());
+            }
             if key.code == KeyCode::Esc {
                 self.preview_focused = false;
                 return Ok(());
@@ -1823,6 +1775,7 @@ impl App {
             if key.code == KeyCode::Enter {
                 if let Some(panel) = self.preview.take() {
                     self.diff = Some(panel);
+                    self.local_preview_fullscreen = true;
                     self.mode = Mode::Diff;
                     self.preview_focused = false;
                 }
@@ -1951,6 +1904,7 @@ impl App {
                     self.spawn_preview();
                 } else if let Some(p) = self.preview.take().filter(|p| !p.is_empty()) {
                     self.diff = Some(p);
+                    self.local_preview_fullscreen = true;
                     self.mode = Mode::Diff;
                 }
             }
@@ -2026,10 +1980,7 @@ impl App {
                 self.confirm_lock();
             }
 
-            // Ctrl+K = svn cleanup：只解锁、清中断的操作，不删任何文件。
-            //
-            // 删除开关原来写死成 false（CLI 有 --remove-unversioned / --remove-ignored），
-            // 现在放进确认框：默认关闭，打开即升到高危，边框先变红。
+            // Ctrl+K：默认只解锁；确认框可明确选择删除或丢弃本地状态后重新拉取。
             KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.confirm_cleanup();
             }
@@ -2089,7 +2040,8 @@ impl App {
             KeyCode::Char('u') => self.do_update(),
             KeyCode::Char('U') => self.do_update_to_rev(),
             KeyCode::Char('h') | KeyCode::Char('H') => self.do_doctor(),
-            KeyCode::Char('l') | KeyCode::Char('L') => self.open_log(),
+            KeyCode::Char('l') => self.open_path_log(),
+            KeyCode::Char('L') => self.open_log(),
             _ => {}
         }
         Ok(())
@@ -2163,7 +2115,8 @@ impl App {
                 let svn = self.svn.clone();
                 let paths = self.commit_paths.clone();
                 self.busy = Some("生成提交信息".to_string());
-                std::thread::spawn(move || {
+                panel.set_notice("正在生成提交说明；完成后可提交，Esc 返回不会取消生成");
+                spawn_background(tx.clone(), BgDone::Msg(Err(background_error())), move || {
                     let items: Vec<(String, char)> = changes
                         .iter()
                         .map(|c| (c.rel.clone(), c.sign))
@@ -2209,34 +2162,47 @@ impl App {
             return Ok(());
         }
 
-        // 其余按键全部交给 TextArea（含方向键、退格、Ctrl+J 换行等）
+        // 提交框提供 Readline 覆盖；普通移动不清掉仍然有效的反馈。
         if let Some(panel) = self.commit.as_mut() {
-            panel.textarea_mut().input(key);
-            // 一编辑就让旧提示过期（多半是"提交信息不能为空"）。
-            // 重新按提交键时如果还有问题会再提示一次，不会漏。
-            panel.clear_hint();
+            if panel.input(key) {
+                panel.clear_hint();
+            }
         }
         Ok(())
     }
 
     fn handle_diff_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
+        if self.local_preview_fullscreen && key.code == KeyCode::Char('v') && key.modifiers.is_empty() {
+            self.toggle_local_preview();
+            return Ok(());
+        }
+        if self.diff.as_mut().is_some_and(|p| p.handle_reading_key(key)) {
+            return Ok(());
+        }
         let Some(panel) = self.diff.as_mut() else {
             self.mode = Mode::Browse;
             return Ok(());
         };
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.diff = None;
-                self.mode = Mode::Browse;
+                if self.local_preview_fullscreen {
+                    self.preview = self.diff.take();
+                    self.local_preview_fullscreen = false;
+                    self.mode = Mode::Browse;
+                } else {
+                    self.diff = None;
+                    self.mode = if self.logpanel.is_some() { Mode::Log } else { Mode::Browse };
+                    self.spawn_preview();
+                }
                 self.preview_focused = false;
-                self.spawn_preview();
             }
             KeyCode::Char('o') if panel.kind() == PreviewKind::Image => self.request_open(),
             KeyCode::Char('j') | KeyCode::Down => panel.scroll_down(1),
             KeyCode::Char('k') | KeyCode::Up => panel.scroll_up(1),
             KeyCode::Char('d') | KeyCode::PageDown => panel.scroll_down(10),
             KeyCode::Char('u') | KeyCode::PageUp => panel.scroll_up(10),
-            KeyCode::Char('g') => panel.scroll_top(),
+            KeyCode::Char('g') | KeyCode::Home => panel.scroll_top(),
+            KeyCode::Char('G') | KeyCode::End => panel.scroll_down(u16::MAX),
             // 和主界面保持一致：h/l 与 ←/→ 慢移，< > 翻页。
             // 这里 h/l 是从 less/vim 沿用的，比方向键顺手，所以两套都留。
             KeyCode::Char('h') | KeyCode::Left => panel.scroll_left(2),
@@ -2265,7 +2231,8 @@ impl App {
         };
         // 丢弃本地改动必须明确按 Y；Enter 保持保守默认，直接取消。
         let workflow = matches!(panel.action(), ConfirmAction::Workflow(_));
-        if key.code == KeyCode::Enter && (workflow || matches!(panel.action(), ConfirmAction::Revert(_))) {
+        let recovery = matches!(panel.action(), ConfirmAction::Cleanup) && panel.toggle_on(2);
+        if key.code == KeyCode::Enter && (workflow || recovery || matches!(panel.action(), ConfirmAction::Revert(_))) {
             self.confirm = None;
             self.mode = if workflow { Mode::Workflow } else { Mode::Browse };
             self.notice = Some(Notice::new(if workflow { "已取消分支操作" } else { "已取消丢弃本地改动" }));
@@ -2380,7 +2347,8 @@ impl App {
                     ConfirmAction::Cleanup => {
                         let remove_unversioned = toggles.first().copied().unwrap_or(false);
                         let remove_ignored = toggles.get(1).copied().unwrap_or(false);
-                        self.do_cleanup_confirmed(remove_unversioned, remove_ignored);
+                        let recover = toggles.get(2).copied().unwrap_or(false);
+                        self.do_cleanup_confirmed(remove_unversioned, remove_ignored, recover);
                     }
                 }
             }
@@ -2496,17 +2464,30 @@ impl App {
     }
 
     fn handle_log_key(&mut self, key: KeyEvent) -> crate::domain::Result<()> {
+        if key.code == KeyCode::Char('t') {
+            self.open_log_dates();
+            return Ok(());
+        }
+        // 详情阅读不发起 SVN 请求，后台加载时也应能切换焦点和滚动。
+        if self.logpanel.as_mut().is_some_and(|panel| panel.handle_reading_key(key)) {
+            return Ok(());
+        }
+        if self.busy.is_some() && !matches!(key.code,
+            KeyCode::Esc | KeyCode::Char('q' | 'l' | 'L' | 'j' | 'k') | KeyCode::Up | KeyCode::Down) {
+            self.notice = Some(Notice::new("后台任务进行中，请稍候再操作"));
+            return Ok(());
+        }
         // 日志没读出来时（比如连不上服务器），也要能操作：
         // 否则面板上写着"按 R 重试"，按了却没反应。
         if self.logpanel.is_none() {
             match key.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => {
                     self.log_error = None;
-                    self.open_log();
+                    self.reload_log();
                 }
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('l') | KeyCode::Char('L') => {
                     self.log_error = None;
-                    self.mode = Mode::Browse;
+                    self.close_log();
                 }
                 _ => {}
             }
@@ -2520,14 +2501,19 @@ impl App {
         match key.code {
             // Enter：看这个版本改了什么（完整 diff）
             KeyCode::Enter => {
-                if let Some(rev) = panel.selected_rev() {
+                if panel.detail_focused() {
+                    if let Some((rev, path)) = panel.selected_rev().zip(panel.selected_path().cloned()) {
+                        self.open_rev_path_diff(rev, path);
+                    } else {
+                        self.notice = Some(Notice::new("请用 ↑/↓ 选中改动文件后按 Enter 查看 diff"));
+                    }
+                } else if let Some(rev) = panel.selected_rev() {
                     self.open_rev_diff(rev);
                 }
                 return Ok(());
             }
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('l') | KeyCode::Char('L') => {
-                self.logpanel = None;
-                self.mode = Mode::Browse;
+                self.close_log();
                 return Ok(());
             }
             // /：在历史里搜
@@ -2538,11 +2524,12 @@ impl App {
             }
             // N：再加载一页更早的历史。
             //
-            // 默认只加载 100 条是为了首屏快；想往回翻就按这个。
-            // 更早/更精确的定位靠 / 搜索（走服务端 --search）。
+            // 普通浏览默认每页 50 条；搜索沿用较大的单页额度。
+            // 搜索按未过滤摘要推进游标，空结果同样可以继续更早。
             KeyCode::Char('n') | KeyCode::Char('N') => {
-                let have = panel.len();
-                self.spawn_log_load(None, have + self.log_page(), false);
+                let search = panel.server_search().or_else(|| panel.filter()).cloned();
+                let limit = if search.is_some() { self.log_search_page() } else { self.log_page() };
+                self.spawn_log_load(search, limit, true);
                 return Ok(());
             }
             // R：反向合并回到选中版本。
@@ -2593,7 +2580,7 @@ impl App {
             KeyCode::Char('r') => return self.do_revert_to_rev(),
             // R 在任何界面都是刷新：历史面板里就是重拉一遍提交记录。
             KeyCode::Char('R') => {
-                self.open_log();
+                self.reload_log();
                 // 直接返回：重拉后没必要再取一次选中版本的 diff。
                 return Ok(());
             }
@@ -2689,7 +2676,7 @@ impl App {
         let url = url.to_string();
         // 远端 list 是联网操作，别用默认的 30s —— 大目录 + 慢服务器很容易超。
         self.busy = Some("读取仓库目录".to_string());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::RepoList(url.clone(), Err(background_error())), move || {
             let _ = tx.send(BgDone::RepoList(url.clone(), svn.list(&url)));
         });
     }
@@ -2766,7 +2753,7 @@ impl App {
 
         let svn = self.svn.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Checkout(Err(background_error())), move || {
             let auth = crate::svn::client::AuthOpts {
                 username,
                 password,
@@ -2796,14 +2783,11 @@ impl App {
                         let _ = tx_p.send(BgDone::CheckoutProgress(n, last.clone()));
                     }
                 })
-                .map(|out| {
-                    format!("已检出到 {}
-{}", path.display(), out.stdout)
-                });
+                .map(|_| path);
             let _ = tx.send(BgDone::Checkout(r));
         });
 
-        // 检出期间显示"进行中"，完成后提示退出重进
+        // 检出期间显示进度，完成后由主线程切换副本。
         self.mode = Mode::Browse;
         Ok(())
     }
@@ -2853,7 +2837,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some(label.to_string());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Msg(Err(background_error())), move || {
             let _ = tx.send(BgDone::Msg(f(svn)));
         });
     }
@@ -2925,7 +2909,13 @@ impl App {
         self.mode = Mode::Browse;
         // 没写东西就别提"已保留" —— 会让人以为有什么东西在等他
         self.notice = Some(Notice::new(
-            if saved {
+            if self.busy.as_deref() == Some("生成提交信息") {
+                if saved {
+                    "已退出提交，草稿已保留；生成仍在后台进行，结束后按 C 继续"
+                } else {
+                    "已退出提交；生成仍在后台进行，结束后按 C 继续"
+                }
+            } else if saved {
                 "已退出提交（内容已保留，按 C 可继续）"
             } else {
                 "已取消提交"
@@ -3087,7 +3077,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some("检查本地改动".into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::RevertCheck(scope.clone(), paths.clone(), Err(background_error())), move || {
             let result = svn.status_paths(&paths);
             let _ = tx.send(BgDone::RevertCheck(scope, paths, result));
         });
@@ -3099,6 +3089,11 @@ impl App {
     /// 这是刻意的：回退的风险不在"改了哪些文件"，而在"我到底退到了哪"，
     /// 后者只有看到被撤销的提交列表才能确认。
     fn do_revert_to_rev(&mut self) -> crate::domain::Result<()> {
+        // 原有反向合并作用于整个工作副本，路径历史仅提供只读查询。
+        if self.log_path.is_some() {
+            self.notice = Some(Notice::new("当前是文件或目录历史；如需回退整个工作副本，请返回后按 L"));
+            return Ok(());
+        }
         let rev = match self.logpanel.as_ref().and_then(|p| p.selected_rev()) {
             Some(r) => r,
             None => {
@@ -3110,7 +3105,7 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some(format!("检查回到 r{} 的影响", rev));
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Msg(Err(background_error())), move || {
             let head = match svn.info() {
                 Ok(i) => i.revision,
                 Err(e) => {
@@ -3180,13 +3175,18 @@ impl App {
 
     /// `D`：两个版本之间的累计改动（`svn diff -r A:B`）。
     fn spawn_range_diff(&mut self, from: u64, to: u64) {
+        self.cancel_log_read();
+        self.log_generation = self.log_generation.wrapping_add(1);
         let svn = self.svn.clone();
         let tx = self.tx.clone();
+        let generation = self.log_generation;
+        let paths = self.log_paths();
+        self.log_read_pending = true;
         self.busy = Some(format!("对比 r{from} → r{to}"));
         self.busy_start = Some(Instant::now());
-        std::thread::spawn(move || {
-            let res = svn.rev_range_diff(from, to).map(|o| o.stdout);
-            let _ = tx.send(BgDone::RangeDiff(from, to, res));
+        spawn_background(tx.clone(), BgDone::RangeDiff(generation, from, to, Err(background_error())), move || {
+            let res = svn.rev_range_diff_paths(from, to, &paths).map(|o| o.stdout);
+            let _ = tx.send(BgDone::RangeDiff(generation, from, to, res));
         });
     }
 
@@ -3215,7 +3215,7 @@ impl App {
         let abs = node.abs.clone();
         self.busy = Some(format!("追溯 {name}"));
         self.busy_start = Some(Instant::now());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Blame(name.clone(), Err(background_error())), move || {
             let res = svn.blame(&abs);
             let _ = tx.send(BgDone::Blame(name, res));
         });
@@ -3227,7 +3227,7 @@ impl App {
         let tx = self.tx.clone();
         self.busy = Some("读取仓库信息".to_string());
         self.busy_start = Some(Instant::now());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Info(Err(background_error())), move || {
             let res = svn.info();
             let _ = tx.send(BgDone::Info(res));
         });
@@ -3307,15 +3307,15 @@ impl App {
 
     /// `Ctrl+K`：先确认再 cleanup。
     ///
-    /// 基础 cleanup 只是解锁，低危，本来可以直接跑；但两个删除开关
-    /// 会让同一个键变成不可撤销的删除，所以统一走确认框，
-    /// 由开关决定最终危险级。
+    /// 默认只解锁；删除和彻底恢复均需明确勾选，危险级随开关更新。
     fn confirm_cleanup(&mut self) {
         self.confirm = Some(
             ConfirmPanel::new(
                 "清理工作副本",
-                "svn cleanup：解锁工作副本、清除中断的操作，不改动你的文件。\n\
-                 下面两个开关会**永久删除**文件，默认关闭 —— 打开即为高危。",
+                "默认仅解锁，不撤销改动或冲突。\n\
+                 状态混乱/冲突时，勾选「彻底恢复并重新拉取」：\n\
+                 解锁 → 撤销全部本地改动和冲突 → 删除未纳管/忽略文件 → 更新到最新版本。\n\
+                 彻底恢复包含前两个删除选项，丢弃内容无法找回；请勿同时运行其他 SVN 客户端。",
                 vec![format!("工作副本：{}", self.root.display())],
                 Op::Cleanup,
                 ConfirmAction::Cleanup,
@@ -3328,6 +3328,12 @@ impl App {
                     Danger::Low,
                 ),
                 Toggle::with_danger("同时删除被忽略的文件", false, Danger::High, Danger::Low),
+                Toggle::with_danger(
+                    "彻底恢复并重新拉取（丢弃全部本地改动，含未纳管/忽略文件）",
+                    false,
+                    Danger::High,
+                    Danger::Low,
+                ),
             ]),
         );
         self.mode = Mode::Confirm;
@@ -3372,7 +3378,7 @@ impl App {
             .map(|i| i.rel.clone())
             .collect();
         self.busy = Some("检查远端更新".into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::OutdatedCheck(Err(background_error())), move || {
             let res = svn.outdated().map(|v| (v, local));
             let _ = tx.send(BgDone::OutdatedCheck(res));
         });
@@ -3397,14 +3403,18 @@ impl App {
         let svn = self.svn.clone();
         let tx = self.tx.clone();
         self.busy = Some("扫描冲突".into());
-        std::thread::spawn(move || {
+        spawn_background(tx.clone(), BgDone::Conflicts(Err(background_error())), move || {
             let res = svn.conflicts().map(|v| {
                 v.into_iter()
                     .map(|e| ConflictItem {
                         // 第 7 列的 `C`：树冲突。三路对比对它没意义，
                         // 面板据此换一套界面。
                         tree: e.tree_conflict,
-                        path: e.path.into_std_path_buf(),
+                        path: {
+                            let path = e.path.into_std_path_buf();
+                            // status 返回相对路径；--cwd 从其他目录启动时也要读取正确的三份文件。
+                            if path.is_absolute() { path } else { svn.root.join(path) }
+                        },
                     })
                     .collect::<Vec<_>>()
             });
@@ -3420,17 +3430,14 @@ impl App {
         let Some(path) = panel.selected().map(|it| it.path.clone()) else {
             return;
         };
-        let side = panel.side();
-
+        self.conflict_generation = self.conflict_generation.wrapping_add(1);
+        let generation = self.conflict_generation;
         let svn = self.svn.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let res = svn.conflict_versions(&path).map(|v| match side {
-                Side::Mine => v.mine,
-                Side::Theirs => v.theirs,
-                Side::Working => v.working,
-            });
-            let _ = tx.send(BgDone::ConflictContent(res));
+        let panic = BgDone::ConflictContent(generation, path.clone(), Err(background_error()));
+        spawn_background(tx.clone(), panic, move || {
+            let res = svn.conflict_versions(&path);
+            let _ = tx.send(BgDone::ConflictContent(generation, path, res));
         });
     }
 
@@ -3611,8 +3618,22 @@ impl App {
 
     /// 真正执行 cleanup。`--vacuum-pristines` 不开放给 TUI：
     /// 它只是省磁盘，风险收益不划算。
-    fn do_cleanup_confirmed(&mut self, remove_unversioned: bool, remove_ignored: bool) {
-        self.spawn_busy("svn cleanup", move |svn| {
+    fn do_cleanup_confirmed(
+        &mut self,
+        remove_unversioned: bool,
+        remove_ignored: bool,
+        recover: bool,
+    ) {
+        let title = if recover {
+            "清理并重新拉取"
+        } else {
+            "svn cleanup"
+        };
+        self.spawn_busy(title, move |svn| {
+            if recover {
+                svn.cleanup_and_update()?;
+                return Ok("已清理本地改动和冲突，并重新拉取到最新版本".into());
+            }
             svn.cleanup(remove_unversioned, remove_ignored, false)?;
             Ok(if remove_unversioned || remove_ignored {
                 "已清理工作副本，并删除了未纳管/被忽略的文件".to_string()
@@ -3644,6 +3665,9 @@ impl App {
         // 连按两下 Ctrl+S 会起两个 svn commit，第二次必然失败
         // （文件已提交），报错还会吓一跳。busy 就是天然的互斥锁。
         if self.busy.is_some() {
+            if let Some(panel) = self.commit.as_mut() {
+                panel.set_hint("后台任务进行中，尚未提交；请等待任务结束后再次提交");
+            }
             return Ok(());
         }
 
@@ -3730,10 +3754,11 @@ impl App {
             }
 
             let out = svn.commit(&msg, &paths)?;
-            let tail = out
+            let committed = out
                 .stdout
                 .lines()
-                .find(|l| l.contains("Committed"))
+                .find(|l| l.trim_start().starts_with("Committed revision "));
+            let tail = committed
                 .unwrap_or("完成")
                 .trim()
                 .to_string();
@@ -3752,12 +3777,19 @@ impl App {
                 .count();
 
             if actual == 0 {
-                return Ok(format!(
-                    "⚠️ 勾选 {n} 项，但 svn 实际提交了 0 项（{tail}）。\n\
-                     缺失文件（!）需先 svn rm；未版本化的新文件需先 svn add。"
-                ));
+                // 有新版本回执时不能提示重试，避免把已完成的提交当成未提交。
+                if committed.is_some() {
+                    return Ok(commit_history::record_success(&svn.root, &msg, format!("提交完成 — {tail}")));
+                }
+                return Err(crate::domain::Error::Explained {
+                    summary: "没有提交任何改动（草稿已保留）".into(),
+                    detail: format!(
+                        "勾选 {n} 项，但 svn 实际提交了 0 项。请刷新状态，核对改动是否已被外部恢复；\n\
+                         未版本化的新文件需先 svn add，再重新选择改动提交。"
+                    ),
+                });
             }
-            Ok(format!("已提交 {actual} 项 — {tail}"))
+            Ok(commit_history::record_success(&svn.root, &msg, format!("已提交 {actual} 项 — {tail}")))
         });
     }
 
@@ -3766,70 +3798,77 @@ impl App {
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
         f.render_widget(ratatui::widgets::Block::default().style(theme::Theme::base()), area);
         self.sync_notice();
+        self.mouse.begin(self.key_context(), area);
         // 矮到一定程度时任何布局都会把某一块压成 0 行，画出半个界面
         // 比明说"窗口太小"更让人困惑（表现为"按了没反应"）。
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             render_too_small(f, area);
             return;
         }
-        let (_, keys) = self.footer_hint();
-        // 底栏固定一行内容：按键放不下就收进 ? 面板，不再靠增高底栏
-        // 吃掉主体 —— 主体才是这个界面存在的理由。
-        let (footer_row, footer_truncated) = fit_hints(keys, area.width.saturating_sub(4) as usize);
-        let footer_height = 3;
+        // 正常窗口让操作提示归属各面板；极矮窗口保留原紧凑键盘退路。
+        let normal = area.height >= 12;
+        let footer_height = if normal { 0 } else { 3 };
+        let status_height = u16::from(normal);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
                 Constraint::Min(3),
                 Constraint::Length(footer_height),
+                Constraint::Length(status_height),
             ])
             .split(area);
-
         self.render_top(f, chunks[0]);
+        if status_height > 0 {
+            self.render_status(f, chunks[3]);
+        }
         self.render_body(f, chunks[1]);
-        self.render_bottom(f, chunks[2], vec![footer_row], footer_truncated);
-
-        // 搜索输入条：浮在底部上方
-        if let Some(target) = self.searching {
-            let y = chunks[2].y.saturating_sub(2);
-            let rect = Rect::new(area.x + 2, y, area.width.saturating_sub(4), 1);
-            let label = match target {
-                SearchFor::Tree => "搜索文件",
-                SearchFor::Log => "搜索提交",
-            };
-            theme::clear(f, rect);
-            f.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(format!(" {}：", label), theme::Theme::props()),
-                    Span::raw(self.query.clone()),
-                    Span::styled("█", theme::Theme::title()),
-                    Span::styled("   Enter 确认 / Esc 取消", theme::Theme::dim()),
-                ])),
-                rect,
-            );
+        if footer_height > 0 {
+            let (_, keys) = self.footer_hint();
+            let keys = self.bound_hint(keys);
+            let (row, truncated) = fit_hints(&keys, area.width.saturating_sub(4) as usize);
+            self.render_bottom(f, chunks[2], vec![row], truncated);
+        }
+        let top_overlay = self.show_help || (self.show_notice && self.notice_panel.is_some());
+        if self.mode != Mode::Browse && !top_overlay {
+            // 最上层弹框统一处理背景，避免帮助/通知让底板重复变暗。
+            theme::modal_mask(f, area);
         }
 
-        if let Some(panel) = self.commit.as_mut() {
-            panel.render(f, theme::centered(area, 80, 85, 30, 8));
+        if let (Mode::Commit, Some(panel)) = (self.mode, self.commit.as_mut()) {
+            panel.render_with_bindings(f, area, &self.keymap);
+            self.mouse.dialog = Some(panel.mouse_layout().panel);
         }
-        if let Some(panel) = self.diff.as_mut() {
+        if let (Mode::Diff, Some(panel)) = (self.mode, self.diff.as_mut()) {
             if panel.kind() != PreviewKind::Image
-                || (!self.show_help && !self.show_notice && self.notice.is_none()) {
-                panel.render(f, theme::centered(area, 92, 92, 30, 8));
+                || (!self.show_help && !self.show_notice && self.notice.is_none())
+            {
+                let rect = super::dialog::Size::Browser.area(area);
+                panel.render_with_bindings(f, rect, &self.keymap, super::keymap::Context::Diff);
+                self.mouse.dialog = Some(rect);
             }
         }
-        if let Some(panel) = self.logpanel.as_mut() {
-            panel.render(f, theme::centered(area, 92, 88, 30, 8));
+        if let (Mode::Log, Some(panel)) = (self.mode, self.logpanel.as_mut()) {
+            let rect = super::dialog::Size::Browser.area(area);
+            let editing = (self.searching == Some(SearchFor::Log)).then_some(self.query.as_str());
+            panel.render_with_search(f, rect, &self.keymap, editing, self.log_read_pending);
+            self.mouse.dialog = Some(rect);
         }
-        if let Some(panel) = self.projects.as_mut() {
-            panel.render(f, theme::centered(area, 84, 76, 40, 10));
+        if let (Mode::Projects, Some(panel)) = (self.mode, self.projects.as_mut()) {
+            let rect = super::dialog::Size::Browser.area(area);
+            panel.render_with_bindings(f, rect, &self.keymap);
+            self.mouse.dialog = Some(rect);
         }
 
         // 日志：加载中 / 失败 / 正常，三种状态都要有明确画面
         if self.mode == Mode::Log && self.logpanel.is_none() {
-            let rect = theme::centered(area, 60, 40, 30, 8);
-            theme::clear(f, rect);
+            let rect = if self.log_error.is_some() {
+                super::dialog::Size::Compact { width: 80, height: 12 }.area(area)
+            } else {
+                loading::Loading::popup_area(area)
+            };
+            self.mouse.dialog = Some(rect);
+            theme::clear_popup(f, rect);
 
             // 失败优先于"加载中"：错误已经有了，别再转圈
             if let Some((summary, detail)) = &self.log_error {
@@ -3848,63 +3887,78 @@ impl App {
                 }
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    " R 重试    Esc 返回",
+                    format!(" R 重试    {} 时间范围    Esc 返回", self.keymap.label_in("history.dates", super::keymap::Context::Log)),
                     theme::Theme::title(),
                 )));
                 f.render_widget(
                     Paragraph::new(lines).block(
-                        theme::block()
-                            .borders(Borders::ALL)
-                            .title(" 读取提交历史失败 ")
-                            .border_style(theme::Theme::danger()),
+                        super::dialog::Dialog::new("读取提交历史失败")
+                            .context(self.log_scope_label())
+                            .accent(theme::Theme::danger())
+                            .block(rect),
                     ),
                     rect,
                 );
             } else {
                 // 与顶栏共用同一份帧计算：别处转起来了，这里必然同步转。
+                let scope = self.log_scope_label();
+                let detail = format!("正在向服务器取提交记录 · {} · {} 时间范围", self.log_period.label(), self.keymap.label_in("history.dates", super::keymap::Context::Log));
                 loading::Loading::new("读取提交历史", self.busy_ms())
-                    .detail(Some("正在向服务器取提交记录"))
+                    .context(&scope)
+                    .detail(Some(&detail))
                     .render(f, rect);
             }
         }
 
-        if let Some(panel) = self.confirm.as_mut() {
+        if let (Mode::Confirm, Some(panel)) = (self.mode, self.confirm.as_mut()) {
             panel.render(f, area);
+            self.mouse.dialog = panel.mouse_area();
         }
         // 冲突面板自己按 area 算居中，不套 centered_rect
-        if let Some(panel) = self.conflict.as_mut() {
+        if let (Mode::Conflict, Some(panel)) = (self.mode, self.conflict.as_mut()) {
             let root = self.root.clone();
             panel.render(f, area, &root);
+            self.mouse.dialog = panel.mouse_area();
         }
         if self.mode == Mode::Conflict && self.conflict.is_none() {
-            let rect = theme::centered(area, 60, 25, 30, 8);
-            theme::clear(f, rect);
+            let rect = loading::Loading::popup_area(area);
+            self.mouse.dialog = Some(rect);
+            theme::clear_popup(f, rect);
             loading::Loading::new("扫描冲突", self.busy_ms())
                 .detail(Some("正在检查工作副本的冲突标记"))
                 .render(f, rect);
         }
 
-        if let Some(panel) = self.checkout.as_ref() {
+        if let (Mode::Checkout, Some(panel)) = (self.mode, self.checkout.as_ref()) {
             // 16 行是硬下限：外框 2 + 4 个字段 ×3 + 凭证 1 + 提示 1。
             // 终端太矮时按百分比算出的高度会把字段压没（内容区归零，
             // 表现为"输入了却看不见"，极容易误判成键盘坏了）。
-            panel.render(f, centered_rect_min(70, 55, 16, area));
+            let rect = super::dialog::Size::Form { min_height: 16 }.area(area);
+            panel.render_with_bindings(f, rect, &self.keymap);
+            self.mouse.dialog = Some(rect);
         }
 
         if self.mode == Mode::Workflow {
             if let Some(panel) = self.workflow.as_ref() {
-                panel.render(f, centered_rect_min(90, 75, 18, area));
+                let rect = super::dialog::Size::Form { min_height: 18 }.area(area);
+                panel.render_with_bindings(f, rect, &self.keymap);
+                self.mouse.dialog = Some(rect);
             }
         }
 
         // 仓库浏览：整屏浮层（要显示层级和详情，弹出框尺寸不够）
         if self.mode == Mode::Repo {
             match self.repo.as_mut() {
-                Some(p) => p.render(f, theme::centered(area, 92, 90, 30, 8)),
+                Some(p) => {
+                    let rect = super::dialog::Size::Browser.area(area);
+                    p.render_with_bindings(f, rect, &self.keymap);
+                    self.mouse.dialog = Some(rect);
+                }
                 None => {
                     // panel 还没建好（理论上不会），至少别黑屏
-                    let rect = theme::centered(area, 60, 25, 30, 8);
-                    theme::clear(f, rect);
+                    let rect = loading::Loading::popup_area(area);
+                    self.mouse.dialog = Some(rect);
+                    theme::clear_popup(f, rect);
                     loading::Loading::new("连接仓库", self.busy_ms())
                         .detail(Some("正在读取远端目录"))
                         .render(f, rect);
@@ -3914,39 +3968,54 @@ impl App {
 
         if self.mode == Mode::CommitHistory {
             if let Some(panel) = self.commit_history.as_mut() {
-                panel.render(f, theme::centered(area, 92, 88, 30, 10));
+                let rect = super::dialog::Size::Browser.area(area);
+                panel.render_with_bindings(f, rect, &self.keymap);
+                self.mouse.dialog = Some(rect);
+            }
+        }
+        if self.mode == Mode::Log {
+            if let Some(panel) = self.log_dates.as_mut() {
+                if !self.show_help && !self.show_notice { theme::modal_mask(f, area); }
+                self.mouse.dialog = Some(panel.render(f, area));
             }
         }
         if self.show_help {
-            let mut help_area = theme::centered(area, 86, 84, 30, 8);
-            // 宽窗口中键位可同排显示，限制弹层高度；各分类共用尺寸，切换时不跳动。
-            if help_area.width >= 92 && help_area.height > 18 {
-                help_area.y += (help_area.height - 18) / 2;
-                help_area.height = 18;
-            }
+            theme::modal_mask(f, area);
+            let help_area = HelpPanel::popup_area(area);
             self.help_panel.render(f, help_area);
+            self.mouse.dialog = Some(help_area);
         }
         if self.show_notice {
             if let Some(panel) = self.notice_panel.as_mut() {
-                panel.render(f, area);
+                theme::modal_mask(f, area);
+                panel.render_with_bindings(f, area, &self.keymap);
+                self.mouse.dialog = panel.mouse_area();
             }
         } else if !self.show_help {
+            let context = self.key_context();
+            let toast_area = if self.mode == Mode::Commit {
+                super::panels::commit::toast_area(area)
+            } else {
+                super::panels::notice::toast_area(area, self.mouse.dialog)
+            };
             if let Some(panel) = self.notice_panel.as_mut() {
-                let key = if self.mode == Mode::Workflow { "Shift+F4" } else { "F4" };
-                panel.render_toast(f, area, key);
+                let key = self.keymap.label_in("global.notice", context);
+                if let Some(toast_area) = toast_area {
+                    panel.render_toast(f, toast_area, &key);
+                }
             }
         }
+        self.render_key_sequence(f, area);
+        self.render_mouse_overlay(f);
     }
 
-    /// 顶栏：一行三段，各自截断。
-    ///
-    /// 之前是两行、用 `Paragraph` 直接拼 `Span`：既不 wrap 也不 truncate，
-    /// 窄窗口下右侧内容被 buffer 静默裁掉 —— 而最右边放的正是仓库标题
-    /// （分支@版本号），最重要的上下文最先消失。
-    ///
-    /// 现在按重要性分配宽度：左段（仓库标识）永不压缩，中段（状态计数）
-    /// 先让位，右段（任务/刷新态）其次。
+    /// 项目与工具固定在顶栏两端；剩余区域按仓库标识、任务态、计数的优先级压缩。
     fn render_top(&mut self, f: &mut Frame, area: Rect) {
+        f.render_widget(
+            ratatui::widgets::Block::default().style(theme::Theme::panel()),
+            area,
+        );
+        let area = self.render_workbench_tools(f, area);
         let title = Span::styled(
             format!(" {} ", tail_of(&self.title, 40)),
             theme::Theme::title(),
@@ -4071,25 +4140,39 @@ impl App {
     }
 
     fn render_body(&mut self, f: &mut Frame, area: Rect) {
-        let (tree_area, preview_area) = body_regions(area);
-        self.preview_visible = preview_area.is_some();
+        // 分栏间隙与面板同底色，避免露出深色画布形成贯穿工作台的黑条。
+        f.render_widget(ratatui::widgets::Block::default().style(theme::Theme::panel()), area);
+        let workbench = shell::Workbench::new(area);
+        let (tree_area, preview_area) = (workbench.tree, workbench.preview);
+        self.compact_preview = workbench.compact;
         // 缩窗隐藏预览或刷新后没有选中项时，不能把焦点留在不可操作的面板。
-        if !self.preview_visible || self.preview.is_none() {
+        if preview_area.is_none() || self.preview.is_none() {
             self.preview_focused = false;
         }
-        self.tree.render(f, tree_area, !self.preview_focused);
+        self.preview_visible =
+            preview_area.is_some() && (!workbench.compact || self.preview_focused);
+        if !workbench.compact || !self.preview_focused {
+            let editing = (self.searching == Some(SearchFor::Tree)).then_some(self.query.as_str());
+            self.tree.render_with_search(f, tree_area, !self.preview_focused, &self.keymap, editing);
+            self.main_hit(tree_area, mouse::Target::Tree);
+        }
+        if !self.preview_visible {
+            self.drag = None;
+            return;
+        }
         let Some(preview_area) = preview_area else {
             if matches!(self.drag, Some(DragBar::Preview(_))) {
                 self.drag = None;
             }
             return;
         };
+        self.main_hit(preview_area, mouse::Target::Preview);
 
         match self.preview.as_mut() {
             Some(p) if p.kind() != PreviewKind::Image
                 || (self.mode == Mode::Browse && !self.show_help && !self.show_notice
                     && self.notice.is_none() && self.searching.is_none()) => {
-                p.render_pane(f, preview_area, self.preview_focused)
+                p.render_pane_with_bindings(f, preview_area, self.preview_focused, &self.keymap)
             }
             _ => {
                 let block = theme::block()
@@ -4106,6 +4189,14 @@ impl App {
                 );
             }
         }
+        if workbench.compact {
+            // 单栏阅读时提供局部返回按钮，移除全局导航后鼠标仍可返回文件树。
+            let label = " 返回文件 ";
+            let width = theme::display_width(label).min(preview_area.width.saturating_sub(2) as usize) as u16;
+            let back = Rect::new(preview_area.right() - 1 - width, preview_area.y, width, 1);
+            f.render_widget(Paragraph::new(label).style(theme::Theme::keycap()), back);
+            self.main_hit(back, mouse::Target::FocusTree);
+        }
     }
 
     /// 按选中项给出操作提示；底栏在渲染时按宽度换行。
@@ -4117,29 +4208,29 @@ impl App {
             if self.preview.as_ref().is_some_and(|p| p.kind() == PreviewKind::Image) {
                 return "图片 · 自动适应窗口   Enter 全屏   o 系统打开   Tab 切焦点   Esc 返回   ? 帮助   q 退出";
             }
-            return "预览 · ↑↓/j/k 滚动   PgUp/PgDn 翻页   ←→ 左右   Home/End 首尾   0 最左   Tab 切焦点   Esc 返回   ? 帮助   q 退出";
+            return "预览 · v 全文/改动   / 搜索   n/N 匹配   [/] 改动块   ↑↓ 滚动   Tab 切焦点   Esc 返回   ? 帮助   q 退出";
         }
         if self.busy.is_some() {
             return "后台任务中   ↑↓ 选择   Space 勾选   q 退出   其他操作请稍候";
         }
         match self.tree.selected() {
             Some(n) if n.sign == '?' => {
-                "a 添加当前   F3 本人历史   A 批量添加   Enter 打开   R 刷新   ? 帮助   q 退出"
+                "a 添加当前   F3 提交信息历史   A 批量添加   Enter 打开   R 刷新   ? 帮助   q 退出"
             }
             Some(n) if n.is_dir => {
-                "Space 批选目录改动   F3 本人历史   Enter 展开/折叠   Ctrl+A 全选   T 切换视图   a 添加新增   ? 帮助   q 退出"
+                "Space 批选目录改动   F3 提交信息历史   Enter 展开/折叠   Ctrl+A 全选   T 切换视图   a 添加新增   ? 帮助   q 退出"
             }
             Some(n) if matches!(n.sign, 'C' | 'T') => {
-                "冲突 · X 处理冲突   F3 本人历史   Space 勾选   Enter 查看   R 刷新   ? 帮助   q 退出"
+                "冲突 · X 处理冲突   F3 提交信息历史   Space 勾选   Enter 查看   R 刷新   ? 帮助   q 退出"
             }
             Some(n) if crate::tui::panels::tree::is_committable_sign(n.sign) => {
-                "Space 勾选   C 提交   F3 本人历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
+                "Space 勾选   C 提交   F3 提交信息历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
             }
-            Some(_) => "Enter 查看   F3 本人历史   E 编辑   T 变更视图   R 刷新   / 搜索   ? 帮助   q 退出",
+            Some(_) => "Enter 查看   F3 提交信息历史   E 编辑   T 变更视图   R 刷新   / 搜索   ? 帮助   q 退出",
             None if self.tree.filter().is_some() => {
-                "F3 本人历史   无匹配项 · / 修改过滤词   Esc 清空过滤   R 刷新   ? 帮助   q 退出"
+                "F3 提交信息历史   无匹配项 · / 修改过滤词   Esc 清空过滤   R 刷新   ? 帮助   q 退出"
             }
-            None => "F3 本人历史   暂无变更 · T 全部文件   R 刷新   V 浏览仓库   ? 帮助   q 退出",
+            None => "F3 提交信息历史   暂无变更 · T 全部文件   R 刷新   V 浏览仓库   ? 帮助   q 退出",
         }
     }
 
@@ -4160,10 +4251,9 @@ impl App {
             ),
             Mode::Commit => (
                 " 提交 ",
-                "Ctrl+S/F2 提交   F3 本人历史   Ctrl+G 生成   Esc 返回   F1 帮助",
+                "Ctrl+S/F2 提交   F3 提交信息历史   Ctrl+G 生成   Esc 返回   F1 帮助",
             ),
-            Mode::CommitHistory if !self.commit_history_from_commit => (" 本人提交说明 ", "F2 修改作者   ↑↓ 选择   N 更早   Esc 返回   F1 帮助"),
-            Mode::CommitHistory => (" 本人提交说明 ", "Enter 查询/插入   F2 修改作者   N 更早   Esc 返回   F1 帮助"),
+            Mode::CommitHistory => (" 提交信息历史 ", "Enter 复制全文   ↑↓ 选择   R 刷新   Esc 返回"),
             Mode::Diff => {
                 if self.diff.as_ref().is_some_and(|p| p.kind() == PreviewKind::Image) {
                     return (" 图片 ", "自动适应窗口   o 系统打开   Esc 返回文件树");
@@ -4172,7 +4262,7 @@ impl App {
                     Some(PreviewKind::File) => " 内容 ",
                     _ => " 改动 ",
                 };
-                (what, "↑↓ 滚动   H/L 左右   < > 翻页   0 回最左   Esc 返回")
+                (what, "v 全文/改动（本地）   / 搜索   n/N 匹配   [/] 改动块   ↑↓ 滚动   ←→ 左右   Esc 返回")
             }
             Mode::Log => (" 历史 ", "↑↓ 选版本   r 回退到此版本   R 刷新   / 搜索   Esc 返回"),
             // 必须和确认面板内部的 Y/N 一致。
@@ -4248,7 +4338,7 @@ impl App {
 fn body_regions(area: Rect) -> (Rect, Option<Rect>) {
     // 左右分栏：文件树固定 40 列（再宽也只是让路径少截几个字），
     // 剩下的全给预览 —— 预览才是越宽越有用的那一块。
-    if area.width >= 88 && area.height >= 8 {
+    if area.width >= 80 && area.height >= 8 {
         let left = (area.width * 45 / 100).clamp(28, 40);
         let regions = Layout::default()
             .direction(Direction::Horizontal)
@@ -4321,7 +4411,7 @@ fn fit_hints(keys: &str, width: usize) -> (String, bool) {
     // 尾部的逃生键预留出来，先不参与填充。
     let mut tail: Vec<&str> = Vec::new();
     while let Some(last) = groups.last() {
-        if matches!(last.trim(), "? 帮助" | "F1 帮助" | "q 退出" | "Esc 返回") {
+        if [" 帮助", " 退出", " 返回"].iter().any(|suffix| last.trim().ends_with(suffix)) {
             tail.insert(0, groups.pop().unwrap());
         } else {
             break;
@@ -4602,13 +4692,7 @@ fn copy_to_clipboard(text: &str) -> crate::domain::Result<()> {
     })
 }
 
-/// 同 `theme::centered`，但带一个最小高度。
-///
-/// checkout 面板的字段是固定 3 行一块（Border 上下各 1 + 内容 1），
-/// 按百分比算出来的高度在矮终端上会压掉整块 —— 所以这里给下限。
-fn centered_rect_min(percent_x: u16, percent_y: u16, min_h: u16, r: Rect) -> Rect {
-    theme::centered(r, percent_x, percent_y, 30, min_h)
-}
+
 
 #[cfg(test)]
 mod path_tests {
@@ -4716,10 +4800,10 @@ mod layout_tests {
         assert_eq!(tree.y, preview.y);
         assert_eq!(tree.right(), preview.x);
         assert!(tree.width >= 40);
-        let (tree, preview) = body_regions(Rect::new(5, 3, 80, 16));
+        let (tree, preview) = body_regions(Rect::new(5, 3, 79, 16));
         let preview = preview.unwrap();
-        assert_eq!(tree.width, 80);
-        assert_eq!(preview.width, 80);
+        assert_eq!(tree.width, 79);
+        assert_eq!(preview.width, 79);
         assert_eq!(tree.bottom(), preview.y);
         for area in [Rect::new(0, 0, 140, 5), Rect::new(0, 0, 30, 20)] {
             assert_eq!(body_regions(area), (area, None));
@@ -4817,162 +4901,128 @@ mod refresh_tests {
     use std::process::Command;
 
     #[test]
-    #[ignore = "需要 svn + svnadmin；验证关闭重开、未填写作者时的迟到结果隔离"]
-    fn personal_history_reopen_before_author_input_rejects_previous_request() {
+    #[ignore = "需要 svn + svnadmin；后台 panic 保留草稿并允许再次扫描"]
+    fn panicked_commit_worker_releases_busy_without_losing_draft() {
         let (_tmp, mut app) = temporary_app();
-        app.commit_history_gen = 5;
-        app.open_commit_history();
-        let opened = app.commit_history_gen;
-        for generation in [5, opened] {
-            if generation == opened {
-                app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-                    .unwrap();
-                app.open_commit_history();
-            }
-            app.tx
-                .send(BgDone::CommitHistory(
-                    generation,
-                    false,
-                    Err(crate::domain::Error::Parse("STALE_QUERY_ERROR".into())),
-                ))
-                .unwrap();
+        std::fs::write(app.root.join("a.txt"), "changed\n").unwrap();
+        app.reload_sync().unwrap();
+        app.tree.set_checked("a.txt", true);
+        app.commit_drafts.insert(app.svn.root.clone(), "待重试草稿".into());
+        app.commit_paths = vec![app.root.join("a.txt")];
+        app.commit_inflight = true;
+        app.spawn_busy("测试提交", |_| panic!("injected worker panic"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
             app.tick();
-            let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
-            let frame = terminal
-                .draw(|frame| app.render(frame, frame.area()))
-                .unwrap();
-            let text: String = frame
-                .buffer
-                .content
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(
-                !text.contains("STALE_QUERY_ERROR"),
-                "旧会话结果不能改写重新打开的输入界面"
-            );
-            assert!(app.commit_history.as_ref().unwrap().editing_author());
+            std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(!app.is_busy(), "后台 panic 不能让 busy 永久保留");
+        assert!(!app.commit_inflight);
+        assert_eq!(app.commit_drafts.get(&app.svn.root).map(String::as_str), Some("待重试草稿"));
+        assert!(app.tree.is_checked("a.txt"));
+        assert_eq!(app.notice.as_ref().unwrap().level, NoticeLevel::Error);
+        app.spawn_status(false);
+        assert!(app.is_busy(), "异常后仍能发起下一次扫描");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        assert!(!app.scan_failed);
     }
 
     #[test]
-    #[ignore = "需要 svn + svnadmin；验证本人说明查询、取消和插入草稿，不执行提交"]
-    fn personal_commit_history_reads_only_self_and_preserves_manual_draft() {
+    #[ignore = "需要 svn + svnadmin；独立详情失败与检出进度不能释放检出 busy"]
+    fn readonly_worker_panic_and_checkout_progress_do_not_release_busy() {
         let (_tmp, mut app) = temporary_app();
-        std::fs::write(app.root.join("a.txt"), "self change\n").unwrap();
-        run(
-            "svn",
-            &[
-                "commit",
-                "--non-interactive",
-                "--username",
-                "alice",
-                "-m",
-                "SELF_MESSAGE\n自己以前写的说明",
-            ],
-            &app.root,
+        app.busy = Some("检出".into());
+        spawn_background(
+            app.tx.clone(),
+            BgDone::LogDetail(app.log_generation, 7, Err(background_error())),
+            || panic!("injected readonly panic"),
         );
-        std::fs::write(app.root.join("a.txt"), "other change\n").unwrap();
-        run(
-            "svn",
-            &[
-                "commit",
-                "--non-interactive",
-                "--username",
-                "bob",
-                "-m",
-                "OTHER_MESSAGE mentions alice",
-            ],
-            &app.root,
-        );
-        app.mode = Mode::Commit;
-        app.commit = Some(CommitPanel::new(
-            vec!["a.txt".into()],
-            Some("原草稿\n".into()),
-            vec![],
-        ));
-        let original = app.commit.as_ref().unwrap().message();
-        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::CommitHistory);
-        app.handle_paste("alice".into());
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        wait_until(&mut app, |a| {
-            a.commit_history
-                .as_ref()
-                .is_some_and(|panel| !panel.is_loading())
-        });
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
-        let frame = terminal
-            .draw(|frame| app.render(frame, frame.area()))
-            .unwrap();
-        let text: String = frame
-            .buffer
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(text.contains("SELF_MESSAGE"));
-        assert!(!text.contains("OTHER_MESSAGE"));
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::Commit);
-        assert_eq!(app.commit.as_ref().unwrap().message(), original);
-        let previous_generation = app.commit_history_gen;
-        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE))
-            .unwrap();
-        // 取消后重开会产生新请求；旧结果即使迟到，也不能替换本次记录。
-        app.tx
-            .send(BgDone::CommitHistory(
-                previous_generation,
-                false,
-                Ok(crate::svn::client::AuthorLogPage {
-                    entries: vec![],
-                    next_before: None,
-                    scanned: 0,
-                }),
-            ))
-            .unwrap();
-        wait_until(&mut app, |a| {
-            a.commit_history
-                .as_ref()
-                .is_some_and(|panel| !panel.is_loading())
-        });
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::Commit);
-        let message = app.commit.as_ref().unwrap().message();
-        assert!(message.contains("原草稿"));
-        assert!(message.contains("SELF_MESSAGE"));
-        assert!(!message.contains("OTHER_MESSAGE"));
-        assert!(!app.commit_inflight, "插入历史说明不能执行提交");
-        assert!(!app.should_quit());
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        let draft = app.commit_drafts.get(&app.svn.root).cloned();
-        app.handle_key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE))
-            .unwrap();
-        assert!(!app.commit_history_from_commit);
-        wait_until(&mut app, |a| {
-            a.commit_history
-                .as_ref()
-                .is_some_and(|panel| !panel.is_loading())
-        });
-        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(
-            app.mode,
-            Mode::CommitHistory,
-            "主面板入口只读，不能插入或提交"
-        );
-        assert_eq!(app.commit_drafts.get(&app.svn.root).cloned(), draft);
-        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
-            .unwrap();
-        assert_eq!(app.mode, Mode::Browse);
-        assert!(!app.should_quit());
+        let failure = app.rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        app.tx.send(BgDone::CheckoutProgress(3, "a.txt".into())).unwrap();
+        app.tx.send(failure).unwrap();
+        app.tick();
+        assert_eq!(app.busy.as_deref(), Some("检出"));
+        assert_eq!(app.busy_prog.as_ref().map(|p| p.0), Some(3));
+        app.tx.send(BgDone::Checkout(Err(background_error()))).unwrap();
+        app.tick();
+        assert!(!app.is_busy());
+        assert_eq!(app.mode, Mode::Checkout);
+        assert!(app.checkout.is_some(), "检出异常后应恢复输入面板");
     }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；零项提交不能清除待用草稿"]
+    fn zero_item_commit_preserves_draft_for_retry() {
+        let (_tmp, mut app) = temporary_app();
+        // 模拟打开提交面板后，选中改动已被外部恢复：提交目标仍在，但没有新版本。
+        let target = app.root.join("a.txt");
+        app.do_commit_confirmed("零项提交草稿".into(), vec![target]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        assert_eq!(app.svn.log_rev("HEAD", false).unwrap()[0].revision, 1, "零项提交不能产生新版本");
+        assert_eq!(app.commit_drafts.get(&app.svn.root).map(String::as_str), Some("零项提交草稿"));
+        assert!(!app.commit_inflight);
+        assert_eq!(app.commit_paths, vec![app.root.join("a.txt")]);
+        assert_eq!(app.notice.as_ref().unwrap().level, NoticeLevel::Error);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；真正提交后清除草稿与勾选"]
+    fn successful_commit_clears_draft_and_selection() {
+        let (_tmp, mut app) = temporary_app();
+        let target = app.root.join("a.txt");
+        std::fs::write(&target, "changed\n").unwrap();
+        app.reload_sync().unwrap();
+        app.tree.set_checked("a.txt", true);
+        app.do_commit_confirmed("正常提交草稿".into(), vec![target]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.is_busy() && Instant::now() < deadline {
+            app.tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.is_busy());
+        assert_eq!(app.svn.log_rev("HEAD", false).unwrap()[0].revision, 2);
+        assert!(!app.commit_inflight);
+        assert!(!app.commit_drafts.contains_key(&app.svn.root));
+        assert!(app.commit_paths.is_empty());
+        assert!(!app.tree.is_checked("a.txt"));
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；验证生成中提交有反馈，退出保留草稿"]
+    fn commit_generation_busy_submit_explains_wait_and_preserves_draft() {
+        let (_tmp, mut app) = temporary_app();
+        app.commit = Some(CommitPanel::new(
+            vec!["a.txt".into()], Some("人工草稿".into()), vec![Change::new("a.txt", 'M')],
+        ));
+        app.commit_paths = vec![app.root.join("a.txt")];
+        app.mode = Mode::Commit;
+        app.busy = Some("生成提交信息".into());
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)).unwrap();
+        assert!(!app.commit_inflight);
+        let mut terminal = ratatui::Terminal::new(
+            ratatui::backend::TestBackend::new(140, 40),
+        ).unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(text.contains("尚未提交"));
+        assert_eq!(app.commit.as_ref().unwrap().message(), "人工草稿");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.commit_drafts.get(&app.svn.root).map(String::as_str), Some("人工草稿"));
+        assert!(app.notice.as_ref().unwrap().text.contains("生成仍在后台进行"));
+    }
+
+
 
     #[test]
     fn keyboard_narrow_footer_keeps_return_and_help() {
@@ -5046,16 +5096,20 @@ mod refresh_tests {
 
     #[test]
     #[ignore = "需要 svn + svnadmin；验证帮助消费按键、粘贴及鼠标"]
-    fn keyboard_help_is_modal_and_q_only_closes_help() {
+    fn keyboard_help_search_is_modal_and_q_stays_in_query() {
         let (_tmp, mut app) = temporary_app();
         app.mode = Mode::Commit;
         app.commit = Some(CommitPanel::new(vec![], Some("草稿".into()), vec![]));
-        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE))
-            .unwrap();
+        press_shortcut(&mut app, '?');
         assert!(app.show_help);
         for code in [
-            KeyCode::Char('C'), KeyCode::Enter, KeyCode::F(4), KeyCode::Tab,
-            KeyCode::Right, KeyCode::Left, KeyCode::Char('5'), KeyCode::PageDown,
+            KeyCode::Char('C'),
+            KeyCode::F(4),
+            KeyCode::Tab,
+            KeyCode::Right,
+            KeyCode::Left,
+            KeyCode::Char('5'),
+            KeyCode::PageDown,
         ] {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
                 .unwrap();
@@ -5070,6 +5124,34 @@ mod refresh_tests {
         });
         assert_eq!(app.commit.as_ref().unwrap().message(), "草稿");
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.show_help, "搜索中的 q 属于查询，不能关闭帮助或退出背景");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text: String = frame
+            .buffer
+            .content
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(text.contains("不可穿透q"), "粘贴与 q 都应进入帮助查询");
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let cleared: String = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            !cleared.contains("不可穿透"),
+            "Ctrl+U 必须清空帮助搜索而非翻页"
+        );
+        assert_eq!(app.commit.as_ref().unwrap().message(), "草稿");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
         assert!(!app.show_help);
         assert!(!app.should_quit());
@@ -5127,8 +5209,7 @@ mod refresh_tests {
         }
         assert_eq!(app.query, "?q");
         assert!(!app.show_help);
-        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE))
-            .unwrap();
+        press_shortcut(&mut app, '?');
         assert!(app.show_help);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
             .unwrap();
@@ -5278,27 +5359,221 @@ mod refresh_tests {
         assert!(app.items.is_empty());
 
         // 走真实按键分发和后台扫描，防止文档有快捷键、实际分支却未绑定。
-        for key in [KeyCode::Char('R'), KeyCode::F(5)] {
-            std::fs::write(&file, "changed externally\n").unwrap();
-            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE)).unwrap();
-            assert!(app.is_busy(), "{key:?} 必须启动状态扫描");
-            wait_for_scan(&mut app);
-            assert_eq!(app.items.len(), 1, "{key:?} 必须显示外部改动");
-            assert_eq!(app.items[0].rel, "a.txt");
-            assert_eq!(app.items[0].sign, 'M');
-            assert_eq!(app.mode, Mode::Browse, "刷新不能触发还原面板");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed externally\n");
-            app.tree.set_checked("a.txt", true);
+        let key = "R";
+        std::fs::write(&file, "changed externally\n").unwrap();
+        press_shortcut(&mut app, 'r');
+        assert!(app.is_busy(), "{key:?} 必须启动状态扫描");
+        wait_for_scan(&mut app);
+        assert_eq!(app.items.len(), 1, "{key:?} 必须显示外部改动");
+        assert_eq!(app.items[0].rel, "a.txt");
+        assert_eq!(app.items[0].sign, 'M');
+        assert_eq!(app.mode, Mode::Browse, "刷新不能触发还原面板");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed externally\n");
+        app.tree.set_checked("a.txt", true);
 
-            std::fs::write(&file, "original\n").unwrap();
-            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE)).unwrap();
-            wait_for_scan(&mut app);
-            assert!(app.items.is_empty(), "恢复原内容后必须清除 M 状态");
-            assert_eq!(app.tree.checked_count(), 0, "清除过期提交勾选");
-        }
+        std::fs::write(&file, "original\n").unwrap();
+        press_shortcut(&mut app, 'r');
+        wait_for_scan(&mut app);
+        assert!(app.items.is_empty(), "恢复原内容后必须清除 M 状态");
+        assert_eq!(app.tree.checked_count(), 0, "清除过期提交勾选");
     }
 
-    fn temporary_app() -> (tempfile::TempDir, App) {
+    fn preview_reading_fixture() -> (tempfile::TempDir, App) {
+        let (tmp, mut app) = temporary_app();
+        app.refresh_watch = None;
+        let text = (0..100).map(|n| format!("marker{n:04}\n")).collect::<String>();
+        std::fs::write(app.root.join("a.txt"), text).unwrap();
+        app.reload_sync().unwrap();
+        app.spawn_preview();
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| p.kind() == PreviewKind::Diff));
+        app.preview_focused = true;
+        (tmp, app)
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；验证全文/diff各自保存阅读位置和全屏返回"]
+    fn preview_reading_switch_keeps_each_view_and_fullscreen_position() {
+        let (_tmp, mut app) = preview_reading_fixture();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.preview.as_mut().unwrap().scroll_down(12);
+        let diff_state = format!("{:?}", app.preview.as_ref().unwrap().reading_state());
+        app.handle_key(key(KeyCode::Char('v'))).unwrap();
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| p.kind() == PreviewKind::File));
+        app.preview.as_mut().unwrap().scroll_down(35);
+        let file_state = format!("{:?}", app.preview.as_ref().unwrap().reading_state());
+        app.handle_key(key(KeyCode::Char('v'))).unwrap();
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| p.kind() == PreviewKind::Diff));
+        assert_eq!(format!("{:?}", app.preview.as_ref().unwrap().reading_state()), diff_state);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert!(app.local_preview_fullscreen);
+        app.handle_key(key(KeyCode::Char('v'))).unwrap();
+        wait_until(&mut app, |a| a.diff.as_ref().is_some_and(|p| p.kind() == PreviewKind::File));
+        assert_eq!(format!("{:?}", app.diff.as_ref().unwrap().reading_state()), file_state);
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(format!("{:?}", app.preview.as_ref().unwrap().reading_state()), file_state);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；验证预览搜索按键与粘贴不穿透全局动作"]
+    fn preview_reading_search_input_isolated_from_global_keys_and_refresh() {
+        let (_tmp, mut app) = preview_reading_fixture();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        for ch in "q?ov".chars() { app.handle_key(key(KeyCode::Char(ch))).unwrap(); }
+        app.handle_paste("粘贴\n内容".into());
+        assert!(!app.should_quit && !app.show_help);
+        assert_eq!(app.mode, Mode::Diff);
+        assert!(app.diff.as_ref().unwrap().is_searching());
+        let generation = app.preview_gen;
+        app.spawn_preview();
+        assert_eq!(app.preview_gen, generation, "搜索期间应延后加载");
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Diff, "Esc只取消搜索输入");
+        assert!(!app.diff.as_ref().unwrap().is_searching());
+        app.tick();
+        assert!(app.preview_gen > generation);
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；验证同状态内容更新与其他文件刷新不重载预览"]
+    fn preview_reading_refresh_reuses_unchanged_file_and_restores_changed_file() {
+        let (_tmp, mut app) = preview_reading_fixture();
+        app.preview.as_mut().unwrap().scroll_down(20);
+        let state = format!("{:?}", app.preview.as_ref().unwrap().reading_state());
+        let generation = app.preview_gen;
+        std::fs::write(app.root.join("other.txt"), "unrelated change\n").unwrap();
+        app.reload_sync().unwrap();
+        app.spawn_preview();
+        assert_eq!(app.preview_gen, generation, "其他文件变化不应重载当前预览");
+        assert_eq!(format!("{:?}", app.preview.as_ref().unwrap().reading_state()), state);
+        std::fs::write(app.root.join("a.txt"), (0..100).map(|n| format!("updated{n:04}\n")).collect::<String>()).unwrap();
+        app.reload_sync().unwrap();
+        app.spawn_preview();
+        assert!(app.preview_gen > generation, "保持M状态的正文变化仍须重载");
+        app.preview.as_mut().unwrap().scroll_down(3);
+        let state = format!("{:?}", app.preview.as_ref().unwrap().reading_state());
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| p.lines_text().iter().any(|l| l.contains("updated"))));
+        assert_eq!(format!("{:?}", app.preview.as_ref().unwrap().reading_state()), state);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；删除项仍可读diff且全文模式明确缺失"]
+    fn preview_reading_deleted_file_can_return_from_missing_content() {
+        let (_tmp, mut app) = preview_reading_fixture();
+        run("svn", &["delete", "--force", "a.txt"], &app.root);
+        app.reload_sync().unwrap();
+        app.spawn_preview();
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| {
+            p.kind() == PreviewKind::Diff && p.lines_text().iter().all(|line| !line.starts_with("+marker"))
+        }));
+        let key = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+        app.handle_key(key).unwrap();
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| p.kind() == PreviewKind::Notice));
+        assert!(app.preview.as_ref().unwrap().lines_text().join("\n").contains("已无此文件"));
+        app.handle_key(key).unwrap();
+        wait_until(&mut app, |a| a.preview.as_ref().is_some_and(|p| p.kind() == PreviewKind::Diff));
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；等价延迟结果不能覆盖加载期间的新阅读状态"]
+    fn preview_reading_refresh_completion_keeps_latest_scroll_and_search() {
+        let (_tmp, mut app) = preview_reading_fixture();
+        let raw = app.preview.as_ref().unwrap().lines_text().join("\n");
+        app.preview.as_mut().unwrap().scroll_down(10);
+        app.preview_refresh_pending = true;
+        app.spawn_preview();
+        let generation = app.preview_gen;
+        app.preview.as_mut().unwrap().scroll_down(30);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        app.handle_paste("marker0050".into());
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        let latest = app.preview.as_ref().unwrap().reading_state();
+        // 在用户完成新一轮阅读后才应用结果，确定性地覆盖异步等待窗口。
+        app.apply_preview(generation, PreviewPanel::diff("updated", &raw));
+        assert_eq!(app.preview.as_ref().unwrap().reading_state(), latest);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；切换期间旧画面的搜索只属于原视图"]
+    fn preview_reading_switch_loading_keeps_search_with_displayed_view() {
+        let (_tmp, mut app) = preview_reading_fixture();
+        let raw = app.preview.as_ref().unwrap().lines_text().join("\n");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(key(KeyCode::Char('v'))).unwrap();
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        app.handle_paste("marker0050".into());
+        let generation = app.preview_gen;
+        // 结果到达时搜索仍在输入，必须延后替换当前画面。
+        app.apply_preview(generation, PreviewPanel::file("file", "marker0050"));
+        assert!(app.preview.as_ref().unwrap().is_searching());
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        let diff_state = app.preview.as_ref().unwrap().reading_state();
+        app.spawn_preview();
+        let full = PreviewPanel::file("file", "marker0050\nmarker0051");
+        let full_state = full.reading_state();
+        app.apply_preview(app.preview_gen, full);
+        assert_eq!(app.preview.as_ref().unwrap().reading_state(), full_state);
+        app.handle_key(key(KeyCode::Char('v'))).unwrap();
+        app.apply_preview(app.preview_gen, PreviewPanel::diff("diff", &raw));
+        assert_eq!(app.preview.as_ref().unwrap().reading_state(), diff_state);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；历史详情在后台加载时仍可切焦点并滚动，不发起额外查询"]
+    fn history_detail_reading_keys_work_while_busy_without_loading_another_revision() {
+        let (_tmp, mut app) = temporary_app();
+        let mut panel = LogPanel::new(vec![crate::domain::LogEntry {
+            revision: 7, author: "reader".into(), date: "2026-11-07".into(),
+            msg: "提交说明".into(), paths: vec![],
+        }]);
+        panel.set_detail(7, (0..155).map(|i| crate::domain::LogPath::new('A', format!("/path/{i:03}_ENDMARK"))).collect());
+        app.logpanel = Some(panel);
+        app.mode = Mode::Log;
+        app.busy = Some("读取提交详情".into());
+        app.log_read_pending = true;
+        app.notice = None;
+        app.notice_panel = None;
+        let generation = app.log_generation;
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| app.render(f, f.area())).unwrap();
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        app.handle_key(key(KeyCode::End)).unwrap();
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text = frame.buffer.content.iter().map(|cell| cell.symbol()).collect::<String>();
+        assert!(text.contains("154_ENDMARK"), "必须能读到第155条路径：{text}");
+        app.handle_key(key(KeyCode::Char('l'))).unwrap();
+        assert_eq!(app.mode, Mode::Log, "详情中的l横移，不能关闭历史");
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(7));
+        assert_eq!(app.log_generation, generation, "只读滚动不应重新查询历史");
+        assert!(app.notice.is_none(), "后台忙碌不能阻止详情阅读");
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Log, "第一次Esc先返回版本列表");
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+    }
+
+    fn press_shortcut(app: &mut App, ch: char) {
+        let (code, modifiers) = match ch {
+            'h' => (KeyCode::Char('o'), KeyModifiers::CONTROL),
+            '?' if app.mode == Mode::Commit && !app.show_help => {
+                app.dispatch_action(crate::tui::keymap::Action::Help).unwrap();
+                return;
+            }
+            '?' => (KeyCode::Char('y'), KeyModifiers::CONTROL),
+            'n' => (KeyCode::Char('n'), KeyModifiers::CONTROL),
+            'r' => (KeyCode::Char('R'), KeyModifiers::NONE),
+            _ => panic!("unknown test shortcut: {ch}"),
+        };
+        app.handle_key(KeyEvent::new(code, modifiers)).unwrap();
+    }
+
+    pub(super) fn temporary_app() -> (tempfile::TempDir, App) {
         let tmp = tempfile::tempdir().unwrap();
         run("svnadmin", &["create", "repo"], tmp.path());
         let url = format!("file://{}/repo", tmp.path().display());
@@ -5312,9 +5587,233 @@ mod refresh_tests {
         run("svn", &["add", "a.txt"], &wc);
         run("svn", &["commit", "--non-interactive", "-m", "init"], &wc);
         let svn = Svn::discover(&wc, Duration::from_secs(5), false).unwrap();
-        let app = App::new(svn).unwrap();
+        let mut app = App::new(svn).unwrap();
+        app.keymap = super::super::keymap::KeyMap::default();
         assert!(app.refresh_watch.is_some(), "临时工作副本必须成功启动监听");
         (tmp, app)
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；路径历史只读流程，仅操作临时本地仓库"]
+    fn path_history_keys_keep_scope_through_search_refresh_and_diff() {
+        let (_tmp, mut app) = temporary_app();
+        let root = app.root.clone();
+        std::fs::write(root.join("b.txt"), "unrelated\n").unwrap();
+        run("svn", &["add", "b.txt"], &root);
+        run("svn", &["commit", "-m", "unrelated"], &root);
+        std::fs::write(root.join("a.txt"), "shared change\n").unwrap();
+        std::fs::write(root.join("b.txt"), "shared outside\n").unwrap();
+        run("svn", &["commit", "-m", "shared"], &root);
+        std::fs::write(root.join("a.txt"), "local change\n").unwrap();
+        app.reload_sync().unwrap();
+        assert_eq!(app.tree.selected().unwrap().rel, "a.txt");
+        app.tree.set_checked("b.txt", true);
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert_eq!(app.mode, Mode::Log);
+        assert_eq!(app.log_path, Some(root.join("a.txt")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)).unwrap();
+        for c in "shared".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert_eq!(app.logpanel.as_ref().unwrap().server_search().map(String::as_str), Some("shared"));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert_eq!(app.log_path, Some(root.join("a.txt")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 2);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert_eq!(app.mode, Mode::Diff);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.mode, Mode::Log, "关闭 diff 应返回同一路径历史");
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert_eq!(app.mode, Mode::Diff);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        assert_eq!(app.log_path, Some(root.join("a.txt")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)).unwrap();
+        assert!(!app.is_busy(), "路径历史不能启动整个工作副本回退");
+        assert!(app.confirm.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('L'), KeyModifiers::SHIFT)).unwrap();
+        wait_until(&mut app, |a| !a.log_read_pending && !a.is_busy());
+        assert!(app.log_path.is_none());
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；搜索空批次只推进临时本地仓库的实际扫描游标"]
+    fn history_empty_search_batches_continue_to_the_real_older_match() {
+        let (_tmp, mut app) = temporary_app();
+        app.refresh_watch = None;
+        for revision in 2..=5 {
+            std::fs::write(app.root.join("a.txt"), format!("revision {revision}\n")).unwrap();
+            run("svn", &["commit", "-m", "other"], &app.root);
+        }
+        app.mode = Mode::Log;
+        for (index, oldest) in [4, 2, 1].into_iter().enumerate() {
+            app.spawn_log_load(Some("init".into()), 2, index > 0);
+            wait_until(&mut app, |a| !a.log_read_pending);
+            assert_eq!(app.log_archive.as_ref().unwrap().oldest(), Some(oldest));
+            let panel = app.logpanel.as_ref().unwrap();
+            assert_eq!(panel.server_search().map(String::as_str), Some("init"));
+            assert_eq!(panel.len(), usize::from(index == 2));
+        }
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(1));
+        app.close_log();
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；详情缓存、失败重试及从 diff 返回，仅操作临时本地仓库"]
+    fn history_navigation_reuses_details_and_resumes_after_diff_or_failure() {
+        let (_tmp, mut app) = temporary_app();
+        app.refresh_watch = None;
+        std::fs::write(app.root.join("a.txt"), "second\n").unwrap();
+        run("svn", &["commit", "-m", "second"], &app.root);
+        app.open_log();
+        wait_until(&mut app, |a| a.logpanel.as_ref().is_some_and(|p| p.need_detail().is_none()));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_log_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().need_detail(), Some(1));
+        // 加载详情前打开 diff，返回历史后无需额外移动即可恢复当前详情。
+        app.mode = Mode::Diff;
+        app.tick();
+        app.mode = Mode::Log;
+        wait_until(&mut app, |a| a.logpanel.as_ref().unwrap().need_detail().is_none());
+        app.handle_log_key(key(KeyCode::Up)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_rev(), Some(2));
+        assert!(app.logpanel.as_ref().unwrap().need_detail().is_none(), "返回已看版本应立即命中缓存");
+        app.log_details.reset(true);
+        app.handle_log_key(key(KeyCode::Down)).unwrap();
+        // 注入一次受调度器管理的失败；错误不进入成功缓存。
+        let (generation, rev, _) = app.log_details.take_due(Instant::now() + Duration::from_secs(1)).unwrap();
+        app.tx.send(BgDone::LogDetail(generation, rev, Err(background_error()))).unwrap();
+        app.tick();
+        app.handle_log_key(key(KeyCode::Up)).unwrap();
+        app.handle_log_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().need_detail(), Some(1));
+        wait_until(&mut app, |a| a.logpanel.as_ref().unwrap().need_detail().is_none());
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 28)).unwrap();
+        terminal.draw(|f| app.render(f, f.area())).unwrap();
+        app.logpanel.as_mut().unwrap().handle_reading_key(key(KeyCode::Tab));
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_path().unwrap().path.as_str(), "/a.txt", "重试后应显示真实详情而非失败状态");
+        app.close_log();
+        assert!(app.log_details.cached(1).is_none());
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；历史详情选择文件、查看 diff 和返回，仅操作临时本地仓库"]
+    fn history_file_diff_opens_selected_path_and_returns_to_same_selection() {
+        let (_tmp, mut app) = temporary_app();
+        std::fs::write(app.root.join("b.txt"), "b original\n").unwrap();
+        run("svn", &["add", "b.txt"], &app.root);
+        run("svn", &["commit", "-m", "add b"], &app.root);
+        std::fs::write(app.root.join("a.txt"), "a committed\n").unwrap();
+        std::fs::write(app.root.join("b.txt"), "b committed\n").unwrap();
+        run("svn", &["commit", "-m", "shared change"], &app.root);
+        std::fs::write(app.root.join("a.txt"), "a uncommitted\n").unwrap();
+        app.reload_sync().unwrap();
+        app.open_path_log();
+        wait_until(&mut app, |a| a.logpanel.as_ref().is_some_and(|p| p.need_detail().is_none()));
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 28)).unwrap();
+        terminal.draw(|f| app.render(f, f.area())).unwrap();
+        app.handle_key(key(KeyCode::Tab)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_path().unwrap().path.as_str(), "/a.txt");
+        app.handle_key(key(KeyCode::Down)).unwrap();
+        assert_eq!(app.logpanel.as_ref().unwrap().selected_path().unwrap().path.as_str(), "/b.txt");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(app.mode, Mode::Diff);
+        let frame = terminal.draw(|f| app.render(f, f.area())).unwrap();
+        let text: String = frame.buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("/b.txt") && text.contains("r3"), "{text}");
+        assert!(text.contains("-b original") && text.contains("+b committed"), "{text}");
+        assert!(!text.contains("+a committed") && !text.contains("a uncommitted"));
+        app.handle_key(key(KeyCode::Char('/'))).unwrap();
+        for ch in "b committed".chars() {
+            app.handle_key(key(KeyCode::Char(ch))).unwrap();
+        }
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        app.handle_key(key(KeyCode::Char(']'))).unwrap();
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Log);
+        let panel = app.logpanel.as_ref().unwrap();
+        assert_eq!(panel.selected_rev(), Some(3));
+        assert_eq!(panel.selected_path().unwrap().path.as_str(), "/b.txt");
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Log);
+        app.handle_key(key(KeyCode::Esc)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(std::fs::read_to_string(app.root.join("a.txt")).unwrap(), "a uncommitted\n");
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；目录、空选择及未纳管文件入口，仅操作临时本地仓库"]
+    fn path_history_directory_and_unversioned_entries() {
+        let (_tmp, mut app) = temporary_app();
+        app.open_path_log();
+        assert_eq!(app.mode, Mode::Browse, "空选择应提示而不是打开整个工作副本历史");
+        std::fs::create_dir(app.root.join("tracked")).unwrap();
+        std::fs::write(app.root.join("tracked/child.txt"), "child\n").unwrap();
+        run("svn", &["add", "tracked"], &app.root);
+        run("svn", &["commit", "-m", "directory"], &app.root);
+        std::fs::write(app.root.join("tracked/new.txt"), "untracked\n").unwrap();
+        app.reload_sync().unwrap();
+        assert_eq!(app.tree.selected().unwrap().rel, "tracked");
+        assert_eq!(app.tree.selected().unwrap().sign, '?', "目录状态来自未纳管子项");
+        app.open_path_log();
+        wait_for_scan(&mut app);
+        assert_eq!(app.log_path, Some(app.root.join("tracked")));
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        app.close_log();
+        if !app.tree.selected().unwrap().expanded {
+            app.tree.toggle();
+        }
+        app.tree.move_down();
+        assert_eq!(app.tree.selected().unwrap().rel, "tracked/new.txt");
+        app.open_path_log();
+        assert_eq!(app.mode, Mode::Browse);
+        assert!(!app.is_busy());
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；迟到历史查询不能覆盖新的范围或清除新任务状态"]
+    fn path_history_discards_closed_requests_and_retries_same_path() {
+        let (_tmp, mut app) = temporary_app();
+        app.mode = Mode::Log;
+        app.log_path = Some(app.root.join("a.txt"));
+        app.log_error = Some(("失败".into(), "测试错误".into()));
+        app.handle_log_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE)).unwrap();
+        let old_generation = app.log_generation;
+        assert_eq!(app.log_path, Some(app.root.join("a.txt")));
+        app.close_log();
+        app.open_log();
+        wait_for_scan(&mut app);
+        app.busy = Some("新的后台任务".into());
+        app.tx.send(BgDone::HistoryLoaded(old_generation, Err(background_error()))).unwrap();
+        app.tx.send(BgDone::RevDiff(old_generation, 1, None, Ok("stale diff".into()))).unwrap();
+        app.tx.send(BgDone::RangeDiff(old_generation, 0, 1, Ok("stale range".into()))).unwrap();
+        app.tick();
+        assert_eq!(app.logpanel.as_ref().unwrap().len(), 1);
+        assert!(app.log_path.is_none());
+        assert_eq!(app.mode, Mode::Log);
+        assert_eq!(app.busy.as_deref(), Some("新的后台任务"));
+        app.close_log();
+        assert_eq!(app.busy.as_deref(), Some("新的后台任务"), "退出历史不能释放其他任务的 busy");
     }
 
     #[test]
@@ -5392,6 +5891,87 @@ mod refresh_tests {
             assert_eq!(app.mode, Mode::Projects);
             assert!(app.projects.is_some());
             assert!(!app.should_quit());
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；子进程隔离临时配置、缓存和当前目录"]
+    fn checkout_success_switches_and_remembers_working_copies() {
+        const TEST: &str = "tui::app::refresh_tests::checkout_success_switches_and_remembers_working_copies";
+        if std::env::var("SVNUI_PROJECTS_TEST_CHILD").ok().as_deref() != Some(TEST) {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--ignored", "--nocapture"])
+                .env("SVNUI_PROJECTS_TEST_CHILD", TEST)
+                .env("SVNUI_CONFIG", tmp.path().join("config.toml"))
+                .env("SVNR_CACHE_DIR", tmp.path().join("cache"))
+                .output().unwrap();
+            assert!(out.status.success(), "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        for bare in [false, true] {
+            let (tmp, mut app) = temporary_app();
+            let old_root = app.root.clone();
+            let url = format!("file://{}/repo", tmp.path().display());
+            if bare {
+                let svn = Svn::discover_bare(tmp.path(), Duration::from_secs(5), false).unwrap();
+                app = App::new(svn).unwrap();
+            }
+            // 相对路径按进程当前目录解析，与实际 svn checkout 的规则一致。
+            std::env::set_current_dir(tmp.path()).unwrap();
+            let target = tmp.path().join("new-copy");
+            app.open_checkout_with(Some(url));
+            app.checkout.as_mut().unwrap().set_field(1, if bare {
+                target.to_str().unwrap()
+            } else {
+                "new-copy"
+            });
+            app.do_checkout().unwrap();
+            wait_for_scan(&mut app);
+            assert!(!app.is_busy(), "检出应在期限内完成");
+            assert!(target.join(".svn").is_dir(), "真实检出必须成功");
+            let target = target.canonicalize().unwrap();
+            assert_eq!(app.svn.root, target, "检出成功应自动切换副本");
+            assert_eq!(app.root, target);
+            assert_eq!(app.mode, Mode::Browse);
+            assert!(app.checkout.is_none());
+            assert!(app.busy_prog.is_none(), "完成后清除进度");
+            assert!(app.refresh_watch.is_some());
+            app.open_projects();
+            assert_eq!(app.projects.as_ref().unwrap().selected().unwrap().path, target);
+            app.switch_to(old_root.clone()).unwrap();
+            let known = crate::projects::list(&crate::config::Config::load());
+            assert!(known.iter().any(|p| p.path == target), "切走后新副本仍应留在项目历史中");
+
+            // 检出失败不能切走；已检出但打开失败也必须保住原副本并明确提示。
+            let old_title = app.title.clone();
+            app.open_checkout_with(Some(format!("file://{}/missing-repo", tmp.path().display())));
+            app.checkout.as_mut().unwrap().set_field(1, "failed-copy");
+            app.do_checkout().unwrap();
+            wait_for_scan(&mut app);
+            assert!(!app.is_busy());
+            assert_eq!(app.svn.root, old_root);
+            assert_eq!(app.root, old_root);
+            assert_eq!(app.title, old_title);
+            assert_eq!(app.mode, Mode::Checkout);
+            assert!(app.checkout.is_some());
+            assert!(app.busy_prog.is_none());
+
+            app.checkout = None;
+            app.mode = Mode::Browse;
+            app.busy = Some("检出".into());
+            app.tx.send(BgDone::Checkout(Ok(tmp.path().join("missing-copy")))).unwrap();
+            app.tick();
+            assert!(!app.is_busy());
+            assert_eq!(app.svn.root, old_root);
+            assert_eq!(app.root, old_root);
+            assert_eq!(app.title, old_title);
+            assert_eq!(app.mode, Mode::Browse);
+            assert_eq!(app.notice.as_ref().unwrap().level, NoticeLevel::Error);
+            assert!(!app.should_quit());
+            // 当前目录不能留在即将删除的临时工作副本内。
+            std::env::set_current_dir(std::env::temp_dir()).unwrap();
         }
     }
 
@@ -5508,13 +6088,13 @@ mod refresh_tests {
         }
         app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)).unwrap();
         assert!(app.searching.is_some(), "通知显示时仍可操作文件树");
-        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL)).unwrap();
         assert!(app.show_notice);
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         assert!(!app.show_notice);
         assert!(app.searching.is_some(), "关闭详情应返回原操作");
         app.mode = Mode::Workflow;
-        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::SHIFT)).unwrap();
+        press_shortcut(&mut app, 'n');
         assert!(app.show_notice, "工作流内也必须能打开提示详情");
     }
 
@@ -5547,7 +6127,7 @@ mod refresh_tests {
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
         assert!(!app.show_notice);
         assert!(!app.should_quit);
-        app.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)).unwrap();
+        press_shortcut(&mut app, 'n');
         assert!(app.show_notice);
         assert_eq!(app.notice_panel.as_ref().unwrap().message(), message);
         app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)).unwrap();
@@ -5652,7 +6232,7 @@ mod refresh_tests {
         assert!(app.tree.is_checked("a.txt"));
         assert_eq!(
             app.browse_hint(),
-            "Space 勾选   C 提交   F3 本人历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
+            "Space 勾选   C 提交   F3 提交信息历史   r 撤销改动   Enter 改动   E 编辑   R 刷新   ? 帮助   q 退出"
         );
         run("svn", &["add", "新增说明.txt"], &root);
         wait_until(&mut app, |a| {
@@ -5733,16 +6313,20 @@ mod refresh_tests {
                 .flat_map(|c| c.symbol().chars())
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            assert!(text.contains("自动刷新"), "{width}×{height} 缺少刷新状态");
             assert!(text.contains("new.txt"), "{width}×{height} 必须能看到文件");
+            // 40 列时顶栏优先保留工具，完整刷新文字不保证容纳。
+            if width >= 80 {
+                assert!(text.contains("自动刷新"), "{width}×{height} 缺少刷新状态");
+            }
             if width >= 40 {
-                assert!(text.contains("a添加当前"));
-                assert!(text.contains("?帮助"));
+                assert!(text.contains("a添加"));
+                let help = app.mouse.target_rect(mouse::Target::Command(crate::tui::keymap::Action::Help))
+                    .expect("顶栏必须保留帮助工具入口");
+                assert_eq!(help.y, 0);
                 assert!(text.contains("q退出"));
             }
-            // 单行底栏在窄窗裁剪中间项；空间足够时才要求显示批量添加。
+            // 常用操作归入当前项提示；顶栏空间足够时继续展示未纳管计数。
             if width >= 80 {
-                assert!(text.contains("A批量添加"));
                 // 顶栏也按宽度裁剪；窄窗优先保留项目名和刷新状态。
                 assert!(text.contains("未纳管1"));
             }
@@ -5849,8 +6433,9 @@ mod refresh_tests {
         let mut narrow =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 20)).unwrap();
         draw(&mut app, &mut narrow);
-        assert!(!app.preview_focused);
-        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        assert!(app.preview_focused, "窄屏单栏应保留当前预览页与阅读位置");
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .unwrap();
         assert!(!app.preview_focused);
         draw(&mut app, &mut terminal);
         app.preview = None;
@@ -6058,6 +6643,12 @@ mod refresh_tests {
             _ => panic!("确认期间不能替换添加目标"),
         }
         // 搜索外的项必须由用户在确认框里显式选中；后来出现的文件不在冻结清单中。
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert_eq!(app.confirm.as_ref().unwrap().picked_count(), Some((2, 2)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .unwrap();
+        assert_eq!(app.confirm.as_ref().unwrap().picked_count(), Some((0, 2)));
         app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL))
             .unwrap();
         assert_eq!(app.confirm.as_ref().unwrap().picked_count(), Some((2, 2)));
@@ -6319,6 +6910,94 @@ mod refresh_tests {
         app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE))
             .unwrap();
         assert_eq!(app.tree.checked_count(), 0);
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；删除/缺失目录只报告根节点时也恢复完整子树"]
+    fn revert_deleted_or_missing_directory_restores_hidden_descendants() {
+        let (_tmp, mut app) = temporary_app();
+        let root = app.root.clone();
+        std::fs::create_dir_all(root.join("group/nested")).unwrap();
+        std::fs::write(root.join("group/nested/a.txt"), "base\n").unwrap();
+        run("svn", &["add", "group"], &root);
+        run("svn", &["ci", "-m", "directory"], &root);
+        for deleted in [true, false] {
+            if deleted {
+                run("svn", &["delete", "group"], &root);
+            } else {
+                std::fs::remove_dir_all(root.join("group")).unwrap();
+            }
+            app.reload_sync().unwrap();
+            assert!(app.items.iter().any(|item| item.rel == "group"), "deleted={deleted}, items={:?}", app.items);
+            select_path(&mut app, "group");
+            app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE))
+                .unwrap();
+            wait_for_scan(&mut app);
+            assert_eq!(app.mode, Mode::Confirm);
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE))
+                .unwrap();
+            wait_for_scan(&mut app);
+            assert_eq!(
+                std::fs::read_to_string(root.join("group/nested/a.txt")).unwrap(),
+                "base\n"
+            );
+            assert!(app.svn.changed(&StatusOpts::default()).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "需要 svn + svnadmin；确认恢复后才丢弃文件并重新拉取"]
+    fn cleanup_recovery_requires_explicit_toggle_and_y() {
+        let (_tmp, mut app) = temporary_app();
+        let root = app.root.clone();
+        std::fs::write(root.join("a.txt"), "local\n").unwrap();
+        std::fs::write(root.join("new.txt"), "unversioned\n").unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.confirm_cleanup();
+        let panel = app.confirm.as_ref().unwrap();
+        assert_eq!(panel.danger(), Danger::Low);
+        assert!(!panel.toggle_on(0) && !panel.toggle_on(1) && !panel.toggle_on(2));
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Tab)).unwrap();
+        }
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        assert!(app.confirm.as_ref().unwrap().toggle_on(2));
+        assert_eq!(app.confirm.as_ref().unwrap().danger(), Danger::High);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let frame = terminal
+            .draw(|frame| app.render(frame, frame.area()))
+            .unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        let text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(text.contains("彻底恢复并重新拉取"), "{text}");
+        assert!(text.contains("丢弃本地文件并重新拉取"), "{text}");
+        app.handle_key(key(KeyCode::Enter)).unwrap();
+        assert_eq!(app.mode, Mode::Browse);
+        assert!(!app.is_busy());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "local\n"
+        );
+        assert!(root.join("new.txt").exists());
+        app.confirm_cleanup();
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Tab)).unwrap();
+        }
+        app.handle_key(key(KeyCode::Char(' '))).unwrap();
+        app.handle_key(key(KeyCode::Char('y'))).unwrap();
+        wait_for_scan(&mut app);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(!root.join("new.txt").exists());
+        assert!(app.svn.changed(&StatusOpts::default()).unwrap().is_empty());
     }
 
     #[test]

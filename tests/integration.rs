@@ -306,6 +306,268 @@ fn exact_revert_preserves_unselected_descendants_and_recursive_cli_behavior() {
     assert_eq!(std::fs::read_to_string(f.wc.join("tracked/keep.txt")).unwrap(), "before\n");
 }
 
+/// 模拟客户端中断遗留的写锁；只写本测试创建的临时工作副本数据库。
+fn leave_working_copy_locked(wc: &Path) {
+    let result = Command::new("python3").arg("-c").arg(
+        "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as db:\n db.execute(\"INSERT INTO WC_LOCK(wc_id, local_dir_relpath, locked_levels) SELECT id, '', -1 FROM WCROOT\")"
+    ).arg(wc.join(".svn/wc.db")).output().expect("锁恢复测试需要 python3 sqlite3");
+    assert!(
+        result.status.success(),
+        "设置临时写锁失败：{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin + python3；仅修改临时工作副本"]
+fn cleanup_unlocks_before_deleting_and_honors_each_delete_option() {
+    let f = Fixture::new();
+    let exe = svn();
+    run(&exe, &["update"], &f.wc).unwrap();
+    run(&exe, &["propset", "svn:ignore", "ignored", "."], &f.wc).unwrap();
+    run(&exe, &["ci", "-m", "ignore"], &f.wc).unwrap();
+    std::fs::write(f.wc.join("a.txt"), "local\n").unwrap();
+    let client =
+        svnui::svn::Svn::discover(&f.wc, std::time::Duration::from_secs(10), false).unwrap();
+    for (unversioned, ignored) in [(false, false), (true, false), (false, true), (true, true)] {
+        std::fs::write(f.wc.join("new.txt"), "unversioned").unwrap();
+        std::fs::write(f.wc.join("ignored"), "ignored").unwrap();
+        leave_working_copy_locked(&f.wc);
+        client.cleanup(unversioned, ignored, false).unwrap();
+        assert_eq!(f.wc.join("new.txt").exists(), !unversioned);
+        assert_eq!(f.wc.join("ignored").exists(), !ignored);
+        assert_eq!(
+            std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+            "local\n"
+        );
+        run(&exe, &["update"], &f.wc).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；复制/移动/替换目录的真实回退"]
+fn exact_revert_handles_copied_moved_and_replaced_directories() {
+    for operation in ["copy", "move", "replace"] {
+        let f = Fixture::new();
+        let exe = svn();
+        std::fs::create_dir_all(f.wc.join("original/nested")).unwrap();
+        std::fs::write(f.wc.join("original/nested/a.txt"), "base\n").unwrap();
+        run(&exe, &["add", "original"], &f.wc).unwrap();
+        run(&exe, &["ci", "-m", "directory"], &f.wc).unwrap();
+        let target = if operation == "replace" {
+            run(&exe, &["delete", "original"], &f.wc).unwrap();
+            run(&exe, &["copy", "^/original", "original"], &f.wc).unwrap();
+            "original"
+        } else {
+            run(&exe, &[operation, "original", "copied"], &f.wc).unwrap();
+            "copied"
+        };
+        std::fs::write(f.wc.join(target).join("nested/a.txt"), "local\n").unwrap();
+        std::fs::write(f.wc.join("a.txt"), "unselected\n").unwrap();
+        let client =
+            svnui::svn::Svn::discover(&f.wc, std::time::Duration::from_secs(10), false).unwrap();
+        let mut targets = vec![
+            PathBuf::from(target),
+            PathBuf::from(format!("{target}/nested/a.txt")),
+        ];
+        if operation == "move" {
+            targets.extend(
+                ["original", "original/nested", "original/nested/a.txt"].map(PathBuf::from),
+            );
+        }
+        client.revert_exact(&targets).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(f.wc.join("original/nested/a.txt")).unwrap(),
+            "base\n",
+            "{operation}"
+        );
+        assert!(!f.wc.join("copied").exists(), "{operation}");
+        assert_eq!(
+            std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+            "unselected\n"
+        );
+    }
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；精确回退不能丢弃剔除/未纳管/忽略子项"]
+fn exact_revert_refuses_unconfirmed_children_before_any_write() {
+    let f = Fixture::new();
+    let exe = svn();
+    std::fs::create_dir(f.wc.join("original")).unwrap();
+    std::fs::write(f.wc.join("original/child.txt"), "base\n").unwrap();
+    run(&exe, &["add", "original"], &f.wc).unwrap();
+    run(
+        &exe,
+        &["propset", "svn:ignore", "ignored", "original"],
+        &f.wc,
+    )
+    .unwrap();
+    run(&exe, &["ci", "-m", "directory"], &f.wc).unwrap();
+    run(&exe, &["copy", "original", "copied"], &f.wc).unwrap();
+    let client =
+        svnui::svn::Svn::discover(&f.wc, std::time::Duration::from_secs(10), false).unwrap();
+    std::fs::write(f.wc.join("a.txt"), "keep\n").unwrap();
+    for child in ["child.txt", "new.txt", "ignored"] {
+        std::fs::write(f.wc.join("copied").join(child), "keep\n").unwrap();
+        let result = client.revert_exact(&[PathBuf::from("a.txt"), PathBuf::from("copied")]);
+        assert!(result.is_err(), "{child} 必须在写入前拒绝");
+        assert_eq!(
+            std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.wc.join("copied").join(child)).unwrap(),
+            "keep\n"
+        );
+        if child == "child.txt" {
+            client
+                .revert_exact(&[PathBuf::from("copied/child.txt")])
+                .unwrap();
+        } else {
+            std::fs::remove_file(f.wc.join("copied").join(child)).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin + python3；冲突、混乱状态清理后重新拉取"]
+fn cleanup_and_update_discards_conflicts_and_mixed_local_states() {
+    let f = Fixture::new();
+    let exe = svn();
+    run(&exe, &["update"], &f.wc).unwrap();
+    std::fs::create_dir(f.wc.join("tracked")).unwrap();
+    for name in [
+        "tree.txt",
+        "deleted.txt",
+        "missing.txt",
+        "obstructed.txt",
+        "replaced.txt",
+    ] {
+        std::fs::write(f.wc.join(name), "base\n").unwrap();
+    }
+    std::fs::write(f.wc.join("tracked/child.txt"), "base\n").unwrap();
+    run(
+        &exe,
+        &[
+            "add",
+            "tracked",
+            "tree.txt",
+            "deleted.txt",
+            "missing.txt",
+            "obstructed.txt",
+            "replaced.txt",
+        ],
+        &f.wc,
+    )
+    .unwrap();
+    run(&exe, &["propset", "svn:ignore", "ignored", "."], &f.wc).unwrap();
+    run(&exe, &["ci", "-m", "setup"], &f.wc).unwrap();
+    let wc2 = f.wc.parent().unwrap().join("wc2");
+    let url = format!("file://{}", f.wc.parent().unwrap().join("repo").display());
+    run(
+        &exe,
+        &["co", &url, wc2.to_str().unwrap()],
+        f.wc.parent().unwrap(),
+    )
+    .unwrap();
+    for path in ["a.txt", "tree.txt"] {
+        std::fs::write(wc2.join(path), "remote\n").unwrap();
+    }
+    run(&exe, &["ci", "-m", "remote"], &wc2).unwrap();
+    std::fs::write(f.wc.join("a.txt"), "local\n").unwrap();
+    run(&exe, &["delete", "tree.txt"], &f.wc).unwrap();
+    run(&exe, &["up", "--accept", "postpone"], &f.wc).unwrap();
+    let before = run(&exe, &["status"], &f.wc).unwrap();
+    assert!(
+        before.lines().any(|line| line.starts_with('C')),
+        "必须先制造文本冲突：{before}"
+    );
+    assert!(
+        before
+            .lines()
+            .any(|line| line.as_bytes().get(6) == Some(&b'C')),
+        "必须先制造树冲突：{before}"
+    );
+    run(&exe, &["delete", "deleted.txt", "replaced.txt"], &f.wc).unwrap();
+    std::fs::write(f.wc.join("replaced.txt"), "replacement\n").unwrap();
+    run(&exe, &["add", "replaced.txt"], &f.wc).unwrap();
+    std::fs::remove_file(f.wc.join("missing.txt")).unwrap();
+    std::fs::remove_file(f.wc.join("obstructed.txt")).unwrap();
+    std::fs::create_dir(f.wc.join("obstructed.txt")).unwrap();
+    std::fs::write(f.wc.join("obstructed.txt/local"), "discard").unwrap();
+    std::fs::remove_dir_all(f.wc.join("tracked")).unwrap();
+    std::fs::write(f.wc.join("tracked"), "obstruction").unwrap();
+    run(&exe, &["copy", "^/tracked", "copied"], &f.wc).unwrap();
+    std::fs::write(f.wc.join("added.txt"), "added").unwrap();
+    run(&exe, &["add", "added.txt"], &f.wc).unwrap();
+    for path in ["unversioned.txt", "ignored"] {
+        std::fs::write(f.wc.join(path), "discard").unwrap();
+    }
+    // 更新后的新远端修改证明恢复流程确实重新拉取，而非只撤销到旧 BASE。
+    std::fs::write(wc2.join("a.txt"), "latest\n").unwrap();
+    run(&exe, &["ci", "-m", "latest"], &wc2).unwrap();
+    leave_working_copy_locked(&f.wc);
+    let client =
+        svnui::svn::Svn::discover(&f.wc, std::time::Duration::from_secs(10), false).unwrap();
+    client.cleanup_and_update().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "latest\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("tree.txt")).unwrap(),
+        "remote\n"
+    );
+    for name in [
+        "deleted.txt",
+        "missing.txt",
+        "obstructed.txt",
+        "replaced.txt",
+        "tracked/child.txt",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(f.wc.join(name)).unwrap(),
+            "base\n",
+            "{name}"
+        );
+    }
+    for path in [
+        "copied",
+        "added.txt",
+        "unversioned.txt",
+        "ignored",
+        "a.txt.mine",
+        "a.txt.r1",
+        "a.txt.r3",
+    ] {
+        assert!(!f.wc.join(path).exists(), "恢复后不应残留 {path}");
+    }
+    assert!(run(&exe, &["status", "--no-ignore"], &f.wc)
+        .unwrap()
+        .trim()
+        .is_empty());
+}
+
+#[test]
+#[ignore = "需要 svn + svnadmin；远端不可用时准确报告恢复中止阶段"]
+fn cleanup_and_update_reports_update_failure_after_local_cleanup() {
+    let f = Fixture::new();
+    std::fs::write(f.wc.join("a.txt"), "discard\n").unwrap();
+    std::fs::write(f.wc.join("new.txt"), "discard\n").unwrap();
+    let repo = f.wc.parent().unwrap().join("repo");
+    std::fs::rename(&repo, repo.with_file_name("repo-offline")).unwrap();
+    let client =
+        svnui::svn::Svn::discover(&f.wc, std::time::Duration::from_secs(10), false).unwrap();
+    let error = client.cleanup_and_update().unwrap_err();
+    assert!(error.to_string().contains("重新拉取失败"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(f.wc.join("a.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(!f.wc.join("new.txt").exists());
+}
+
 /// 7 列解析在真实输出上不产生幽灵路径。
 ///
 /// 树冲突会多打一行说明（第 7 列 `>`），`Summary of conflicts:` 也有统计块。

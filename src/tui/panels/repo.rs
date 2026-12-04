@@ -22,13 +22,13 @@ use std::collections::HashMap;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     text::{Line, Span},
-    widgets::{Borders, List, ListItem, ListState, Paragraph,
+    widgets::{List, ListItem, ListState, Paragraph,
               ScrollbarOrientation},
     Frame,
 };
 
 use crate::svn::parser::DirEntry;
-use crate::tui::theme;
+use crate::tui::{icons, theme};
 
 /// 缓存的目录层数上限。
 ///
@@ -76,6 +76,7 @@ pub struct RepoPanel {
     cursors: Vec<usize>,
     entries: Vec<DirEntry>,
     state: ListState,
+    mouse_list: Rect,
     /// url -> 条目。退回上级时直接用，不重复联网。
     ///
     /// 大仓库里"进错目录又退回来"很常见，不缓存的话每次都等一次往返。
@@ -115,6 +116,7 @@ impl RepoPanel {
             cursors: Vec::new(),
             entries: Vec::new(),
             state: ListState::default(),
+            mouse_list: Rect::default(),
             cache: HashMap::new(),
             cache_order: Vec::new(),
             loading: true,
@@ -485,8 +487,21 @@ impl RepoPanel {
 
     // ------------------------------------------------------------ 渲染
 
+    pub(crate) fn mouse_list(&self) -> Rect {
+        self.mouse_list
+    }
+
     pub fn render(&mut self, f: &mut Frame, area: Rect) {
-        theme::clear(f, area);
+        self.render_with_bindings(f, area, &crate::tui::keymap::KeyMap::default());
+    }
+
+    pub(crate) fn render_with_bindings(&mut self, f: &mut Frame, area: Rect, bindings: &crate::tui::keymap::KeyMap) {
+        theme::clear_popup(f, area);
+        let label = |id: &str| bindings.label_in(id, crate::tui::keymap::Context::Repo).split(" / ").next().unwrap_or("未绑定").to_string();
+
+        let block = crate::tui::dialog::Dialog::new("仓库浏览").block(area);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
 
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -495,7 +510,7 @@ impl RepoPanel {
                 Constraint::Min(3),
                 Constraint::Length(1),
             ])
-            .split(area);
+            .split(inner);
 
         // 面包屑：顶上一行，宽度不够时截中间保住末尾（末段最有用）
         let crumb = self.breadcrumb();
@@ -532,12 +547,12 @@ impl RepoPanel {
         // 就只能靠猜（或翻帮助），而这个面板本来就是为了省事才开的。
         f.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(" Enter 进入 ", theme::Theme::props()),
-                Span::styled("← 返回 ", theme::Theme::props()),
+                Span::styled(format!(" {} 进入 ", label("navigation.open")), theme::Theme::props()),
+                Span::styled(format!("{} 返回 ", label("navigation.left")), theme::Theme::props()),
                 Span::styled("o 检出此目录 ", theme::Theme::props()),
                 Span::styled("Y 复制路径 ", theme::Theme::props()),
                 Span::styled("Shift+Y 复制本目录 ", theme::Theme::props()),
-                Span::styled("R 刷新 ", theme::Theme::props()),
+                Span::styled(format!("{} 刷新 ", label("refresh")), theme::Theme::props()),
                 Span::styled("Esc 返回主界面", theme::Theme::props()),
             ])),
             rows[2],
@@ -545,19 +560,23 @@ impl RepoPanel {
     }
 
     fn render_list(&mut self, f: &mut Frame, area: Rect) {
+        self.mouse_list = area;
         let items: Vec<ListItem> = self
             .entries
             .iter()
             .map(|e| {
                 let (mark, style) = if e.is_dir {
-                    ("▸ ", theme::Theme::dir())
+                    (icons::FOLDER, theme::Theme::dir())
                 } else {
-                    ("  ", theme::Theme::text())
+                    (icons::file(&e.name), theme::Theme::text())
                 };
                 let name = if e.is_dir { format!("{}/", e.name) } else { e.name.clone() };
 
                 let mut spans = vec![
-                    Span::styled(mark, theme::Theme::dim()),
+                    Span::styled(
+                        format!("{mark} "),
+                        if e.is_dir { theme::Theme::dir() } else { theme::Theme::info() },
+                    ),
                     Span::styled(name, style),
                 ];
 
@@ -579,16 +598,16 @@ impl RepoPanel {
             })
             .collect();
 
-        let title = if self.loading {
-            " 仓库（读取中…） ".to_string()
+        let status = if self.loading {
+            "读取中…".to_owned()
         } else {
-            format!(" 仓库 {} 项 ", self.entries.len())
+            format!("{} 项", self.entries.len())
         };
 
-        let block = theme::block()
-            .borders(Borders::ALL)
-            .title(title)
-            .border_style(theme::Theme::border_active());
+        let block = crate::tui::dialog::Dialog::new(format!("{} 仓库", icons::REPOSITORY))
+            .pane(true)
+            .metadata(status)
+            .block(area);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -684,10 +703,7 @@ impl RepoPanel {
         }
 
         let p = Paragraph::new(lines).block(
-            theme::block()
-                .borders(Borders::ALL)
-                .title(" 详情 ")
-                .border_style(theme::Theme::border()),
+            crate::tui::dialog::Dialog::new("详情").pane(false).block(area),
         );
         f.render_widget(p, area);
     }

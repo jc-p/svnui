@@ -23,6 +23,8 @@ fn serve(status: u16, reply: &str) -> (String, std::thread::JoinHandle<String>) 
                 Err(e) => panic!("accept: {e}"),
             }
         };
+        // macOS 接收的连接可能保留非阻塞状态；完整 HTTP 请求必须按设定超时阻塞读取。
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();

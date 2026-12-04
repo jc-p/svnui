@@ -223,8 +223,8 @@ pub struct UiConfig {
     pub theme: String,
     /// 启动时是否捕获鼠标。
     ///
-    /// 开了能拖滚动条，代价是**终端的文本选择复制失效** ——
-    /// diff 里复制路径是刚需，所以默认关。TUI 里按 `M` 可随时切换。
+    /// 默认启用点选、勾选和滚轮；关闭后可恢复终端原生文本拖选。
+    /// 文件树与预览中的 `M` 可切换，编辑框内普通字符仍作为正文。
     pub mouse: bool,
 
     /// 变更排序：`status`（按状态分组）/ `path`（按路径）/ `time`。
@@ -235,7 +235,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "catppuccin".to_string(),
-            mouse: false,
+            mouse: true,
             sort: "status".to_string(),
         }
     }
@@ -265,13 +265,21 @@ impl Default for PreviewConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LogConfig {
-    /// 首次加载多少条日志。`svn log` 是联网操作，多了要等服务器。
+    /// 普通浏览每批多少条日志；搜索每批至少检查 100 条摘要。
     pub page_size: usize,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { page_size: 100 }
+        Self { page_size: 50 }
+    }
+}
+
+impl LogConfig {
+    /// 浏览优先缩短等待；搜索放宽批量大小，不代表已检查全部历史。
+    pub(crate) fn page_limit(&self, searching: bool) -> usize {
+        let limit = if searching { self.page_size.max(100) } else { self.page_size };
+        limit.clamp(10, 2000)
     }
 }
 
@@ -298,6 +306,8 @@ pub struct Config {
     pub ui: UiConfig,
     pub preview: PreviewConfig,
     pub log: LogConfig,
+    /// 动作到按键序列的原始配置；单独由 TUI 校验，避免映射错误清空其他设置。
+    pub keymap: Option<toml::Value>,
     /// 登记的工作副本。可重复多段；不写也能用 —— 见 `projects` 模块的历史发现。
     pub projects: Vec<ProjectEntry>,
 }
@@ -378,9 +388,9 @@ svn_path = ""
 # 修改后重新启动；NO_COLOR 环境变量优先。
 theme = "catppuccin"
 # 启动时是否捕获鼠标。
-# 开了能拖滚动条，代价是终端的文本选择复制失效 ——
-# diff 里复制路径是刚需，所以默认关。TUI 里按 M 可随时切换。
-mouse = false
+# 默认开启点选、勾选、滚轮；关闭后恢复终端拖选复制。
+# 文件树与预览中可用 M 切换；状态栏显示当前状态。
+mouse = true
 
 # 变更排序：status / path / time
 sort = "status"
@@ -395,8 +405,8 @@ pager = "auto"
 
 # ── 日志 ─────────────────────────────────────────────
 [log]
-# 首次加载多少条。svn log 是联网操作，多了要等服务器。
-page_size = 100
+# 普通浏览每批 50 条；搜索每批至少检查 100 条，N 可继续更早。
+page_size = 50
 
 # ── 项目登记 ─────────────────────────────────────────
 # 可以重复多段，也可以一段都不写 —— 打开过的仓库会被自动记住。
@@ -405,6 +415,18 @@ page_size = 100
 # [[projects]]
 # name = "svnui"
 # path = "~/learn/Lazy/svnui"
+
+# ── 快捷键映射 ───────────────────────────────────────
+# 默认使用 Ctrl+x 前缀；例如先按 Ctrl+x，再按 h 查看本人历史。
+# 动作名必须加引号；数组替换该动作的默认按键，[] 表示禁用入口。
+# 非法键名、未知动作或当前页面中的冲突会提示，并回退整套默认映射。
+# 修改后重新启动；Esc 始终保留为安全返回，F1–F24 仅显式配置后启用。
+[keymap]
+# "global.help" = ["?", "ctrl+x ?"]
+# "global.notice" = ["ctrl+x n"]
+# "personal.open" = ["ctrl+x h"]
+# "commit.submit" = ["ctrl+s", "ctrl+x s"]
+# "refresh" = ["R", "ctrl+x r"]
 "##;
 
 impl Config {
@@ -538,9 +560,28 @@ mod tests {
         let c = Config::default();
         assert!(!c.llm.enabled, "LLM 默认必须关闭");
         assert!(!c.llm.send_diff, "diff 默认不能出网");
-        assert_eq!(c.ui.mouse, false, "鼠标默认关闭，否则复制失效");
-        assert_eq!(c.log.page_size, 100);
+        assert!(
+            c.ui.mouse,
+            "新界面默认支持鼠标，显式 false 仍可恢复终端拖选"
+        );
+        assert_eq!(c.log.page_size, 50);
         assert_eq!(c.ui.theme, "catppuccin");
+    }
+
+    #[test]
+    fn 历史浏览默认五十条且仅搜索放宽上限() {
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(default.log.page_limit(false), 50);
+        assert_eq!(default.log.page_limit(true), 100);
+        let template: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert_eq!(template.log.page_limit(false), 50);
+        let old: Config = toml::from_str("[log]\npage_size = 100\n").unwrap();
+        assert_eq!(old.log.page_limit(false), 100, "显式配置继续生效");
+        for (page_size, browse, search) in [(0, 10, 100), (30, 30, 100), (200, 200, 200), (usize::MAX, 2000, 2000)] {
+            let log = LogConfig { page_size };
+            assert_eq!(log.page_limit(false), browse);
+            assert_eq!(log.page_limit(true), search);
+        }
     }
 
     #[test]
@@ -551,6 +592,25 @@ mod tests {
         assert_eq!(custom.ui.theme, "nord");
         let unknown: Config = toml::from_str("[ui]\ntheme = \"unknown\"\n").unwrap();
         assert_eq!(unknown.ui.theme, "unknown");
+    }
+
+    #[test]
+    fn 快捷键原始配置不影响其他设置() {
+        for keymap in ["[keymap]\n\"global.help\" = [\"ctrl+x ?\"]", "keymap = 42"] {
+            let text = format!("{keymap}\n[ui]\ntheme = \"nord\"\n[log]\npage_size = 50\n");
+            let config: Config = toml::from_str(&text).unwrap();
+            assert_eq!(config.ui.theme, "nord");
+            assert_eq!(config.log.page_size, 50);
+            assert!(config.keymap.is_some());
+        }
+        let config: Config = toml::from_str("[ui]\ntheme = \"nord\"").unwrap();
+        assert!(config.keymap.is_none(), "旧配置应继续使用内置按键");
+    }
+
+    #[test]
+    fn 内置快捷键示例可被独立解析() {
+        let config: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert!(config.keymap.as_ref().is_some_and(|value| value.as_table().is_some()));
     }
 
     #[test]
